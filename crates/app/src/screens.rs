@@ -1,0 +1,252 @@
+//! どの画面をどう開くかを 1 か所で決める。
+//!
+//! - 本物の起動は常駐する（[`crate::resident::start`]）。3 つの画面をメニューとショートカットから出し入れする
+//! - デモ起動（`MYTOOL_DEMO=<台本>`）は、`MYTOOL_SCREEN=<名前>` で選んだ画面を 1 つのウィンドウに載せ、台本を流す
+//!
+//! デモのウィンドウの置き方（前面に出さず、画面の外に置く）もここにだけ書く。
+
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use ::launcher::{AppSource, DirSource, OpenCommand};
+use ::resident::Screen;
+use clipboard_history::History;
+use gpui::{
+    AnyView, App, AppContext, Application, Bounds, Pixels, Size, WindowBounds, WindowHandle,
+    WindowKind, WindowOptions, point, px, size,
+};
+use request::claude::ClaudeCli;
+use request::store::{self, RequestStore};
+
+use crate::asker::{Asker, OnThread};
+use crate::clipboard::{self, ClipboardScreen, Clock, SystemClipboard};
+use crate::composer::Composer;
+use crate::launcher::LauncherView;
+use crate::launcher_demo::{FakeApps, FakeOpener};
+use crate::resident::{Screens, Shell};
+use crate::resident_demo::ResidentDemo;
+use crate::root::Root;
+use crate::{clipboard_demo, demo, launcher, launcher_demo, resident};
+
+/// 画面が「用が済んだ」「閉じたい」を常駐の側へ知らせる。画面は自分のウィンドウを閉じず、どうするかは受け取った側が決める。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenEvent {
+    /// ランチャーでアプリを開いた、クリップボード履歴で戻した
+    Done,
+    /// Esc で閉じようとした
+    Dismissed,
+}
+
+/// 画面ごとのウィンドウの大きさ。
+pub fn window_size(screen: Screen) -> Size<Pixels> {
+    match screen {
+        Screen::Compose => size(px(760.), px(640.)),
+        Screen::Clipboard => size(px(640.), px(560.)),
+        Screen::Launcher => size(px(640.), px(440.)),
+    }
+}
+
+/// 常駐の起動で画面を出すウィンドウ。画面の真ん中に置き、前面に出してキー入力を受ける。
+pub fn resident_window(screen: Screen, cx: &App) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            window_size(screen),
+            cx,
+        ))),
+        focus: true,
+        kind: WindowKind::Normal,
+        ..Default::default()
+    }
+}
+
+/// デモ起動のウィンドウ。
+///
+/// デモはスクリーンショットを撮るための起動で、HOOTL が裏で何度も行う。人の作業中にキー入力を奪わないよう、
+/// アプリを前面にしないパネルにする。ただの背面のウィンドウだと他のアプリに隠れ、macOS が描き直さなくなる。
+/// パネルは他のアプリより上に浮くので、人の作業の上に出ないよう画面の外に置く。
+/// 全部を隠すと gpui が描画を止めて撮れなくなるが、macOS が画面の縁に端を残すので描かれ続ける
+pub fn demo_window(window_size: Size<Pixels>, cx: &App) -> WindowOptions {
+    let mut bounds = Bounds::centered(None, window_size, cx);
+    bounds.origin = point(px(-100_000.), px(0.));
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        focus: false,
+        kind: WindowKind::PopUp,
+        ..Default::default()
+    }
+}
+
+/// 起動の入口。`MYTOOL_DEMO` があればデモ、無ければ常駐する。
+pub fn run() {
+    let screen = std::env::var("MYTOOL_SCREEN").ok();
+    match std::env::var("MYTOOL_DEMO").ok() {
+        Some(name) => run_demo(screen.as_deref(), &name),
+        None => run_resident(screen.as_deref()),
+    }
+}
+
+/// デモで開く画面。`MYTOOL_SCREEN` の値に対応する
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DemoScreen {
+    /// 名前なし。要望入力画面
+    Compose,
+    Clipboard,
+    Launcher,
+    /// `resident`。常駐の出し入れを 1 つのウィンドウの中で再現する
+    Resident,
+}
+
+impl DemoScreen {
+    pub fn from_env(name: Option<&str>) -> Option<Self> {
+        match name {
+            None => Some(Self::Compose),
+            Some("resident") => Some(Self::Resident),
+            Some(other) => Screen::from_env_name(other).map(|s| match s {
+                Screen::Compose => Self::Compose,
+                Screen::Clipboard => Self::Clipboard,
+                Screen::Launcher => Self::Launcher,
+            }),
+        }
+    }
+
+    fn window_size(self) -> Size<Pixels> {
+        match self {
+            Self::Compose => window_size(Screen::Compose),
+            Self::Clipboard => window_size(Screen::Clipboard),
+            Self::Launcher => window_size(Screen::Launcher),
+            Self::Resident => crate::resident_demo::WINDOW_SIZE,
+        }
+    }
+}
+
+/// デモの作り物の条件書を本物の置き場に混ぜない。保存先のパスは画面に出るので、作り物のホームの下にする
+fn demo_data_dir(name: &str) -> PathBuf {
+    match std::env::var_os("MYTOOL_DATA_DIR") {
+        Some(_) => store::data_dir(),
+        None => demo::data_dir(name),
+    }
+}
+
+fn run_demo(screen: Option<&str>, name: &str) {
+    let screen = DemoScreen::from_env(screen)
+        .unwrap_or_else(|| panic!("MYTOOL_SCREEN={} は知らない値", screen.unwrap_or_default()));
+    let name = name.to_string();
+    let data_dir = demo_data_dir(&name);
+    Application::new().run(move |cx: &mut App| {
+        open_demo(screen, &name, &data_dir, cx);
+    });
+}
+
+/// デモのウィンドウを開き、台本を流し始める。
+pub fn open_demo(
+    screen: DemoScreen,
+    name: &str,
+    data_dir: &std::path::Path,
+    cx: &mut App,
+) -> WindowHandle<Root> {
+    // デモはキーを割り当てず、どの入力欄にもフォーカスを入れない。台本は入力欄へ直に書き込むので、キーは要らない。
+    // パネルが何かの拍子にキー入力を受ける窓になると、人が別のアプリで打った文字が入力欄に入り、
+    // 撮ったものに写ってしまう（実際に録画へ入った）。フォーカスが無ければ gpui は OS の文字入力を受け取らない
+    cx.open_window(demo_window(screen.window_size(), cx), |window, cx| {
+        let root: AnyView = match screen {
+            DemoScreen::Compose => demo_composer(name, data_dir, cx).into(),
+            DemoScreen::Clipboard => {
+                let (history, clipboard, steps) = clipboard_demo::scenario(name, SystemTime::now())
+                    .unwrap_or_else(|| panic!("MYTOOL_DEMO={name} は知らない値"));
+                let now: Clock = Rc::new(SystemTime::now);
+                cx.new(|cx| {
+                    let mut screen = ClipboardScreen::new(history, clipboard, now, cx);
+                    screen.start_polling(cx);
+                    screen.run_script(steps, cx);
+                    screen
+                })
+                .into()
+            }
+            DemoScreen::Launcher => {
+                let steps = launcher_demo::scenario(name)
+                    .unwrap_or_else(|| panic!("MYTOOL_DEMO={name} はランチャーの台本に無い"));
+                cx.new(|cx| {
+                    let mut view =
+                        LauncherView::new(FakeApps.apps(), Rc::new(FakeOpener::default()), cx);
+                    view.set_home(Some(PathBuf::from(launcher_demo::HOME)));
+                    view.run_script(steps, window, cx);
+                    view
+                })
+                .into()
+            }
+            // MYTOOL_DEMO は要望入力画面の台本。ほかの画面は作り物のデータで動かす
+            DemoScreen::Resident => {
+                let composer = demo_composer(name, data_dir, cx);
+                cx.new(|cx| {
+                    let mut demo = ResidentDemo::new(composer, cx);
+                    demo.play_tour(cx);
+                    demo
+                })
+                .into()
+            }
+        };
+        cx.new(|_| Root(root))
+    })
+    .expect("ウィンドウを開けなかった")
+}
+
+/// 偽の AI で動き、決めておいた操作を流す要望入力画面。
+fn demo_composer(name: &str, data_dir: &std::path::Path, cx: &mut App) -> gpui::Entity<Composer> {
+    let (assistant, steps) =
+        demo::scenario(name).unwrap_or_else(|| panic!("MYTOOL_DEMO={name} は知らない値"));
+    let store = Box::new(RequestStore::new(data_dir));
+    cx.new(|cx| {
+        let mut composer = Composer::new(Rc::new(assistant), store, cx);
+        // 置き場所の表記も作り物のホームを基準にする
+        composer.set_home(demo::home());
+        composer.run_script(steps, cx);
+        composer
+    })
+}
+
+/// 本物の起動。Dock に出さず、メニューバーとショートカットから各画面を出す。
+/// `MYTOOL_SCREEN` があれば、起動した直後に出す画面をそれにする（無ければ要望入力画面）
+fn run_resident(screen: Option<&str>) {
+    let first = match screen {
+        None => Screen::Compose,
+        Some(name) => Screen::from_env_name(name)
+            .unwrap_or_else(|| panic!("MYTOOL_SCREEN={name} は知らない値")),
+    };
+    let data_dir = store::data_dir();
+    let asker: Rc<dyn Asker> = Rc::new(OnThread(Arc::new(ClaudeCli::new(data_dir.join("claude")))));
+    let store = Box::new(RequestStore::new(&data_dir));
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let apps: Rc<dyn AppSource> = Rc::new(DirSource::standard(home.as_deref()));
+
+    Application::new().run(move |cx: &mut App| {
+        crate::composer::bind_keys(cx);
+        launcher::bind_keys(cx);
+        clipboard::bind_keys(cx);
+        let now: Clock = Rc::new(SystemTime::now);
+        let screens = Screens {
+            compose: cx.new(|cx| Composer::new(asker, store, cx)),
+            clipboard: cx.new(|cx| {
+                let mut screen =
+                    ClipboardScreen::new(History::default(), Rc::new(SystemClipboard), now, cx);
+                // 画面を隠しているあいだもコピーを覚え続ける
+                screen.start_polling(cx);
+                screen
+            }),
+            launcher: cx.new(|cx| {
+                let mut view = LauncherView::new(apps.apps(), Rc::new(OpenCommand), cx);
+                view.set_home(home);
+                view
+            }),
+            apps,
+        };
+        let shell = Shell {
+            menu: Box::new(::resident::macos::Tray::default()),
+            hotkey: Box::new(::resident::macos::Hotkey::default()),
+            presence: Rc::new(::resident::macos::App::new().expect("メインスレッドの外にいる")),
+        };
+        resident::start(cx, shell, screens, first);
+    });
+}

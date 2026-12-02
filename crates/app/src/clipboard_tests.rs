@@ -1,14 +1,15 @@
 //! クリップボード履歴の画面のテスト。本物のクリップボードには触らず、[`FakeClipboard`] で動かす。
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 use clipboard_history::History;
 use gpui::{Entity, TestAppContext, VisualTestContext};
 
-use crate::clipboard::{ClipboardScreen, Clock, FakeClipboard, POLL_INTERVAL, Row};
+use crate::clipboard::{self, ClipboardScreen, Clock, FakeClipboard, POLL_INTERVAL, Row};
 use crate::clipboard_demo::{self, Step};
+use crate::screens::ScreenEvent;
 use crate::text_area;
 
 fn t(secs: u64) -> SystemTime {
@@ -40,7 +41,10 @@ fn open<'a>(
     clipboard: Rc<FakeClipboard>,
     clock: &TestClock,
 ) -> (Entity<ClipboardScreen>, &'a mut VisualTestContext) {
-    cx.update(text_area::bind_keys);
+    cx.update(|cx| {
+        text_area::bind_keys(cx);
+        clipboard::bind_keys(cx);
+    });
     let now = clock.clock();
     let (screen, cx) = cx.add_window_view(|window, cx| {
         let screen = ClipboardScreen::new(history, clipboard, now, cx);
@@ -49,6 +53,22 @@ fn open<'a>(
     });
     cx.run_until_parked();
     (screen, cx)
+}
+
+/// 画面が常駐の側へ送った知らせ（用が済んだ・閉じたい）を覚える。
+fn events(
+    screen: &Entity<ClipboardScreen>,
+    cx: &mut VisualTestContext,
+) -> Rc<RefCell<Vec<ScreenEvent>>> {
+    let got = Rc::new(RefCell::new(Vec::new()));
+    let sink = got.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(screen, move |_, e: &ScreenEvent, _| {
+            sink.borrow_mut().push(*e)
+        })
+        .detach()
+    });
+    got
 }
 
 /// 古い順にコピーした履歴。`(コピーした時刻の秒, 文字列)`
@@ -207,6 +227,7 @@ fn enter_puts_the_selected_text_back_on_the_clipboard(cx: &mut TestAppContext) {
         (3, "今のクリップボード"),
     ]);
     let (screen, cx) = open(cx, h, clipboard.clone(), &clock);
+    let events = events(&screen, cx);
 
     cx.simulate_input("select");
     cx.simulate_keystrokes("down");
@@ -225,6 +246,61 @@ fn enter_puts_the_selected_text_back_on_the_clipboard(cx: &mut TestAppContext) {
     assert_eq!(previews(&screen, cx), ["SELECT 1⏎FROM dual", "select 2"]);
     assert_eq!(selected(&screen, cx), "SELECT 1⏎FROM dual");
     assert_eq!(rows(&screen, cx)[0].age, "たった今");
+    // 戻したら、用が済んだことを知らせる（常駐の側がこの画面だけを隠し、直前のアプリへ戻す）
+    assert_eq!(*events.borrow(), [ScreenEvent::Done]);
+}
+
+#[gpui::test]
+fn escape_asks_to_close_unless_the_ime_is_composing(cx: &mut TestAppContext) {
+    let clock = TestClock::at(100);
+    let (screen, cx) = open(cx, history(&[(0, "a")]), Rc::default(), &clock);
+    let events = events(&screen, cx);
+    let search = screen.read_with(cx, |s, _| s.search().clone());
+
+    // IME が変換中の文字を置いた状態の Esc は、変換の取り消しに任せる
+    cx.update(|window, cx| {
+        search.update(cx, |input, cx| {
+            gpui::EntityInputHandler::replace_and_mark_text_in_range(
+                input, None, "あ", None, window, cx,
+            )
+        })
+    });
+    cx.simulate_keystrokes("escape");
+    assert!(events.borrow().is_empty());
+
+    cx.update(|window, cx| {
+        search.update(cx, |input, cx| {
+            gpui::EntityInputHandler::replace_text_in_range(input, None, "あ", window, cx)
+        })
+    });
+    cx.simulate_keystrokes("escape");
+    assert_eq!(*events.borrow(), [ScreenEvent::Dismissed]);
+    assert!(
+        screen.read_with(cx, |s, _| s.restored().is_none()),
+        "Esc では何も戻さない"
+    );
+}
+
+#[gpui::test]
+fn reset_clears_the_search_and_notice_but_keeps_the_history(cx: &mut TestAppContext) {
+    let clock = TestClock::at(100);
+    let (screen, cx) = open(
+        cx,
+        history(&[(0, "alpha"), (1, "beta"), (2, "gamma")]),
+        Rc::new(FakeClipboard::new(Some("gamma"))),
+        &clock,
+    );
+    cx.simulate_input("a");
+    cx.simulate_keystrokes("down enter");
+    assert!(screen.read_with(cx, |s, _| s.restored().is_some()));
+
+    screen.update(cx, |s, cx| s.reset(cx));
+
+    assert!(screen.read_with(cx, |s, _| s.restored().is_none()));
+    let query = screen.read_with(cx, |s, cx| s.search().read(cx).text().to_string());
+    assert_eq!(query, "");
+    assert_eq!(previews(&screen, cx).len(), 3, "履歴は残す");
+    assert_eq!(selected(&screen, cx), previews(&screen, cx)[0]);
 }
 
 #[gpui::test]
