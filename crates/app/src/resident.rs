@@ -4,6 +4,9 @@
 //! 画面を隠すときはウィンドウを閉じ、出すときに同じ画面（Entity）を載せた新しいウィンドウを開く。
 //! 画面の中身（書きかけの文、会話、クリップボードの履歴）は Entity に残るので、隠しても失われない。
 //! gpui 0.2.2 にはアプリ全体ではなくウィンドウ 1 枚だけを隠す手段が無いため、この形にした。
+//!
+//! 画面ごとの最後の位置と大きさは、動かす・大きさを変える・隠すたびに覚えて保存し、次に開くウィンドウをそこに置く。
+//! 開き直すたびに新しいウィンドウになるので、覚えておかないと毎回真ん中に戻ってしまう。
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -11,8 +14,12 @@ use std::sync::Arc;
 
 use futures::StreamExt;
 use futures::channel::mpsc;
-use gpui::{AnyWindowHandle, App, Entity, Render, Subscription, Window};
+use gpui::{
+    AnyWindowHandle, App, Bounds, DisplayId, Entity, PlatformDisplay, Render, Subscription, Window,
+    point, px, size,
+};
 use launcher::AppSource;
+use resident::place::{self, Display, PlaceStore, Places, Rect, Saved};
 use resident::{
     Action, Emit, Event, Focus, GlobalHotkey, Installed, Presence, Resident, Screen, StatusMenu,
 };
@@ -20,13 +27,15 @@ use resident::{
 use crate::clipboard::ClipboardScreen;
 use crate::composer::Composer;
 use crate::launcher::LauncherView;
-use crate::screens::{ScreenEvent, resident_window};
+use crate::screens::{ScreenEvent, resident_window, window_size};
 
 /// OS に触る部分。本物は `resident::macos`、テストでは偽物を渡す。
 pub struct Shell {
     pub menu: Box<dyn StatusMenu>,
     pub hotkey: Box<dyn GlobalHotkey>,
     pub presence: Rc<dyn Presence>,
+    /// 画面ごとの最後の位置と大きさの保存先
+    pub places: Rc<dyn PlaceStore>,
 }
 
 /// 常駐アプリが出し入れする画面。どれも起動したときに 1 回だけ作り、アプリが終わるまで持ち続ける。
@@ -41,7 +50,7 @@ pub struct Screens {
 /// 今開いているウィンドウ。隠している画面は `None`。
 #[derive(Default)]
 pub struct Windows {
-    open: [Option<(AnyWindowHandle, Subscription)>; 3],
+    open: [Option<(AnyWindowHandle, [Subscription; 2])>; 3],
 }
 
 impl Windows {
@@ -70,6 +79,7 @@ pub fn start(cx: &mut App, shell: Shell, screens: Screens, first: Screen) -> Run
         mut menu,
         mut hotkey,
         presence,
+        places: place_store,
     } = shell;
     presence.hide_from_dock();
 
@@ -104,6 +114,10 @@ pub fn start(cx: &mut App, shell: Shell, screens: Screens, first: Screen) -> Run
         presence,
         emit: emit.clone(),
         windows: windows.clone(),
+        places: Remembered {
+            places: Rc::new(RefCell::new(place_store.load())),
+            store: place_store,
+        },
     };
     emit(Event::Open(first));
     cx.spawn(async move |cx| {
@@ -146,6 +160,96 @@ struct Wiring {
     presence: Rc<dyn Presence>,
     emit: Emit,
     windows: Rc<RefCell<Windows>>,
+    places: Remembered,
+}
+
+/// 覚えている位置と大きさと、その保存先。ウィンドウの知らせから書き換えるので、ウィンドウの側と分け合う
+#[derive(Clone)]
+struct Remembered {
+    places: Rc<RefCell<Places>>,
+    store: Rc<dyn PlaceStore>,
+}
+
+impl Remembered {
+    /// ウィンドウの今の位置と大きさを覚え、保存する。値が変わらなければ書かない
+    fn remember(&self, screen: Screen, window: &Window, cx: &App) {
+        // 全画面にしているときは、全画面を抜けたときに戻る位置を覚える
+        let restore = window.window_bounds().get_bounds();
+        let frame = window.bounds().size;
+        let content = window.viewport_size();
+        let Some(display) = window.display(cx) else {
+            return;
+        };
+        // 開くときに渡す大きさは中身の大きさなので、タイトルバーの分を引いて覚える（place::content_rect）
+        let rect = place::content_rect(
+            Rect::new(
+                restore.origin.x.into(),
+                restore.origin.y.into(),
+                restore.size.width.into(),
+                restore.size.height.into(),
+            ),
+            (frame.width.into(), frame.height.into()),
+            (content.width.into(), content.height.into()),
+        );
+        let saved = Saved {
+            display: display_key(&*display),
+            rect,
+        };
+        if self.places.borrow().get(screen) == Some(&saved) {
+            return;
+        }
+        self.places.borrow_mut().set(screen, saved);
+        if let Err(e) = self.store.save(&self.places.borrow()) {
+            eprintln!("mytool: 画面の位置を保存できなかった: {e}");
+        }
+    }
+}
+
+/// ディスプレイを、つなぎ直しても再起動しても変わらない名前で見分ける。UUID が取れなければ番号で代える
+fn display_key(display: &dyn PlatformDisplay) -> String {
+    match display.uuid() {
+        Ok(uuid) => uuid.to_string(),
+        Err(_) => format!("display-{}", u32::from(display.id())),
+    }
+}
+
+/// 画面を出すディスプレイと、その上の位置と大きさ。`saved` は前に出したときの位置と大きさ。
+/// gpui の座標は、ウィンドウを出すディスプレイの左上が原点
+pub fn window_bounds(
+    screen: Screen,
+    saved: Option<&Saved>,
+    cx: &App,
+) -> (Option<DisplayId>, Bounds<gpui::Pixels>) {
+    let platform: Vec<_> = cx.displays();
+    let to_display = |d: &Rc<dyn PlatformDisplay>| {
+        let b = d.bounds();
+        Display::new(display_key(&**d), b.size.width.into(), b.size.height.into())
+    };
+    let displays: Vec<Display> = platform.iter().map(to_display).collect();
+    let primary = cx
+        .primary_display()
+        .map(|d| to_display(&d))
+        .or_else(|| displays.first().cloned())
+        // ディスプレイが 1 枚も分からないときの仮の画面
+        .unwrap_or_else(|| Display::new("", 1440., 900.));
+    let default = window_size(screen);
+    let placed = place::place(
+        screen,
+        saved,
+        &displays,
+        &primary,
+        (default.width.into(), default.height.into()),
+    );
+    let display_id = platform
+        .iter()
+        .zip(&displays)
+        .find(|(_, d)| d.id == placed.display)
+        .map(|(p, _)| p.id());
+    let r = placed.rect;
+    (
+        display_id,
+        Bounds::new(point(px(r.x), px(r.y)), size(px(r.w), px(r.h))),
+    )
 }
 
 impl Wiring {
@@ -164,8 +268,11 @@ impl Wiring {
             }
             Action::Hide { screen, focus } => {
                 let closed = self.windows.borrow_mut().open[index(screen)].take();
-                if let Some((window, _subscription)) = closed {
-                    let _ = window.update(cx, |_, window, _| window.remove_window());
+                if let Some((window, _subscriptions)) = closed {
+                    let _ = window.update(cx, |_, window, cx| {
+                        self.places.remember(screen, window, cx);
+                        window.remove_window();
+                    });
                 }
                 match focus {
                     Focus::Keep => {}
@@ -179,7 +286,17 @@ impl Wiring {
                     Focus::HideApp => self.presence.hide(),
                 }
             }
-            Action::Quit => cx.quit(),
+            Action::Quit => {
+                for screen in Screen::ALL {
+                    let open = self.windows.borrow().get(screen);
+                    if let Some(window) = open {
+                        let _ = window.update(cx, |_, window, cx| {
+                            self.places.remember(screen, window, cx);
+                        });
+                    }
+                }
+                cx.quit();
+            }
             Action::Nothing => {}
         }
     }
@@ -237,9 +354,10 @@ impl Wiring {
         screen: Screen,
         view: Entity<V>,
         cx: &mut App,
-    ) -> Result<(AnyWindowHandle, Subscription), String> {
-        let mut subscription = None;
-        let window = cx.open_window(resident_window(screen, cx), |window, cx| {
+    ) -> Result<(AnyWindowHandle, [Subscription; 2]), String> {
+        let mut subscriptions = None;
+        let options = resident_window(screen, self.places.places.borrow().get(screen), cx);
+        let window = cx.open_window(options, |window, cx| {
             // 閉じるボタンではウィンドウを閉じず、隠す出来事にする（閉じるのは隠すときにこちらで行う）
             let close = self.emit.clone();
             window.on_window_should_close(cx, move |_, _| {
@@ -247,10 +365,17 @@ impl Wiring {
                 false
             });
             let emit = self.emit.clone();
-            subscription = Some(view.update(cx, |_, cx| {
-                cx.observe_window_activation(window, move |_, window, _| {
-                    emit(Event::Activated(screen, window.is_window_active()));
-                })
+            let places = self.places.clone();
+            subscriptions = Some(view.update(cx, |_, cx| {
+                [
+                    cx.observe_window_activation(window, move |_, window, _| {
+                        emit(Event::Activated(screen, window.is_window_active()));
+                    }),
+                    // 動かした・大きさを変えたらすぐ覚える。隠さずに終わった（ログアウトなど）ときも、次に同じ位置で出せるように
+                    cx.observe_window_bounds(window, move |_, window, cx| {
+                        places.remember(screen, window, cx);
+                    }),
+                ]
             }));
             self.focus(screen, window, cx);
             view
@@ -258,7 +383,7 @@ impl Wiring {
         let window = window.map_err(|e| e.to_string())?;
         Ok((
             window.into(),
-            subscription.expect("ウィンドウを作るときに登録する"),
+            subscriptions.expect("ウィンドウを作るときに登録する"),
         ))
     }
 }

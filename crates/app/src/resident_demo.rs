@@ -3,6 +3,9 @@
 //! 本物の起動はアプリを前面に出し、人の作業中のキー入力を奪う。そこで、本物と同じ `resident::Resident` に
 //! 台本の出来事を流し、メニューバーと 3 つの画面、ほかのアプリの見え方を、このウィンドウの中の「デスクトップ」に描く。
 //! 画面の中身は本物の画面（作り物のデータで動かす）をそのまま載せる。
+//!
+//! 窓の位置と大きさも本物と同じ規則（`resident::place`）で決める。「デスクトップ」を 1 枚のディスプレイに見立て、
+//! 窓を動かして隠し、出し直すと同じ位置に出る流れ（[`PLACE_TOUR`]、`MYTOOL_DEMO=window-position`）を再現する。
 
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
@@ -13,6 +16,7 @@ use gpui::{
     prelude::*, px, rgb, rgba, size,
 };
 use launcher::AppSource;
+use resident::place::{self, Display, MemoryPlaceStore, PlaceStore, Places, Rect, Saved};
 use resident::{Action, Event, Focus, Resident, Screen, Visibility};
 
 use crate::clipboard::{ClipboardScreen, Clock};
@@ -24,6 +28,28 @@ use crate::screens::ScreenEvent;
 
 /// デモのウィンドウの大きさ。3 つの画面を少しずつ重ねて並べられる広さにする
 pub const WINDOW_SIZE: Size<Pixels> = size(px(1200.), px(800.));
+
+const MENU_BAR_HEIGHT: f32 = 26.;
+const STATUS_HEIGHT: f32 = 84.;
+
+/// 窓を並べる「デスクトップ」。本物の主の画面に見立てる。メニューバーと状態の表示の下の残り全部
+fn desktop() -> Display {
+    let w: f32 = WINDOW_SIZE.width.into();
+    let h: f32 = WINDOW_SIZE.height.into();
+    Display::new("デスクトップ", w, h - MENU_BAR_HEIGHT - STATUS_HEIGHT)
+}
+
+/// デスクトップに出す窓の、初めての大きさ。本物の比率のまま、デスクトップに 2 枚並ぶ程度に小さくする
+fn demo_size(screen: Screen) -> (f32, f32) {
+    match screen {
+        Screen::Compose => (600., 540.),
+        Screen::Clipboard => (580., 480.),
+        Screen::Launcher => (540., 380.),
+    }
+}
+
+/// 窓を動かす手を、この回数に分けて少しずつ動かす（録画で動きが分かるように）
+const DRAG_FRAMES: u32 = 12;
 
 /// 台本の 1 手。
 #[derive(Clone, Copy, Debug)]
@@ -46,6 +72,12 @@ pub enum TourStep {
     LauncherType(&'static str),
     /// ランチャーで Enter を押す（開くと、画面から「用が済んだ」が届く）
     LauncherEnter,
+    /// その画面の窓の題名の帯をつかんで (dx, dy) だけ動かす
+    Drag(Screen, f32, f32),
+    /// その画面の窓の右下の角をつかんで、幅と高さを (w, h) にする
+    Resize(Screen, f32, f32),
+    /// アプリを終了して起動し直す。覚えた位置は保存先から読み直す
+    Restart,
 }
 
 /// 前の手からの待ち時間（ミリ秒）と手。録画は起動の 2 秒ほど後から始まるので、最初の操作まで間を置く。
@@ -102,6 +134,51 @@ pub const TOUR: &[(u64, TourStep)] = &[
     ),
 ];
 
+/// 位置と大きさを覚える流れの台本（`MYTOOL_DEMO=window-position`）。
+pub const PLACE_TOUR: &[(u64, TourStep)] = &[
+    (
+        2500,
+        TourStep::Event(Event::Toggle(Screen::Launcher), "⌥⌘O を押した"),
+    ),
+    (2400, TourStep::Drag(Screen::Launcher, 300., 230.)),
+    (2000, TourStep::Resize(Screen::Launcher, 440., 300.)),
+    (
+        2400,
+        TourStep::Event(Event::Close(Screen::Launcher), "Esc を押した"),
+    ),
+    (
+        2400,
+        TourStep::Event(Event::Toggle(Screen::Launcher), "⌥⌘O を押した"),
+    ),
+    (2600, TourStep::Drag(Screen::Launcher, 260., 0.)),
+    (
+        2400,
+        TourStep::Event(Event::Close(Screen::Launcher), "Esc を押した"),
+    ),
+    (
+        2400,
+        TourStep::Event(Event::Toggle(Screen::Launcher), "⌥⌘O を押した"),
+    ),
+    (3000, TourStep::Restart),
+    (
+        2600,
+        TourStep::Event(Event::Toggle(Screen::Launcher), "⌥⌘O を押した"),
+    ),
+    (
+        2800,
+        TourStep::Event(Event::Toggle(Screen::Clipboard), "⌃⌘V を押した"),
+    ),
+];
+
+/// `MYTOOL_DEMO` の名前から、流す台本と、要望入力画面に使う台本の名前を引く。
+/// 位置の台本では要望入力画面に会話を流さない（`idle`）。ほかの名前は要望入力画面の台本として使い、[`TOUR`] を流す
+pub fn tour(name: &str) -> (&str, &'static [(u64, TourStep)]) {
+    match name {
+        "window-position" => ("idle", PLACE_TOUR),
+        other => (other, TOUR),
+    }
+}
+
 /// デスクトップの上に描く窓。3 つの画面と、mytool の外のアプリ。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layer {
@@ -121,6 +198,11 @@ pub struct ResidentDemo {
     /// ほかのアプリに貼り付けた文字列
     pasted: Vec<String>,
     caption: SharedString,
+    /// 見えている窓の今の位置と大きさ。隠している画面は `None`
+    rects: [Option<Rect>; 3],
+    /// 覚えた位置と大きさ（本物ではファイル）。起動し直す手で、ここから読み直す
+    store: Rc<MemoryPlaceStore>,
+    places: Places,
 }
 
 impl ResidentDemo {
@@ -164,6 +246,10 @@ impl ResidentDemo {
         // 本物の起動と同じく、起動した直後は要望入力画面を出す。
         // 入力欄にはフォーカスを入れない（人のキー入力を受けないよう、デモはどこにもフォーカスを置かない。screens::run_demo）
         state.handle(Event::Open(Screen::Compose));
+        let store = Rc::new(MemoryPlaceStore::default());
+        let places = store.load();
+        let mut rects = [None; 3];
+        rects[index(Screen::Compose)] = Some(placed(Screen::Compose, &places).rect);
         Self {
             composer,
             clipboard,
@@ -179,16 +265,40 @@ impl ResidentDemo {
             menu_open: None,
             pasted: Vec::new(),
             caption: "起動した → 要望入力画面を前面に出した".into(),
+            rects,
+            store,
+            places,
         }
     }
 
-    /// 台本（[`TOUR`]）を、間を置きながら流す。テストは手を 1 つずつ `apply` するので呼ばない
-    pub fn play_tour(&mut self, cx: &mut Context<Self>) {
+    /// 台本を、間を置きながら流す。テストは手を 1 つずつ `apply` するので呼ばない。
+    /// 窓を動かす手は、録画で動きが分かるよう少しずつ動かしてから、最後の位置で説明を書く
+    pub fn play_tour(&mut self, tour: &'static [(u64, TourStep)], cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            for (wait, step) in TOUR {
+            for (wait, step) in tour {
                 cx.background_executor()
                     .timer(Duration::from_millis(*wait))
                     .await;
+                if let TourStep::Drag(screen, dx, dy) = *step {
+                    let n = DRAG_FRAMES as f32;
+                    for _ in 1..DRAG_FRAMES {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(40))
+                            .await;
+                        let moved = this.update(cx, |this, cx| {
+                            this.nudge(screen, dx / n, dy / n);
+                            cx.notify();
+                        });
+                        if moved.is_err() {
+                            return;
+                        }
+                    }
+                    let last = TourStep::Drag(screen, dx / n, dy / n);
+                    if this.update(cx, |this, cx| this.apply(last, cx)).is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 if this.update(cx, |this, cx| this.apply(*step, cx)).is_err() {
                     break;
                 }
@@ -220,6 +330,38 @@ impl ResidentDemo {
 
     pub fn caption(&self) -> &str {
         &self.caption
+    }
+
+    /// その画面の窓の、今の位置と大きさ。隠していれば `None`
+    pub fn rect(&self, screen: Screen) -> Option<Rect> {
+        self.rects[index(screen)]
+    }
+
+    /// 覚えた位置と大きさの保存先に書かれた中身（本物ではファイルの中身）
+    pub fn saved_text(&self) -> String {
+        self.store.text()
+    }
+
+    /// 窓を少しだけ動かす。説明は書かない（[`TourStep::Drag`] の途中）
+    fn nudge(&mut self, screen: Screen, dx: f32, dy: f32) {
+        if let Some(r) = &mut self.rects[index(screen)] {
+            r.x += dx;
+            r.y += dy;
+        }
+    }
+
+    /// 本物の配線と同じく、動かした・大きさを変えた・隠したときに今の位置と大きさを覚えて保存する
+    fn remember(&mut self, screen: Screen) {
+        if let Some(rect) = self.rects[index(screen)] {
+            self.places.set(
+                screen,
+                Saved {
+                    display: desktop().id,
+                    rect,
+                },
+            );
+            let _ = self.store.save(&self.places);
+        }
     }
 
     pub fn apply(&mut self, step: TourStep, cx: &mut Context<Self>) {
@@ -271,6 +413,53 @@ impl ResidentDemo {
                 self.caption = format!("ランチャーに「{text}」と打った → 名前で絞り込んだ").into();
             }
             TourStep::LauncherEnter => self.launcher.update(cx, |v, cx| v.open_selected(cx)),
+            TourStep::Drag(screen, dx, dy) => {
+                self.nudge(screen, dx, dy);
+                self.remember(screen);
+                let off = self.rect(screen).is_some_and(|r| {
+                    let d = desktop();
+                    r.x < 0. || r.y < 0. || r.x + r.w > d.w || r.y + r.h > d.h
+                });
+                self.caption = format!(
+                    "{}の題名の帯をつかんで動かした → 今の位置を覚えた{}",
+                    title(screen),
+                    if off {
+                        "（一部がデスクトップの外にはみ出している）"
+                    } else {
+                        ""
+                    }
+                )
+                .into();
+            }
+            TourStep::Resize(screen, w, h) => {
+                if let Some(r) = &mut self.rects[index(screen)] {
+                    r.w = w;
+                    r.h = h;
+                }
+                self.remember(screen);
+                self.caption = format!(
+                    "{}の右下の角をつかんで {w}×{h} に縮めた → 今の大きさを覚えた",
+                    title(screen)
+                )
+                .into();
+            }
+            TourStep::Restart => {
+                // 終了するときに見えている窓の位置を覚え、起動し直したら保存先から読み直す
+                for screen in Screen::ALL {
+                    self.remember(screen);
+                }
+                self.state = Resident::new();
+                self.state.handle(Event::Open(Screen::Compose));
+                self.places = self.store.load();
+                self.rects = [None; 3];
+                self.rects[index(Screen::Compose)] =
+                    Some(placed(Screen::Compose, &self.places).rect);
+                self.stack.retain(|l| *l != Layer::Screen(Screen::Compose));
+                self.stack.push(Layer::Screen(Screen::Compose));
+                self.caption =
+                    "アプリを終了して起動し直した → 覚えた位置を保存先から読み直し、要望入力画面を出した"
+                        .into();
+            }
         }
         cx.notify();
     }
@@ -293,6 +482,13 @@ impl ResidentDemo {
     fn handle(&mut self, event: Event, what: &str, cx: &mut Context<Self>) {
         let result = match self.state.handle(event) {
             Action::Show { screen, fresh } => {
+                // 隠していた画面は、本物と同じく新しい窓を、覚えた位置（無ければ初めての位置）に開く
+                let mut where_ = String::new();
+                if fresh {
+                    let p = placed(screen, &self.places);
+                    where_ = describe(screen, self.places.get(screen), &p.rect);
+                    self.rects[index(screen)] = Some(p.rect);
+                }
                 if fresh {
                     match screen {
                         Screen::Compose => {}
@@ -303,7 +499,7 @@ impl ResidentDemo {
                     }
                 }
                 if fresh {
-                    format!("{}を前面に出した", title(screen))
+                    format!("{}を前面に出した（{where_}）", title(screen))
                 } else {
                     format!(
                         "後ろにあった{}を前面に出した（中身はそのまま）",
@@ -312,13 +508,18 @@ impl ResidentDemo {
                 }
             }
             Action::Hide { screen, focus } => {
+                self.remember(screen);
+                self.rects[index(screen)] = None;
                 let back = match focus {
                     Focus::Keep => String::new(),
                     Focus::Screen(back) => format!("、{}へ戻した", title(back)),
                     Focus::OtherApp => "、直前の他のアプリへフォーカスを返した".into(),
                     Focus::HideApp => "。見えている画面が無いので、直前の他のアプリへ戻した".into(),
                 };
-                format!("{}だけを隠した{back}", title(screen))
+                format!(
+                    "{}だけを隠した{back}（位置と大きさを覚えた）",
+                    title(screen)
+                )
             }
             Action::Quit => "終了した".into(),
             Action::Nothing => "見えたまま、他のアプリの後ろに回った".into(),
@@ -359,7 +560,7 @@ impl ResidentDemo {
                     .child("•••"),
             );
         div()
-            .h(px(26.))
+            .h(px(MENU_BAR_HEIGHT))
             .px_3()
             .flex()
             .flex_row()
@@ -401,7 +602,7 @@ impl ResidentDemo {
         };
         div()
             .absolute()
-            .top(px(26.))
+            .top(px(MENU_BAR_HEIGHT))
             .right(px(48.))
             .w(px(280.))
             .py_1()
@@ -435,6 +636,7 @@ impl ResidentDemo {
                 .child(div().text_color(color).child(label))
         };
         div()
+            .h(px(STATUS_HEIGHT))
             .px_4()
             .py_2()
             .flex()
@@ -450,7 +652,42 @@ impl ResidentDemo {
                     .gap_6()
                     .children(Screen::ALL.map(chip)),
             )
+            .child(self.render_saved())
             .child(div().text_color(rgb(0xe6e6e6)).child(self.caption.clone()))
+            .into_any_element()
+    }
+
+    /// 保存先に覚えている位置と大きさ。起動し直しても、ここに書いたものから出す
+    fn render_saved(&self) -> AnyElement {
+        let saved = self.store.load();
+        let item = |screen: Screen| {
+            let value = match saved.get(screen) {
+                Some(s) => format!(
+                    "x {} y {}・{}×{}",
+                    s.rect.x.round(),
+                    s.rect.y.round(),
+                    s.rect.w.round(),
+                    s.rect.h.round()
+                ),
+                None => "まだ無い".into(),
+            };
+            div()
+                .flex()
+                .flex_row()
+                .gap_1()
+                .child(
+                    div()
+                        .text_color(rgb(0x8a8a8a))
+                        .child(format!("{}:", title(screen))),
+                )
+                .child(div().text_color(rgb(0x9cc4ff)).child(value))
+        };
+        div()
+            .flex()
+            .flex_row()
+            .gap_6()
+            .child(div().text_color(rgb(0x8a8a8a)).child("覚えた位置"))
+            .children(Screen::ALL.map(item))
             .into_any_element()
     }
 
@@ -462,11 +699,7 @@ impl ResidentDemo {
                 if self.state.visibility(screen) == Visibility::Hidden {
                     return None;
                 }
-                let (x, y, w, h) = match screen {
-                    Screen::Compose => (24., 20., 600., 540.),
-                    Screen::Clipboard => (580., 36., 580., 480.),
-                    Screen::Launcher => (330., 120., 540., 380.),
-                };
+                let Rect { x, y, w, h } = self.rect(screen)?;
                 let body = match screen {
                     Screen::Compose => self.composer.clone().into_any_element(),
                     Screen::Clipboard => self.clipboard.clone().into_any_element(),
@@ -547,6 +780,40 @@ impl ResidentDemo {
     }
 }
 
+fn index(screen: Screen) -> usize {
+    Screen::ALL.iter().position(|s| *s == screen).unwrap()
+}
+
+/// 本物と同じ規則で、デスクトップの上に出す場所を決める。
+fn placed(screen: Screen, places: &Places) -> place::Placement {
+    let d = desktop();
+    place::place(
+        screen,
+        places.get(screen),
+        std::slice::from_ref(&d),
+        &d,
+        demo_size(screen),
+    )
+}
+
+/// 出した場所を、覚えた位置と比べて説明する。
+fn describe(screen: Screen, saved: Option<&Saved>, rect: &Rect) -> String {
+    match saved {
+        None => match screen {
+            Screen::Compose => "初めてなので真ん中に出した".into(),
+            Screen::Clipboard | Screen::Launcher => "初めてなので上寄りの真ん中に出した".into(),
+        },
+        Some(s) if s.rect == *rect => "覚えた位置と大きさで出した".into(),
+        Some(s) => format!(
+            "覚えた位置 x {} y {} でははみ出すので、デスクトップの内側へ寄せて x {} y {} に出した",
+            s.rect.x.round(),
+            s.rect.y.round(),
+            rect.x.round(),
+            rect.y.round()
+        ),
+    }
+}
+
 /// デモの窓の題名と説明で使う画面の呼び名。
 fn title(screen: Screen) -> &'static str {
     match screen {
@@ -599,6 +866,8 @@ impl Render for ResidentDemo {
                     .flex_1()
                     .min_h_0()
                     .relative()
+                    // はみ出した窓は、本物の画面の縁と同じく見えなくする
+                    .overflow_hidden()
                     .bg(rgb(0x3b4252))
                     .children(windows),
             )

@@ -13,6 +13,7 @@ use std::time::SystemTime;
 use ::launcher::usage::{FileUsageStore, MemoryUsageStore};
 use ::launcher::{AppSource, DirSource, OpenCommand};
 use ::resident::Screen;
+use ::resident::place::{FilePlaceStore, Saved};
 use clipboard_history::History;
 use gpui::{
     AnyView, App, AppContext, Application, Bounds, Pixels, Size, Window, WindowBounds,
@@ -49,14 +50,13 @@ pub fn window_size(screen: Screen) -> Size<Pixels> {
     }
 }
 
-/// 常駐の起動で画面を出すウィンドウ。画面の真ん中に置き、前面に出してキー入力を受ける。
-pub fn resident_window(screen: Screen, cx: &App) -> WindowOptions {
+/// 常駐の起動で画面を出すウィンドウ。前に出したときの位置と大きさ（`saved`、無ければ初めての位置）に置き、
+/// 前面に出してキー入力を受ける。位置の決め方は `resident::place::place` にある
+pub fn resident_window(screen: Screen, saved: Option<&Saved>, cx: &App) -> WindowOptions {
+    let (display_id, bounds) = crate::resident::window_bounds(screen, saved, cx);
     WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-            None,
-            window_size(screen),
-            cx,
-        ))),
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        display_id,
         focus: true,
         kind: WindowKind::Normal,
         ..Default::default()
@@ -191,12 +191,13 @@ pub fn open_demo(
                 })
                 .into()
             }
-            // MYTOOL_DEMO は要望入力画面の台本。ほかの画面は作り物のデータで動かす
+            // MYTOOL_DEMO は要望入力画面の台本（window-position だけは位置を覚える流れの台本）。ほかの画面は作り物のデータで動かす
             DemoScreen::Resident => {
-                let composer = demo_composer(name, data_dir, cx);
+                let (composer_script, tour) = crate::resident_demo::tour(name);
+                let composer = demo_composer(composer_script, data_dir, cx);
                 cx.new(|cx| {
                     let mut demo = ResidentDemo::new(composer, cx);
-                    demo.play_tour(cx);
+                    demo.play_tour(tour, cx);
                     demo
                 })
                 .into()
@@ -337,6 +338,7 @@ fn run_resident(screen: Option<&str>) {
             menu: Box::new(::resident::macos::Tray::default()),
             hotkey: Box::new(::resident::macos::Hotkey::default()),
             presence: Rc::new(::resident::macos::App::new().expect("メインスレッドの外にいる")),
+            places: Rc::new(FilePlaceStore::new(&data_dir)),
         };
         resident::start(cx, shell, screens, first);
     });

@@ -9,6 +9,7 @@ use clipboard_history::{FakePasteboard, History};
 use gpui::{AnyWindowHandle, AppContext, Entity, Focusable, TestAppContext};
 use launcher::AppSource;
 use request::store::RequestStore;
+use resident::place::{MemoryPlaceStore, Rect};
 use resident::{Emit, Event, GlobalHotkey, MenuEntry, Presence, Screen, Shortcut, StatusMenu};
 
 use crate::clipboard::{self, ClipboardScreen, POLL_INTERVAL};
@@ -17,7 +18,7 @@ use crate::demo::ScriptedAssistant;
 use crate::launcher::{self as launcher_view, LauncherView};
 use crate::launcher_demo::{FakeApps, FakeOpener};
 use crate::resident::{Running, Screens, Shell, start};
-use crate::resident_demo::{Layer, ResidentDemo, TOUR, TourStep};
+use crate::resident_demo::{Layer, PLACE_TOUR, ResidentDemo, TOUR, TourStep};
 
 use Screen::{Clipboard, Compose, Launcher};
 
@@ -124,6 +125,11 @@ impl Started<'_> {
 }
 
 fn start_with_fakes(cx: &mut TestAppContext) -> Started<'_> {
+    start_with_places(cx, Rc::new(MemoryPlaceStore::default()))
+}
+
+/// 位置と大きさの保存先を渡して起動する。`places` は前の起動で保存した中身のつもり
+fn start_with_places(cx: &mut TestAppContext, places: Rc<MemoryPlaceStore>) -> Started<'_> {
     let tmp = tempfile::tempdir().unwrap();
     let presence = Rc::new(FakePresence::default());
     let entries = Rc::new(RefCell::new(Vec::new()));
@@ -134,6 +140,7 @@ fn start_with_fakes(cx: &mut TestAppContext) -> Started<'_> {
         menu: Box::new(FakeMenu(entries.clone())),
         hotkey: Box::new(FakeHotkey(registered.clone())),
         presence: presence.clone(),
+        places,
     };
     let store = Box::new(RequestStore::new(tmp.path()));
     let (running, compose, clipboard, launcher) = cx.update(|cx| {
@@ -182,6 +189,123 @@ fn start_with_fakes(cx: &mut TestAppContext) -> Started<'_> {
         registered,
         _tmp: tmp,
     }
+}
+
+/// その画面のウィンドウの位置と大きさ（x, y, 幅, 高さ）。
+fn bounds_of(s: &mut Started<'_>, screen: Screen) -> (f32, f32, f32, f32) {
+    let window = s.window(screen).expect("その画面は開いていない");
+    let b = window.update(s.cx, |_, w, _| w.bounds()).unwrap();
+    (
+        b.origin.x.into(),
+        b.origin.y.into(),
+        b.size.width.into(),
+        b.size.height.into(),
+    )
+}
+
+/// テストの主の画面（幅 1920・高さ 1080）の見分けの名前。保存ファイルに書く値
+fn test_display(cx: &mut TestAppContext) -> String {
+    cx.update(|cx| cx.primary_display().unwrap().uuid().unwrap().to_string())
+}
+
+#[gpui::test]
+fn first_time_compose_is_centered_and_launcher_and_history_sit_high(cx: &mut TestAppContext) {
+    let mut s = start_with_fakes(cx);
+    // 760×640 を 1920×1080 の真ん中に: x = 580、y = 220
+    assert_eq!(bounds_of(&mut s, Compose), (580., 220., 760., 640.));
+    s.send(Event::Toggle(Launcher));
+    // 上と下の余白を 1 : 3 に: 余白 1080 - 440 = 640 の 1/4 で y = 160
+    assert_eq!(bounds_of(&mut s, Launcher), (640., 160., 640., 440.));
+    s.send(Event::Toggle(Clipboard));
+    // 余白 1080 - 560 = 520 の 1/4 で y = 130
+    assert_eq!(bounds_of(&mut s, Clipboard), (640., 130., 640., 560.));
+}
+
+#[gpui::test]
+fn resized_screen_comes_back_with_the_same_size_after_hiding(cx: &mut TestAppContext) {
+    let places = Rc::new(MemoryPlaceStore::default());
+    let mut s = start_with_places(cx, places.clone());
+    s.send(Event::Toggle(Launcher));
+    let window = s.window(Launcher).unwrap();
+    s.cx.simulate_window_resize(window, gpui::size(gpui::px(800.), gpui::px(500.)));
+    s.cx.run_until_parked();
+    // 大きさを変えた時点で、隠す前に保存している（隠さずに終わっても次に使える）。動かしていない要望入力画面は書かない
+    let display = test_display(s.cx);
+    assert_eq!(
+        places.text(),
+        format!("launcher\t{display}\t640\t160\t800\t500\n")
+    );
+
+    s.send(Event::Toggle(Launcher));
+    assert!(s.window(Launcher).is_none());
+    s.send(Event::Toggle(Launcher));
+    // 開き直した新しいウィンドウが、覚えた大きさで出る
+    assert!(s.window(Launcher) != Some(window));
+    assert_eq!(bounds_of(&mut s, Launcher), (640., 160., 800., 500.));
+}
+
+#[gpui::test]
+fn after_restart_each_screen_opens_where_it_was_saved(cx: &mut TestAppContext) {
+    let display = test_display(cx);
+    // 前の起動で保存した中身。要望入力画面は左上寄り、ランチャーは右下寄り
+    let places = Rc::new(MemoryPlaceStore::new(&format!(
+        "compose\t{display}\t40\t60\t700\t600\nlauncher\t{display}\t1200\t600\t600\t400\n"
+    )));
+    let mut s = start_with_places(cx, places);
+    assert_eq!(bounds_of(&mut s, Compose), (40., 60., 700., 600.));
+    s.send(Event::Toggle(Launcher));
+    assert_eq!(bounds_of(&mut s, Launcher), (1200., 600., 600., 400.));
+    // 覚えていないクリップボード履歴は、初めての位置
+    s.send(Event::Toggle(Clipboard));
+    assert_eq!(bounds_of(&mut s, Clipboard), (640., 130., 640., 560.));
+}
+
+#[gpui::test]
+fn saved_on_a_detached_display_opens_in_the_center_of_the_main_display(cx: &mut TestAppContext) {
+    // 外付けの画面（今はつながっていない）の上で覚えた位置
+    let places = Rc::new(MemoryPlaceStore::new(
+        "launcher\tdetached-display\t2500\t300\t700\t500\n",
+    ));
+    let mut s = start_with_places(cx, places);
+    s.send(Event::Toggle(Launcher));
+    // 覚えた大きさ 700×500 のまま、1920×1080 の真ん中に: x = 610、y = 290
+    assert_eq!(bounds_of(&mut s, Launcher), (610., 290., 700., 500.));
+}
+
+#[gpui::test]
+fn saved_partly_off_the_display_is_pulled_inside(cx: &mut TestAppContext) {
+    let display = test_display(cx);
+    // 右へ 200 はみ出していた
+    let places = Rc::new(MemoryPlaceStore::new(&format!(
+        "clipboard\t{display}\t1480\t100\t640\t560\n"
+    )));
+    let mut s = start_with_places(cx, places);
+    s.send(Event::Toggle(Clipboard));
+    // 右端を画面の右端にそろえる: x = 1920 - 640 = 1280
+    assert_eq!(bounds_of(&mut s, Clipboard), (1280., 100., 640., 560.));
+}
+
+#[gpui::test]
+fn broken_saved_file_still_opens_screens_at_the_first_place(cx: &mut TestAppContext) {
+    let places = Rc::new(MemoryPlaceStore::new(
+        "\u{0}壊れた\tファイル\nlauncher\tx\n",
+    ));
+    let mut s = start_with_places(cx, places);
+    assert_eq!(bounds_of(&mut s, Compose), (580., 220., 760., 640.));
+    s.send(Event::Toggle(Launcher));
+    assert_eq!(bounds_of(&mut s, Launcher), (640., 160., 640., 440.));
+}
+
+#[gpui::test]
+fn quitting_saves_where_the_shown_screens_are(cx: &mut TestAppContext) {
+    let places = Rc::new(MemoryPlaceStore::default());
+    let mut s = start_with_places(cx, places.clone());
+    let display = test_display(s.cx);
+    s.send(Event::Quit);
+    assert_eq!(
+        places.text(),
+        format!("compose\t{display}\t580\t220\t760\t640\n")
+    );
 }
 
 #[gpui::test]
@@ -476,6 +600,26 @@ fn run_tour(
     &mut gpui::VisualTestContext,
     Vec<String>,
 ) {
+    let (demo, vcx, after) = run_steps(cx, TOUR);
+    (demo, vcx, after.into_iter().map(|a| a.caption).collect())
+}
+
+/// 台本の 1 手のあとの様子。
+struct After {
+    caption: String,
+    /// ランチャーの窓の位置と大きさ（隠していれば None）
+    launcher: Option<Rect>,
+    clipboard: Option<Rect>,
+}
+
+fn run_steps<'a>(
+    cx: &'a mut TestAppContext,
+    tour: &'static [(u64, TourStep)],
+) -> (
+    Entity<ResidentDemo>,
+    &'a mut gpui::VisualTestContext,
+    Vec<After>,
+) {
     let tmp = tempfile::tempdir().unwrap();
     let store = Box::new(RequestStore::new(tmp.path()));
     let (demo, vcx) = cx.add_window_view(|_, cx| {
@@ -483,15 +627,88 @@ fn run_tour(
             cx.new(|cx| Composer::new(Rc::new(ScriptedAssistant::new(vec![])), store, cx));
         ResidentDemo::new(composer, cx)
     });
-    let mut captions = Vec::new();
-    for (_, step) in TOUR {
+    let mut after = Vec::new();
+    for (_, step) in tour {
         demo.update(vcx, |demo, cx| demo.apply(*step, cx));
         // 画面からの知らせと、クリップボードを見に行く処理を進める
         vcx.executor().advance_clock(POLL_INTERVAL);
         vcx.run_until_parked();
-        captions.push(demo.read_with(vcx, |d, _| d.caption().to_string()));
+        after.push(demo.read_with(vcx, |d, _| After {
+            caption: d.caption().to_string(),
+            launcher: d.rect(Launcher),
+            clipboard: d.rect(Clipboard),
+        }));
     }
-    (demo, vcx, captions)
+    (demo, vcx, after)
+}
+
+/// 位置の台本: 動かして隠し、出し直すと同じ位置と大きさで出る。はみ出した位置は寄せる。起動し直しても同じ位置に出る
+#[gpui::test]
+fn place_tour_reopens_where_the_window_was_left(cx: &mut TestAppContext) {
+    let (demo, vcx, after) = run_steps(cx, PLACE_TOUR);
+    let step = |i: usize| PLACE_TOUR[i].1;
+    let at = |i: usize| &after[i];
+
+    // 0: 初めて出す → 上寄りの真ん中（デスクトップ 1200×690 に 540×380: x = 330、y = (690 - 380) / 4 = 77.5）
+    assert!(matches!(
+        step(0),
+        TourStep::Event(Event::Toggle(Launcher), _)
+    ));
+    assert_eq!(at(0).launcher, Some(Rect::new(330., 77.5, 540., 380.)));
+    assert!(at(0).caption.contains("初めてなので上寄りの真ん中に出した"));
+
+    // 1, 2: 動かして縮めた
+    assert!(matches!(step(1), TourStep::Drag(Launcher, ..)));
+    assert!(matches!(step(2), TourStep::Resize(Launcher, ..)));
+    let moved = at(2).launcher.unwrap();
+    assert_eq!(moved, Rect::new(630., 307.5, 440., 300.));
+
+    // 3: 隠した → 4: 出し直すと、隠す前と同じ位置と大きさ
+    assert_eq!(at(3).launcher, None);
+    assert_eq!(at(4).launcher, Some(moved));
+    assert!(at(4).caption.contains("覚えた位置と大きさで出した"));
+
+    // 5: 右へ動かして、一部をデスクトップの外へはみ出させた（x = 890、幅 440 で右端 1330 > 1200）
+    assert_eq!(at(5).launcher.unwrap().x, 890.);
+    assert!(at(5).caption.contains("はみ出している"));
+    // 6, 7: 隠して出し直すと、右端をデスクトップの右端にそろえる（x = 1200 - 440 = 760）
+    let pulled = Rect::new(760., 307.5, 440., 300.);
+    assert_eq!(at(7).launcher, Some(pulled));
+    assert!(
+        at(7)
+            .caption
+            .contains("覚えた位置 x 890 y 308 でははみ出すので、デスクトップの内側へ寄せて x 760 y 308 に出した"),
+        "{}",
+        at(7).caption
+    );
+
+    // 8: 起動し直した → ランチャーは隠れている
+    assert!(matches!(step(8), TourStep::Restart));
+    assert_eq!(at(8).launcher, None);
+    // 9: 出すと、終了する前の位置（保存先から読み直した値）
+    assert_eq!(at(9).launcher, Some(pulled));
+    assert!(at(9).caption.contains("覚えた位置と大きさで出した"));
+
+    // 10: 覚えていないクリップボード履歴は、初めての位置（580×480: x = 310、y = (690 - 480) / 4 = 52.5）
+    assert_eq!(at(10).clipboard, Some(Rect::new(310., 52.5, 580., 480.)));
+
+    demo.read_with(vcx, |d, _| {
+        assert!(
+            d.saved_text()
+                .contains("launcher\tデスクトップ\t760\t307.5\t440\t300")
+        );
+    });
+}
+
+/// 位置の台本は `MYTOOL_DEMO=window-position` で選ぶ。要望入力画面には会話を流さない
+#[test]
+fn place_tour_is_chosen_by_name() {
+    let (composer, tour) = crate::resident_demo::tour("window-position");
+    assert_eq!(composer, "idle");
+    assert!(tour.iter().any(|(_, s)| matches!(s, TourStep::Restart)));
+    let (composer, tour) = crate::resident_demo::tour("two-turns");
+    assert_eq!(composer, "two-turns");
+    assert_eq!(tour.len(), TOUR.len());
 }
 
 #[gpui::test]
@@ -550,7 +767,7 @@ fn demo_tour_shows_each_screen_from_the_menu_and_shortcuts(cx: &mut TestAppConte
 /// 本物のメニューの表記と、デモの台本の説明に書いたキーがずれていないか。
 #[test]
 fn demo_tour_names_the_real_shortcuts() {
-    for (_, step) in TOUR {
+    for (_, step) in TOUR.iter().chain(PLACE_TOUR) {
         if let TourStep::Event(Event::Toggle(screen), what) = step {
             assert_eq!(
                 *what,
