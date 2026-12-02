@@ -321,7 +321,7 @@ mod tests {
     }
 
     #[test]
-    fn search_matches_across_lines() {
+    fn search_finds_a_word_on_a_later_line() {
         let mut h = History::default();
         h.push("一行目\n二行目", t(0));
 

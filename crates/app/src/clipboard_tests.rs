@@ -151,7 +151,9 @@ fn no_match_shows_an_explanation(cx: &mut TestAppContext) {
     cx.simulate_input("zzz");
 
     assert!(previews(&screen, cx).is_empty());
-    assert!(cx.debug_bounds("empty").is_some());
+    assert!(cx.debug_bounds("no-match").is_some());
+    // 履歴そのものが 0 件のときの使い方の説明とは別の表示になる
+    assert!(cx.debug_bounds("empty-history").is_none());
 }
 
 #[gpui::test]
@@ -165,7 +167,8 @@ fn empty_history_shows_how_to_use_it(cx: &mut TestAppContext) {
     );
 
     assert!(previews(&screen, cx).is_empty());
-    assert!(cx.debug_bounds("empty").is_some());
+    assert!(cx.debug_bounds("empty-history").is_some());
+    assert!(cx.debug_bounds("no-match").is_none());
 
     // Enter を押しても何も起きない
     cx.simulate_keystrokes("enter");
@@ -266,10 +269,41 @@ fn the_restore_demo_ends_with_a_restored_search_result(cx: &mut TestAppContext) 
 
 #[gpui::test]
 fn demo_scenarios_never_touch_the_real_clipboard(cx: &mut TestAppContext) {
-    for name in ["list", "search", "empty", "restore"] {
-        assert!(clipboard_demo::scenario(name, t(0)).is_some(), "{name}");
-    }
     assert!(clipboard_demo::scenario("unknown", t(0)).is_none());
-    // テストの側の偽のクリップボード（gpui の TestPlatform）は空のまま
+    let clock = TestClock::at(0);
+    cx.update(text_area::bind_keys);
+    for name in ["list", "search", "empty", "restore"] {
+        let (h, fake, steps) = clipboard_demo::scenario(name, t(0)).unwrap();
+        let now = clock.clock();
+        let (screen, vcx) = cx.add_window_view(|window, cx| {
+            let screen = ClipboardScreen::new(h, fake, now, cx);
+            screen.focus_search(window, cx);
+            screen
+        });
+        screen.update(vcx, |s, cx| s.run_script(steps, cx));
+        vcx.executor().advance_clock(Duration::from_secs(30));
+        vcx.run_until_parked();
+    }
+    // 台本を最後まで流しても、gpui 側のクリップボード（本物の代わりの TestPlatform のもの）は空のまま。
+    // restore の台本が Enter で書いた先は FakeClipboard だけ
     assert!(cx.update(|cx| cx.read_from_clipboard()).is_none());
+}
+
+#[gpui::test]
+fn clicking_a_row_puts_it_back_on_the_clipboard(cx: &mut TestAppContext) {
+    let clock = TestClock::at(100);
+    let clipboard = Rc::new(FakeClipboard::new(Some("b")));
+    let (screen, cx) = open(
+        cx,
+        history(&[(0, "a"), (1, "b")]),
+        clipboard.clone(),
+        &clock,
+    );
+
+    let row = cx.debug_bounds("row-1").expect("2 行目が描かれていない");
+    cx.simulate_click(row.center(), gpui::Modifiers::none());
+
+    assert_eq!(clipboard.content().as_deref(), Some("a"));
+    assert_eq!(previews(&screen, cx), ["a", "b"]);
+    assert_eq!(selected(&screen, cx), "a");
 }

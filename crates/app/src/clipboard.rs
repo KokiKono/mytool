@@ -278,6 +278,7 @@ impl ClipboardScreen {
         // 行は普通の積み方にして本文の幅を行の幅から決め、時刻は右端に重ねて置く
         div()
             .id(("row", i))
+            .debug_selector(move || format!("row-{i}"))
             .relative()
             .px_3()
             .py_1p5()
@@ -312,20 +313,23 @@ impl ClipboardScreen {
     }
 
     fn render_empty(&self) -> AnyElement {
-        let (title, body): (SharedString, &str) = if self.history.is_empty() {
+        let (selector, title, body): (&'static str, SharedString, &str) = if self.history.is_empty()
+        {
             (
+                "empty-history",
                 "まだ履歴がありません".into(),
                 "ほかのアプリで文字列をコピーすると、ここに新しい順に並びます。\n↑↓ で選んで Enter を押すと、その文字列をもう一度クリップボードに入れます。",
             )
         } else {
             (
+                "no-match",
                 format!("「{}」を含む履歴はありません", self.query.trim()).into(),
                 "検索欄の文字を消すと、すべての履歴に戻ります。",
             )
         };
         div()
             .id("empty")
-            .debug_selector(|| "empty".into())
+            .debug_selector(|| selector.into())
             .flex()
             .flex_col()
             .gap_2()
