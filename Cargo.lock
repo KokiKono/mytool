@@ -2998,6 +2998,9 @@ name = "launcher"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
  "plist",
  "serde",
  "serde_json",

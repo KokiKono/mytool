@@ -25,6 +25,8 @@ mod clipboard_tests;
 #[cfg(test)]
 mod launcher_files_tests;
 #[cfg(test)]
+mod launcher_icons_tests;
+#[cfg(test)]
 mod launcher_tests;
 #[cfg(test)]
 mod new_request_tests;

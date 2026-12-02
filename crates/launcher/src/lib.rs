@@ -7,12 +7,14 @@
 //! - [`calc`] — 検索欄に打った計算式を読んで、答えを出す
 //! - [`files`] — 利用者のファイルを名前で探す。索引（Spotlight）は [`files::FileIndex`] の向こうに置き、待ち方と古い結果の捨て方は [`files::FileLookup`] にある
 //! - [`fit`] — 行の幅に収まらない名前を、末尾を「…」にして切る
+//! - [`icons`] — 候補の行に出すアイコンを取り出す部分（[`icons::IconSource`]）と、一度読んだものを覚えておく規則（[`icons::IconCache`]）
 //! - [`usage`] — 開いた回数と最後に開いた時刻の記録と、そこから出すよく使う度合い。保存は [`usage::UsageStore`] の向こうに置く
 
 pub mod bundle;
 pub mod calc;
 pub mod files;
 pub mod fit;
+pub mod icons;
 pub mod matcher;
 mod source;
 mod state;

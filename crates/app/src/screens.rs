@@ -29,7 +29,7 @@ use crate::asker::{Asker, OnThread};
 use crate::clipboard::{self, ClipboardScreen, Clock};
 use crate::composer::Composer;
 use crate::launcher::LauncherView;
-use crate::launcher_demo::{FakeApps, FakeFiles, FakeOpener};
+use crate::launcher_demo::{FakeApps, FakeFiles, FakeIcons, FakeOpener};
 use crate::resident::{Screens, Shell};
 use crate::resident_demo::ResidentDemo;
 use crate::root::Root;
@@ -211,6 +211,8 @@ pub fn open_demo(
                         opener,
                     );
                     view.set_home(Some(PathBuf::from(launcher_demo::HOME)));
+                    // アイコンも作り物（一色の四角）にする。手元のアプリやファイルのアイコンは読まない
+                    view.enable_icons(Arc::new(FakeIcons::default()));
                     view.run_script(steps, window, cx);
                     view
                 })
@@ -392,6 +394,8 @@ fn run_resident(screen: Option<&str>) {
                     view.enable_files(Rc::new(Spotlight::new(home.clone())), Rc::new(OpenCommand));
                 }
                 view.set_home(home);
+                // アイコンは Finder と同じもの（NSWorkspace）を、別のスレッドで読む
+                view.enable_icons(Arc::new(::launcher::icons::WorkspaceIcons));
                 view
             }),
             settings: cx.new(|cx| SettingsView::new(shortcut_store.load(), cx)),
