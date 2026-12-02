@@ -11,10 +11,10 @@ pub mod root;
 pub mod text_area;
 
 #[cfg(test)]
+mod clipboard_tests;
+#[cfg(test)]
 mod launcher_tests;
 #[cfg(test)]
 mod resident_tests;
-#[cfg(test)]
-mod clipboard_tests;
 #[cfg(test)]
 mod tests;
