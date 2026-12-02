@@ -45,7 +45,28 @@ impl AppEntry {
     pub fn has_other_file_name(&self) -> bool {
         self.name != self.file_name
     }
+
+    /// 候補の行に添える、アプリのあるフォルダ。
+    /// ほとんどのアプリがある `/Applications` と `/System/Applications` の直下なら、どの行も同じ値になって目で追う邪魔になるので `None`。
+    /// それ以外（`~/Applications` や `/Applications/Utilities` のような 1 段下）は出す。`home` の下は `~` で書く
+    pub fn folder_label(&self, home: Option<&Path>) -> Option<String> {
+        let folder = self.path.parent()?;
+        if COMMON_FOLDERS.iter().any(|f| folder == Path::new(f)) {
+            return None;
+        }
+        let under_home = home
+            .filter(|h| !h.as_os_str().is_empty())
+            .and_then(|h| folder.strip_prefix(h).ok());
+        Some(match under_home {
+            Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+            Some(rest) => format!("~/{}", rest.display()),
+            None => folder.display().to_string(),
+        })
+    }
 }
+
+/// 候補の行にフォルダを添えないフォルダ
+const COMMON_FOLDERS: [&str; 2] = ["/Applications", "/System/Applications"];
 
 /// アプリの一覧を集める。
 pub trait AppSource {
@@ -262,6 +283,37 @@ mod tests {
         // 合成できない組み合わせはそのまま残す
         assert_eq!(compose_kana("あ\u{3099}"), "あ\u{3099}");
         assert_eq!(compose_kana("Mail"), "Mail");
+    }
+
+    #[test]
+    fn folder_label_is_hidden_only_for_the_common_folders() {
+        let home = Path::new("/home-for-test");
+        let label = |path: &str| AppEntry::new("X", path).folder_label(Some(home));
+        // どの行も同じになるフォルダは出さない
+        assert_eq!(label("/Applications/Mail.app"), None);
+        assert_eq!(label("/System/Applications/Notes.app"), None);
+        // 1 段下のフォルダは出す
+        assert_eq!(
+            label("/Applications/Utilities/Terminal.app").as_deref(),
+            Some("/Applications/Utilities")
+        );
+        assert_eq!(
+            label("/System/Applications/Utilities/Terminal.app").as_deref(),
+            Some("/System/Applications/Utilities")
+        );
+        // ホームの下は ~ で書く
+        assert_eq!(
+            label("/home-for-test/Applications/Notes.app").as_deref(),
+            Some("~/Applications")
+        );
+        assert_eq!(label("/home-for-test/Notes.app").as_deref(), Some("~"));
+        // ホームが分からなければそのまま
+        assert_eq!(
+            AppEntry::new("X", "/home-for-test/Applications/Notes.app")
+                .folder_label(None)
+                .as_deref(),
+            Some("/home-for-test/Applications")
+        );
     }
 
     #[test]

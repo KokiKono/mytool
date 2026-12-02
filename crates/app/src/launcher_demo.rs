@@ -9,40 +9,57 @@ use launcher::{AppEntry, AppSource, Opener};
 
 use crate::launcher::Step;
 
-/// 作り物のアプリの、表示名とファイル名（`.app` を除く）。実在の製品名は避ける。
-/// 日本語の表示名を持つもの（Finder で日本語の名前が出るアプリ）と、表示名がファイル名と同じものを混ぜる
-const APPS: &[(&str, &str)] = &[
-    // 表示名が長く、行に収まらないときの見え方を撮るためのもの
+/// デモのホーム。`~/Applications` に置いたアプリのパスを作るのに使う。利用者のホームのパスを画面に出さないための作り物
+pub const HOME: &str = "/home-demo";
+
+/// 作り物のアプリの、表示名・ファイル名（`.app` を除く）・置き場所のフォルダ。実在の製品名は避ける。
+/// - 日本語の表示名を持つもの（Finder で日本語の名前が出るアプリ）と、表示名がファイル名と同じものを混ぜる
+/// - 置き場所は `/Applications`・`/System/Applications` の直下（行にフォルダを出さない）と、それ以外（出す）を混ぜる。`~` は [`HOME`]
+/// - 「画像をまとめて…」は、表示名が長く行に収まらないときの見え方を撮るためのもの
+const APPS: &[(&str, &str, &str)] = &[
     (
         "画像をまとめて縮小して書き出す変換ツール・プロフェッショナル版",
         "Batch Image Resizer",
+        "/Applications/Graphics Tools",
     ),
-    ("計算機", "Calculator"),
-    ("カレンダー", "Calendar"),
-    ("Clock Face", "Clock Face"),
-    ("Code Studio", "Code Studio"),
-    ("カラーピッカー", "Color Picker"),
-    ("Comic Reader", "Comic Reader"),
-    ("辞書", "Dictionary"),
-    ("Doodle Canvas", "Doodle Canvas"),
-    ("メール", "Mail"),
-    ("マップ", "Maps"),
-    ("Music Composer", "Music Composer"),
-    ("メモ", "Notes"),
-    ("Paint Pad", "Paint Pad"),
-    ("写真ビューア", "Photo Viewer"),
-    ("Pocket Scanner", "Pocket Scanner"),
-    ("スクリーンキャプチャ", "Screen Capture"),
-    ("Sound Mixer", "Sound Mixer"),
-    ("ストップウォッチ", "Stopwatch"),
-    ("システム設定", "System Settings"),
-    ("Tea Timer", "Tea Timer"),
-    ("ターミナル", "Terminal"),
-    ("テキストエディット", "Text Editor"),
-    ("Vivid Slide Creator", "Vivid Slide Creator"),
-    ("Voice Memo Studio", "Voice Memo Studio"),
-    ("家計簿ノート", "家計簿ノート"),
-    ("写真アルバム", "写真アルバム"),
+    ("計算機", "Calculator", "/System/Applications"),
+    ("カレンダー", "Calendar", "/System/Applications"),
+    ("Clock Face", "Clock Face", "/Applications"),
+    ("Code Studio", "Code Studio", "/Applications"),
+    (
+        "カラーピッカー",
+        "Color Picker",
+        "/System/Applications/Utilities",
+    ),
+    ("Comic Reader", "Comic Reader", "~/Applications"),
+    ("辞書", "Dictionary", "/System/Applications"),
+    ("Doodle Canvas", "Doodle Canvas", "~/Applications"),
+    ("メール", "Mail", "/System/Applications"),
+    ("マップ", "Maps", "/System/Applications"),
+    ("Music Composer", "Music Composer", "/Applications"),
+    ("メモ", "Notes", "/System/Applications"),
+    ("Paint Pad", "Paint Pad", "/Applications"),
+    ("写真ビューア", "Photo Viewer", "/System/Applications"),
+    ("Pocket Scanner", "Pocket Scanner", "/Applications"),
+    (
+        "スクリーンキャプチャ",
+        "Screen Capture",
+        "/System/Applications/Utilities",
+    ),
+    ("Sound Mixer", "Sound Mixer", "/Applications"),
+    ("ストップウォッチ", "Stopwatch", "/System/Applications"),
+    ("システム設定", "System Settings", "/System/Applications"),
+    ("Tea Timer", "Tea Timer", "/Applications"),
+    ("ターミナル", "Terminal", "/System/Applications/Utilities"),
+    ("テキストエディット", "Text Editor", "/Applications"),
+    (
+        "Vivid Slide Creator",
+        "Vivid Slide Creator",
+        "/Applications",
+    ),
+    ("Voice Memo Studio", "Voice Memo Studio", "/Applications"),
+    ("家計簿ノート", "家計簿ノート", "/Applications"),
+    ("写真アルバム", "写真アルバム", "/Applications"),
 ];
 
 /// 作り物のアプリ一覧。
@@ -51,8 +68,9 @@ pub struct FakeApps;
 impl AppSource for FakeApps {
     fn apps(&self) -> Vec<AppEntry> {
         APPS.iter()
-            .map(|(name, file)| {
-                AppEntry::localized(*name, *file, format!("/Applications/{file}.app"))
+            .map(|(name, file, folder)| {
+                let folder = folder.replacen('~', HOME, 1);
+                AppEntry::localized(*name, *file, format!("{folder}/{file}.app"))
             })
             .collect()
     }
