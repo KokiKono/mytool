@@ -15,6 +15,8 @@ pub mod settings_demo;
 pub mod text_area;
 
 #[cfg(test)]
+mod clipboard_delete_tests;
+#[cfg(test)]
 mod clipboard_image_tests;
 #[cfg(test)]
 mod clipboard_tests;

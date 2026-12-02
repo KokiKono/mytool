@@ -21,6 +21,10 @@ pub enum Step {
     Enter,
     /// ⌘P。選んでいる行をピン留めする（ピン留めの行なら外す）
     TogglePin,
+    /// ⌘⌫。選んでいる行を消す
+    Delete,
+    /// ⌘Z。直前に消した行を戻す
+    Undo,
     /// 検索欄を空にする
     ClearSearch,
     /// ほかのアプリが文字列をコピーしたことにする。`types` は文字列のほかに載せる型（「履歴に残さないで」の印など）
@@ -221,6 +225,9 @@ pub const FAKE_CONCEALED: &[(&str, &str)] = &[
     ),
 ];
 
+/// `delete` の台本で、間違ってコピーしたことにして消す作り物の文字列
+pub const FAKE_MISTAKE: &str = "作り物のパスワード（間違ってコピーした例）";
+
 /// `MYTOOL_DEMO` の値から、作り物の履歴・偽のクリップボード・起動時の操作を作る。知らない値なら `None`。
 pub fn scenario(name: &str, now: SystemTime) -> Option<Demo> {
     let ms = Duration::from_millis;
@@ -332,6 +339,67 @@ pub fn scenario(name: &str, now: SystemTime) -> Option<Demo> {
                 steps,
             });
         }
+        // 間違ってコピーした作り物のパスワードを ⌘⌫ で消した直後。画面の下に「消しました ⌘Z で戻す」が出ている。
+        // screenshot.sh は起動から 4 秒で撮り、案内は消してから 5 秒出るので、1.5 秒あたりで消す
+        "delete" => {
+            pins = fake_pins(now)[..2].to_vec();
+            vec![
+                Step::Wait(ms(400)),
+                copy(FAKE_MISTAKE, &[]),
+                // 画面は 0.5 秒ごとにクリップボードを見るので、一覧に入るのを待つ
+                Step::Wait(ms(900)),
+                // 新しいコピーが入ると一番上（ピン留めの 1 行目）を選ぶので、ピン留め 2 行の下の履歴の先頭まで降りる
+                Step::Down,
+                Step::Down,
+                Step::Wait(ms(200)),
+                Step::Delete,
+            ]
+        }
+        // 消して ⌘Z で戻す流れ。ピン留めの行・検索で絞った履歴の行・画像の行を消して戻し、
+        // 最後は戻さずに置いて、案内が時間で消えるところまで録る
+        "delete-undo" => {
+            let (history, clipboard) = fake_history_with_images(now);
+            let pause = ms(1_400);
+            // record.sh は起動から 2 秒待って録り始めるので、最初の状態が映るよう間を置く
+            let mut steps = vec![Step::Wait(ms(2_500))];
+            // 1. ピン留めの 2 行目を消して戻す
+            steps.extend([Step::Down, Step::Wait(ms(700))]);
+            steps.extend([
+                Step::Delete,
+                Step::Wait(pause),
+                Step::Undo,
+                Step::Wait(pause),
+            ]);
+            // 2. 「select」で絞り、履歴の行を消して戻す。絞り込みはそのまま
+            steps.extend(typing("select", ms(180)));
+            steps.extend([Step::Wait(ms(700)), Step::Down, Step::Wait(ms(700))]);
+            steps.extend([
+                Step::Delete,
+                Step::Wait(pause),
+                Step::Undo,
+                Step::Wait(pause),
+            ]);
+            steps.extend([Step::ClearSearch, Step::Wait(ms(900))]);
+            // 3. 画像の行（ピン留め 2 行の下の、履歴の 2 行目）を消して戻す
+            for _ in 0..3 {
+                steps.extend([Step::Down, Step::Wait(ms(450))]);
+            }
+            steps.extend([
+                Step::Delete,
+                Step::Wait(pause),
+                Step::Undo,
+                Step::Wait(pause),
+            ]);
+            // 4. 1 つ上の行を消したまま置くと、案内は 5 秒で消え、もう戻せない
+            steps.extend([Step::Up, Step::Wait(ms(700))]);
+            steps.extend([Step::Delete, Step::Wait(ms(6_500))]);
+            return Some(Demo {
+                history,
+                pins: fake_pins(now)[..2].to_vec(),
+                clipboard,
+                steps,
+            });
+        }
         "concealed" => {
             // 印の無いコピーで印付きのコピーを挟む。画面は 0.5 秒ごとに見に行くので、1 件ずつ見えるよう間を空ける
             let gap = ms(700);
@@ -399,6 +467,8 @@ impl ClipboardScreen {
             Step::Down => self.select_next(cx),
             Step::Enter => self.restore_selected(cx),
             Step::TogglePin => self.toggle_pin_selected(cx),
+            Step::Delete => self.delete_selected(cx),
+            Step::Undo => self.undo_delete(cx),
             Step::ClearSearch => self
                 .search()
                 .update(cx, |search, cx| search.set_text(String::new(), cx)),
