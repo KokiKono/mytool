@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 futures = "0.3"
 gpui.workspace = true
+launcher = { path = "../launcher" }
 request = { path = "../request" }
 text_buffer = { path = "../text_buffer" }
 

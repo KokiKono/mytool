@@ -1,0 +1,12 @@
+//! アプリを名前で探して開くランチャーの、GPUI に依存しない部分。
+//!
+//! - [`matcher`] — 打った文字で名前を絞り込み、並べる順を決める
+//! - [`Launcher`] — 検索語・候補・選択位置の状態
+//! - [`AppSource`] / [`Opener`] — アプリの一覧を集める部分と、アプリを開く部分。OS に触るので trait の向こうに置く
+
+pub mod matcher;
+mod source;
+mod state;
+
+pub use source::{AppEntry, AppSource, DirSource, OpenCommand, Opener};
+pub use state::{Hit, Launcher};
