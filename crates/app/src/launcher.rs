@@ -4,17 +4,20 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use clipboard_history::Pasteboard;
 use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
-    HighlightStyle, Hsla, IntoElement, KeyBinding, Pixels, Render, ScrollHandle, SharedString,
-    StyledText, Subscription, Task, TextRun, Window, actions, div, font, prelude::*, px, rgb,
+    HighlightStyle, Hsla, Image, ImageFormat, IntoElement, KeyBinding, ObjectFit, Pixels, Render,
+    ScrollHandle, SharedString, StyledText, Subscription, Task, TextRun, Window, actions, div,
+    font, img, prelude::*, px, rgb,
 };
 use launcher::calc::CalcRow;
 use launcher::files::{FileHit, FileIndex};
 use launcher::fit::{self, ELLIPSIS};
+use launcher::icons::{ICON_PIXELS, Icon, IconCache, IconSource};
 use launcher::usage::{self, MemoryUsageStore, UsageStore};
 use launcher::{AppEntry, FileOpener, Hit, Launcher, MatchedName, Opener, Selected};
 
@@ -137,6 +140,10 @@ mod row_metrics {
     pub const FOLDER_GAP: f32 = 12.;
     /// 表示名と添えたファイル名の間（`gap_2`）
     pub const FILE_NAME_GAP: f32 = 8.;
+    /// 行の左に出すアイコンの一辺。アイコンの無い行（計算の答え・「ほかのアプリ」）も同じ幅を空け、文字の左端をそろえる
+    pub const ICON_SIZE: f32 = 22.;
+    /// アイコンと文字の間（`gap_3`）
+    pub const ICON_GAP: f32 = 12.;
     /// 測った幅と描いた幅の丸めの差で、切った後もはみ出さないための余裕
     pub const SLACK: f32 = 2.;
 }
@@ -200,6 +207,10 @@ pub struct LauncherView {
     home: Option<PathBuf>,
     /// ファイルも探すときの、索引と、開く・Finder で表示する部分（[`Self::enable_files`]）
     files: Option<(Rc<dyn FileIndex>, Rc<dyn FileOpener>)>,
+    /// 行の左に出すアイコンを取り出す部分（[`Self::enable_icons`]）。無ければアイコンの場所を空けるだけにする
+    icons: Option<Arc<dyn IconSource>>,
+    /// 一度読んだアイコン。画面を隠して出し直しても捨てない
+    icon_cache: IconCache<Arc<Image>>,
     /// 打つのが止まるのを待ってからファイルを引くタスク。打つたびに作り直し、前のものは捨てる（捨てると止まる）
     _debounce: Option<Task<()>>,
     _observe: Subscription,
@@ -259,6 +270,8 @@ impl LauncherView {
             notice: None,
             home: None,
             files: None,
+            icons: None,
+            icon_cache: IconCache::default(),
             _debounce: None,
             _observe: observe,
             _script: None,
@@ -289,6 +302,47 @@ impl LauncherView {
     pub fn enable_files(&mut self, index: Rc<dyn FileIndex>, opener: Rc<dyn FileOpener>) {
         self.files = Some((index, opener));
         self.state.enable_files(self.home.clone());
+    }
+
+    /// 行の左にアイコンを出すようにする。アイコンは描く行が出たときに別のスレッドで `source` から読み、読めるまでは空きを出す
+    pub fn enable_icons(&mut self, source: Arc<dyn IconSource>) {
+        self.icons = Some(source);
+    }
+
+    /// `path` の行のアイコンの今の状態
+    pub fn icon(&self, path: &Path) -> Icon<Arc<Image>> {
+        self.icon_cache.get(path)
+    }
+
+    /// 描く行（アプリとファイルの候補）のうち、まだ読んでいないアイコンを別のスレッドで読み始める。
+    /// 読んでいる途中・読めた・読めなかったパスは [`IconCache`] が返さないので、打ち直すたびに読み直さない
+    fn load_icons(&mut self, cx: &mut Context<Self>) {
+        let Some(source) = &self.icons else {
+            return;
+        };
+        let apps = (0..self.state.shown_hit_count())
+            .map(|i| self.state.app(&self.state.hits()[i]).path.as_path());
+        let files = self.state.file_hits().iter().map(|f| f.path.as_path());
+        let start = self.icon_cache.request(apps.chain(files));
+        for path in start {
+            let source = source.clone();
+            let read_path = path.clone();
+            let read = cx
+                .background_executor()
+                .spawn(async move { source.icon_png(&read_path, ICON_PIXELS) });
+            cx.spawn(async move |this, cx| {
+                // 読めなかったときは空きのまま出す。知らせは出さない（アイコンが無くても候補は選べる）
+                let icon = read
+                    .await
+                    .ok()
+                    .map(|png| Arc::new(Image::from_bytes(ImageFormat::Png, png)));
+                let _ = this.update(cx, |this, cx| {
+                    this.icon_cache.deliver(&path, icon);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
     }
 
     /// `due` に、ファイルを引き始める。前に待っていたものは捨てる。`due` が `None`（引かない検索語）なら待たない
@@ -567,8 +621,11 @@ impl LauncherView {
         use row_metrics::*;
         let name_size = px(NAME_SIZE);
         let small = window.rem_size() * SMALL_REM;
-        let mut available =
-            f32::from(window.viewport_size().width) - 2. * (LIST_PADDING + ROW_PADDING) - SLACK;
+        let mut available = f32::from(window.viewport_size().width)
+            - 2. * (LIST_PADDING + ROW_PADDING)
+            - ICON_SIZE
+            - ICON_GAP
+            - SLACK;
         if let Some(folder) = &row.folder {
             available -= text_width(window, folder, &[], small) + FOLDER_GAP;
         }
@@ -596,8 +653,10 @@ impl LauncherView {
         use row_metrics::*;
         let small = window.rem_size() * SMALL_REM;
         let (name, bold) = &row.name;
-        let mut width =
-            2. * (LIST_PADDING + ROW_PADDING) + text_width(window, name, bold, px(NAME_SIZE));
+        let mut width = 2. * (LIST_PADDING + ROW_PADDING)
+            + ICON_SIZE
+            + ICON_GAP
+            + text_width(window, name, bold, px(NAME_SIZE));
         if let Some(folder) = &row.folder {
             width += FOLDER_GAP + text_width(window, folder, &[], small);
         }
@@ -618,6 +677,8 @@ impl LauncherView {
         let small = window.rem_size() * SMALL_REM;
         let available = f32::from(window.viewport_size().width)
             - 2. * (LIST_PADDING + ROW_PADDING)
+            - ICON_SIZE
+            - ICON_GAP
             - FOLDER_GAP
             - text_width(window, hint, &[], small)
             - SLACK;
@@ -669,6 +730,8 @@ impl LauncherView {
                     this.state.select(0);
                     this.confirm_selected(cx);
                 }))
+                // 答えの行の文字は「=」で始まり、それと分かるので、記号は出さずに同じ幅を空ける
+                .child(Self::icon_slot("calc-icon".into()))
                 .child(
                     div()
                         .debug_selector(|| "calc-text".into())
@@ -698,12 +761,15 @@ impl LauncherView {
 
     fn render_hit(&self, index: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let row = self.row_text(index, window);
-        self.render_row("hit", index, self.state.row_of_hit(index), row, cx)
+        let hit = &self.state.hits()[index];
+        let icon = self.icon(&self.state.app(hit).path);
+        self.render_row("hit", index, self.state.row_of_hit(index), row, icon, cx)
     }
 
     fn render_file(&self, index: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let row = self.file_row_text(index, window);
-        self.render_row("file", index, self.state.row_of_file(index), row, cx)
+        let icon = self.icon(&self.state.file_hits()[index].path);
+        self.render_row("file", index, self.state.row_of_file(index), row, icon, cx)
     }
 
     /// アプリかファイルの候補の行。`kind` は要素の名前（`hit-0`・`file-0`）に使う
@@ -713,6 +779,7 @@ impl LauncherView {
         index: usize,
         row_index: usize,
         row: RowText,
+        icon: Icon<Arc<Image>>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let selected = self.state.selected_index() == Some(row_index);
@@ -769,6 +836,7 @@ impl LauncherView {
                 this.state.select(row_index);
                 this.confirm_selected(cx);
             }))
+            .child(Self::render_icon(format!("{kind}-{index}-icon"), icon))
             .child(
                 div()
                     .flex_1()
@@ -781,6 +849,7 @@ impl LauncherView {
                     // 表示名は row_text で幅に合わせて切ってある。測った幅と描いた幅がずれても、添えたファイル名を押し出さないよう表示名のほうを縮める
                     .child(
                         div()
+                            .debug_selector(move || format!("{kind}-{index}-name"))
                             .flex_shrink()
                             .min_w_0()
                             .overflow_hidden()
@@ -818,7 +887,16 @@ impl LauncherView {
                     this.focus_input(window, cx);
                 }))
                 .child(
+                    Self::icon_slot("more-apps-icon".into())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(rgb(0x8a8a8a))
+                        .child("⋯"),
+                )
+                .child(
                     div()
+                        .debug_selector(|| "more-apps-text".into())
                         .flex_1()
                         .min_w_0()
                         .whitespace_nowrap()
@@ -844,6 +922,33 @@ impl LauncherView {
                 )
                 .into_any_element(),
         )
+    }
+
+    /// 行の左の、アイコンの大きさの空き。`selector` はテストで探すための名前
+    fn icon_slot(selector: SharedString) -> gpui::Div {
+        use row_metrics::ICON_SIZE;
+        div()
+            .debug_selector(move || selector.to_string())
+            .flex_none()
+            .size(px(ICON_SIZE))
+    }
+
+    /// アプリかファイルの行の左のアイコン。読めるまでと読めなかったときは、同じ大きさの空きを出す。
+    /// 読めたときは、空きの中に `{selector}-image` という名前の要素で絵を出す
+    fn render_icon(selector: String, icon: Icon<Arc<Image>>) -> AnyElement {
+        let image = format!("{selector}-image");
+        let slot = Self::icon_slot(selector.into());
+        match icon {
+            Icon::Ready(image_data) => slot
+                .child(
+                    div()
+                        .debug_selector(move || image.clone())
+                        .size_full()
+                        .child(img(image_data).size_full().object_fit(ObjectFit::Contain)),
+                )
+                .into_any_element(),
+            Icon::Loading | Icon::Missing => slot.into_any_element(),
+        }
     }
 
     /// 何も打っていないときの、よく使うアプリと残りの見出し
@@ -991,6 +1096,7 @@ impl LauncherView {
 
 impl Render for LauncherView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.load_icons(cx);
         let calc = self.render_calc(window, cx);
         // 答えの出ない行では Enter が何もしないので、Enter の説明を出さない
         let keys = match self.state.selected_row() {

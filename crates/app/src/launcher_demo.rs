@@ -4,9 +4,13 @@
 use std::cell::RefCell;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
+use clipboard_history::ImageFormat;
+use clipboard_history::image::sample;
 use launcher::files::{FileFind, FileIndex};
+use launcher::icons::IconSource;
 use launcher::usage::Usage;
 use launcher::{AppEntry, AppSource, FileOpener, Opener};
 
@@ -192,6 +196,78 @@ impl FileIndex for FakeFiles {
             rx.await
                 .map_err(|_| io::Error::other("デモの索引が止まった"))
         })
+    }
+}
+
+/// アイコンを読めない作り物のアプリ。読めなかった行が、空きのまま出ることを撮るためのもの
+pub const BROKEN_ICON_APP: &str = "Pocket Scanner";
+
+/// 作り物のアイコン。一色の四角の PNG を返す。本物のアイコン（`NSWorkspace`）は読まない。
+/// - アプリはアプリごとに色を変え、隣り合う行を見分けられるようにする
+/// - ファイルは拡張子ごとに色を決める（PDF は赤、テキストは灰色など）。同じ種類のファイルは同じ色になる
+/// - [`BROKEN_ICON_APP`] は読めない
+///
+/// 読んだパスを覚えておく（同じパスを 2 回読まないことを確かめるのに使う）
+#[derive(Default)]
+pub struct FakeIcons {
+    read: Mutex<Vec<PathBuf>>,
+}
+
+impl FakeIcons {
+    /// 読んだパス。古い順
+    pub fn read(&self) -> Vec<PathBuf> {
+        self.read.lock().unwrap().clone()
+    }
+
+    /// `path` のアイコンの色
+    fn color(path: &Path) -> [u8; 3] {
+        const APP_COLORS: &[[u8; 3]] = &[
+            [0x4f, 0x8a, 0xd9],
+            [0x3f, 0xa8, 0x6b],
+            [0xd9, 0x8a, 0x3a],
+            [0xa8, 0x5c, 0xd0],
+            [0x2f, 0xa9, 0xb0],
+            [0xc9, 0x4f, 0x6d],
+            [0x8c, 0x9a, 0x3a],
+        ];
+        let extension = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default();
+        match extension {
+            "app" => {
+                let name = path
+                    .file_stem()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default();
+                // 何も打っていないときは表示名の順に並ぶので、その順で色を順に割り当て、隣り合う行の色を変える
+                let shown = APPS.iter().find(|(_, file, _)| *file == name).map(|a| a.0);
+                let rank = shown.map_or(0, |shown| {
+                    APPS.iter().filter(|(other, _, _)| *other < shown).count()
+                });
+                APP_COLORS[rank % APP_COLORS.len()]
+            }
+            "pdf" => [0xd0, 0x45, 0x3c],
+            "md" | "txt" => [0xb8, 0xb8, 0xb8],
+            "csv" => [0x3c, 0x9a, 0x50],
+            "jpg" => [0x8a, 0x6c, 0xd8],
+            _ => [0x70, 0x70, 0x70],
+        }
+    }
+}
+
+impl IconSource for FakeIcons {
+    fn icon_png(&self, path: &Path, pixels: u32) -> io::Result<Vec<u8>> {
+        self.read.lock().unwrap().push(path.to_path_buf());
+        if path.file_stem().and_then(|n| n.to_str()) == Some(BROKEN_ICON_APP) {
+            return Err(io::Error::other("デモのため読めないアイコン"));
+        }
+        Ok(sample::solid(
+            pixels,
+            pixels,
+            Self::color(path),
+            ImageFormat::Png,
+        ))
     }
 }
 
