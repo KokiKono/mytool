@@ -135,6 +135,43 @@ const FAKE_IMAGES: &[FakeImage] = &[
     },
 ];
 
+/// プレビューの台本で履歴に足す、作り物の長い複数行の文字列（会議のメモ）。プレビューの高さに収まらない行数にして、
+/// プレビューの中だけでスクロールすることと、長い URL の折り返しを見せる
+pub const FAKE_MEMO: &str = "週次の打ち合わせメモ（作り物）
+
+日時: 12 月 3 日 15:00〜16:00
+場所: 第 2 会議室
+
+1. 先週の振り返り
+   - 一覧の検索が速くなった
+   - 画像の行に縮小画像が出るようになった
+2. 今週やること
+   - プレビューで中身を全部見られるようにする
+   - 資料の置き場所をそろえる
+3. 決まったこと
+   - 資料は前日の 17 時までに共有する
+   - 議事録は当番が書く
+
+参考: https://example.com/docs/meetings/weekly/2026-12-03/agenda-and-notes?section=decisions
+
+宿題
+- 資料のひな形を作る（担当: 見本さん）
+- 次回の会議室を取る（担当: 例示さん）
+- 先週の宿題の残りを確かめる
+
+次回は 12 月 10 日 15:00 から。
+資料が間に合わないときは、前日までにひと言ください。";
+
+/// プレビューの台本で [`FAKE_MEMO`] をコピーしたことにする時刻（何秒前か）。一覧では「cargo test」の次に並ぶ
+const FAKE_MEMO_AGO: u64 = 60;
+
+/// プレビューの台本で使う履歴。文字列と画像を混ぜた履歴に、長い複数行のメモを足す
+pub fn fake_history_for_preview(now: SystemTime) -> (History, Rc<FakePasteboard>) {
+    let (mut history, clipboard) = fake_history_with_images(now);
+    history.insert_by_time(FAKE_MEMO, now - Duration::from_secs(FAKE_MEMO_AGO));
+    (history, clipboard)
+}
+
 /// `images-restore` の台本で、録っている間に新しくコピーする作り物の画像（スクリーンショットらしい PNG）
 pub fn fake_new_image() -> Vec<u8> {
     sample::shapes(1440, 900, [20, 20, 28], [90, 200, 220], ImageFormat::Png)
@@ -335,6 +372,56 @@ pub fn scenario(name: &str, now: SystemTime) -> Option<Demo> {
             return Some(Demo {
                 history,
                 pins: Vec::new(),
+                clipboard,
+                steps,
+            });
+        }
+        // 右のプレビューに、選んでいる長い複数行のメモを全部出したところ。一覧はピン留め 1 行・「cargo test」・メモの順
+        "preview" => {
+            let (history, clipboard) = fake_history_for_preview(now);
+            return Some(Demo {
+                history,
+                pins: fake_pins(now)[..1].to_vec(),
+                clipboard,
+                steps: vec![Step::Down, Step::Down],
+            });
+        }
+        // 画像の行（1280×720）を選び、プレビューに大きく出したところ
+        "preview-image" => {
+            let (history, clipboard) = fake_history_for_preview(now);
+            return Some(Demo {
+                history,
+                pins: fake_pins(now)[..1].to_vec(),
+                clipboard,
+                steps: vec![Step::Down, Step::Down, Step::Down],
+            });
+        }
+        // 「資料」で絞り込み、プレビューで一致した部分を強調したところ。先頭のメモを選んでいる
+        "preview-search" => {
+            let (history, clipboard) = fake_history_for_preview(now);
+            return Some(Demo {
+                history,
+                pins: fake_pins(now)[..1].to_vec(),
+                clipboard,
+                steps: vec![Step::Type("資料".into())],
+            });
+        }
+        // ↑↓ で選び直すとプレビューが切り替わり、検索で絞ると一致した部分が強調される流れ（動画用）
+        "preview-browse" => {
+            let (history, clipboard) = fake_history_for_preview(now);
+            // record.sh は起動から 2 秒待って録り始めるので、最初の状態が映るよう間を置く
+            let mut steps = vec![Step::Wait(ms(2_500))];
+            // ピン留め・cargo test・メモ・画像・SQL・画像…と、文字列と画像を交互に見ていく
+            for _ in 0..6 {
+                steps.extend([Step::Down, Step::Wait(ms(900))]);
+            }
+            steps.extend([Step::Wait(ms(600))]);
+            steps.extend(typing("資料", ms(400)));
+            steps.extend([Step::Wait(ms(1_500)), Step::Down, Step::Wait(ms(1_500))]);
+            steps.extend([Step::Up, Step::Wait(ms(1_500))]);
+            return Some(Demo {
+                history,
+                pins: fake_pins(now)[..1].to_vec(),
                 clipboard,
                 steps,
             });

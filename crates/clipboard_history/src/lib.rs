@@ -10,9 +10,11 @@
 //! - 履歴は保存しない（アプリを終了すると消える）。保存するのはピン留め（[`pins`]）だけで、画像はピン留めできない
 //!
 //! ピン留めと履歴を合わせた一覧の規則は [`shelf`] にある。画像 1 枚の扱いは [`image`] にある。
+//! 選んでいる行の中身を全部見せるプレビューの規則（時刻・文字数の書き方、一致した部分の位置）は [`detail`] にある。
 
 use std::time::{Duration, SystemTime};
 
+pub mod detail;
 pub mod image;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -20,9 +22,13 @@ mod pasteboard;
 pub mod pins;
 pub mod shelf;
 
+pub use detail::{
+    DETAIL_CHARS_LIMIT, Detail, FixedOffset, TimeZone, char_count, char_count_label,
+    copied_at_label, cut_notice, detail_text, match_ranges,
+};
 pub use image::{ClipImage, IMAGE_WORD, ImageFormat, PNG_TYPE, TIFF_TYPE};
 #[cfg(target_os = "macos")]
-pub use macos::SystemPasteboard;
+pub use macos::{SystemPasteboard, SystemTimeZone};
 pub use pasteboard::{
     CONCEALED_TYPES, ChangeCount, FakePasteboard, Pasteboard, TEXT_TYPE, is_concealed,
 };

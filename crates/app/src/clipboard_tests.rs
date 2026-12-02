@@ -372,6 +372,10 @@ fn demo_scenarios_never_touch_the_real_clipboard(cx: &mut TestAppContext) {
         "images-restore",
         "delete",
         "delete-undo",
+        "preview",
+        "preview-image",
+        "preview-search",
+        "preview-browse",
     ] {
         let demo = clipboard_demo::scenario(name, t(0)).unwrap();
         let now = clock.clock();
