@@ -20,6 +20,11 @@ pub struct SavedDoc {
 }
 
 impl SavedDoc {
+    /// 一覧に出す題。「今回の条件:」の前置きを省いたもの。題が無い・省くと空になるときは `None`
+    pub fn list_title(&self) -> Option<&str> {
+        list_title(self.title.as_deref()?)
+    }
+
     pub fn file_name(&self) -> String {
         self.path
             .file_name()
@@ -96,6 +101,20 @@ pub fn title_of(markdown: &str) -> Option<String> {
         .find(|line| !line.trim().is_empty())?;
     let title = first.trim_end().strip_prefix("# ")?.trim();
     (!title.is_empty()).then(|| title.to_string())
+}
+
+/// 一覧で省く題の前置き。条件書はどれも「# 今回の条件: …」で始まり、一覧で同じ語が並ぶと見分けにくい。
+/// 手で書くと全角のコロンになることがあるので、両方を省く
+const TITLE_PREFIXES: [&str; 2] = ["今回の条件:", "今回の条件："];
+
+/// 一覧に出す題。`title` が [`TITLE_PREFIXES`] で始まるときはそれを省き、ほかはそのまま返す。
+/// 省くと空になる（「# 今回の条件:」だけの）題は `None` にし、一覧ではファイル名で見分けてもらう
+pub fn list_title(title: &str) -> Option<&str> {
+    let body = TITLE_PREFIXES
+        .iter()
+        .find_map(|prefix| title.strip_prefix(prefix))
+        .map_or(title, str::trim);
+    (!body.is_empty()).then_some(body)
 }
 
 /// `conditions-20261202-031500Z.md`・`conditions-20261202-031500Z-2.md` から、保存した時刻（UTC）と
@@ -266,6 +285,41 @@ mod tests {
         );
         // 先頭の空行と BOM は飛ばす
         assert_eq!(title_of("\u{feff}\n\n# 題\n").as_deref(), Some("題"));
+    }
+
+    #[test]
+    fn the_list_title_drops_the_conditions_prefix() {
+        // 半角・全角のコロン。後ろの空白も省く
+        assert_eq!(
+            list_title("今回の条件: クリップボードの履歴"),
+            Some("クリップボードの履歴")
+        );
+        assert_eq!(list_title("今回の条件：画像の履歴"), Some("画像の履歴"));
+        assert_eq!(list_title("今回の条件:空白なし"), Some("空白なし"));
+        // 前置きで始まらない題はそのまま。途中にある「今回の条件:」も残す
+        assert_eq!(list_title("古い条件書"), Some("古い条件書"));
+        assert_eq!(
+            list_title("メモ 今回の条件: 途中"),
+            Some("メモ 今回の条件: 途中")
+        );
+        // コロンの無い「今回の条件」は前置きとみなさない
+        assert_eq!(list_title("今回の条件 まとめ"), Some("今回の条件 まとめ"));
+    }
+
+    #[test]
+    fn a_title_that_is_only_the_prefix_has_no_list_title() {
+        assert_eq!(list_title("今回の条件:"), None);
+        assert_eq!(list_title("今回の条件：  "), None);
+        // 1 行目から取った題で確かめる
+        let doc = |text: &str| SavedDoc {
+            path: PathBuf::from("conditions-20261201-000000Z.md"),
+            title: title_of(text),
+            saved_at: UNIX_EPOCH,
+        };
+        assert_eq!(doc("# 今回の条件:\n").list_title(), None);
+        assert_eq!(doc("# 今回の条件: 題\n").list_title(), Some("題"));
+        assert_eq!(doc("# 別の題\n").list_title(), Some("別の題"));
+        assert_eq!(doc("本文だけ\n").list_title(), None);
     }
 
     #[test]

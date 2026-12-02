@@ -143,7 +143,8 @@ fn cmd_o_lists_titles_and_dates_newest_first(cx: &mut TestAppContext) {
         s.rows(),
         vec![
             SavedRow {
-                title: "今回の条件: 新しい条件書".into(),
+                // 一覧では前置きを省く
+                title: "新しい条件書".into(),
                 has_title: true,
                 detail: "11 月 24 日".into(),
             },
@@ -402,4 +403,34 @@ fn new_request_from_the_list_closes_it_first(cx: &mut TestAppContext) {
             .read_with(s.cx, |c, _| c.conversation().messages().len()),
         2
     );
+}
+
+#[gpui::test]
+fn the_list_drops_the_conditions_prefix_but_the_preview_keeps_it(cx: &mut TestAppContext) {
+    let mut library = MemoryLibrary::default();
+    library.add(&dir(), at(NOW - 3 * DAY), "# 今回の条件:\n\n## ゴール\n");
+    library.add(&dir(), at(NOW - 2 * DAY), "# 手で書いた題\n");
+    library.add(&dir(), at(NOW - DAY), "# 今回の条件：全角のコロン\n");
+    let mut s = setup(cx, library);
+
+    s.keys("cmd-o");
+
+    let titles: Vec<_> = s
+        .rows()
+        .into_iter()
+        .map(|r| (r.title, r.has_title))
+        .collect();
+    assert_eq!(
+        titles,
+        vec![
+            ("全角のコロン".to_string(), true),
+            ("手で書いた題".to_string(), true),
+            // 省くと空になる題はファイル名で出す
+            ("conditions-20261129-120000Z.md".to_string(), false),
+        ]
+    );
+    // 右側の中身は前置きを省かない
+    assert_eq!(s.preview(), Some(Ok("# 今回の条件：全角のコロン\n".into())));
+    s.keys("down down");
+    assert_eq!(s.preview(), Some(Ok("# 今回の条件:\n\n## ゴール\n".into())));
 }

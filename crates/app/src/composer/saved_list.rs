@@ -77,7 +77,7 @@ impl Library for NoLibrary {
 /// 一覧の 1 行に出すもの。テストで画面の中身を確かめるために出す
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SavedRow {
-    /// 題。題の無いファイルは、見分けが付くようファイル名を出す
+    /// 題（「今回の条件:」の前置きは省く）。題の無いファイルと、省くと空になる題は、見分けが付くようファイル名を出す
     pub title: String,
     pub has_title: bool,
     /// 「今日 14:05」「3 日前」のような保存した日時。題の無いファイルは「題なし」と添える
@@ -155,9 +155,10 @@ impl Composer {
             .iter()
             .map(|doc| {
                 let when = saved::saved_label(doc.saved_at, now, offset);
-                match &doc.title {
+                // 一覧では「今回の条件:」の前置きを省く。右側の中身はファイルのまま出す
+                match doc.list_title() {
                     Some(title) => SavedRow {
-                        title: title.clone(),
+                        title: title.to_string(),
                         has_title: true,
                         detail: when,
                     },
