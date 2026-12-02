@@ -1288,13 +1288,13 @@ pub fn detail_image_size(width: u32, height: u32) -> (f32, f32) {
 }
 
 /// 利用者の Mac の地域の時差。
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 fn system_time_zone() -> Rc<dyn TimeZone> {
     Rc::new(clipboard_history::SystemTimeZone)
 }
 
-/// macOS 以外では UTC にする（このアプリは macOS 用）。
-#[cfg(not(target_os = "macos"))]
+/// macOS 以外では UTC にする（このアプリは macOS 用）。テストでも OS の地域の設定を読まず UTC にする
+#[cfg(any(not(target_os = "macos"), test))]
 fn system_time_zone() -> Rc<dyn TimeZone> {
     Rc::new(clipboard_history::FixedOffset(0))
 }
