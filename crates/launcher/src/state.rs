@@ -442,12 +442,13 @@ mod tests {
 
     #[test]
     fn frequent_section_is_capped_and_ties_go_by_name() {
-        // 7 つとも今日 1 回ずつ開いた。上に出すのは名前の順で FREQUENT_LIMIT（5）件まで。残りは名前の順の中に戻る
+        // B〜G の 6 つを今日 1 回ずつ開いた（度合いが同じ）。A は開いていない。
+        // 上に出すのは名前の順で B〜F の 5 件（FREQUENT_LIMIT）。上限で外れた G は、開いていない A と一緒に名前の順で下に並ぶ
         let names = ["G", "F", "E", "D", "C", "B", "A"];
-        let opens: Vec<(&str, u32, u64)> = names.iter().map(|n| (*n, 1, 28)).collect();
+        let opens: Vec<(&str, u32, u64)> = names[..6].iter().map(|n| (*n, 1, 28)).collect();
         let l = with_opens(&names, &opens);
         assert_eq!(l.frequent_count(), FREQUENT_LIMIT);
-        assert_eq!(shown(&l), ["A", "B", "C", "D", "E", "F", "G"]);
+        assert_eq!(shown(&l), ["B", "C", "D", "E", "F", "A", "G"]);
     }
 
     #[test]
