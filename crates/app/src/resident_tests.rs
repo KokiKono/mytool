@@ -98,6 +98,17 @@ impl Started<'_> {
             .read_with(self.cx, |c, cx| c.input().read(cx).text().to_string())
     }
 
+    /// 偽の `Presence::hide` は何もしないので、隠してもフォーカスは入力欄に残る。
+    /// 出したときにフォーカスを入れ直すことを確かめるため、先に外しておく
+    fn blur(&mut self) {
+        self.cx.update(|window, _| window.blur());
+        assert!(!self.input_focused());
+    }
+
+    fn window_active(&mut self) -> bool {
+        self.cx.update(|window, _| window.is_window_active())
+    }
+
     fn input_focused(&mut self) -> bool {
         let composer = self.composer.clone();
         self.cx.update(|window, cx| {
@@ -176,9 +187,11 @@ fn shortcut_hides_and_shows_keeping_the_draft(cx: &mut TestAppContext) {
     s.send(Event::Toggle);
     assert_eq!(s.presence.take(), ["hide"]);
 
+    s.blur();
     s.send(Event::Toggle);
     assert_eq!(s.presence.take(), ["bring_to_front"]);
     assert!(s.input_focused());
+    assert!(s.window_active(), "ウィンドウを前面にする");
     assert_eq!(s.input_text(), "書きかけ");
 }
 
@@ -195,9 +208,11 @@ fn close_button_hides_without_closing_and_compose_brings_it_back(cx: &mut TestAp
     assert_eq!(s.presence.take(), ["hide"]);
     assert!(s.window.root(s.cx).is_ok(), "ウィンドウと画面は残っている");
 
+    s.blur();
     s.send(Event::Compose);
     assert_eq!(s.presence.take(), ["bring_to_front"]);
     assert!(s.input_focused());
+    assert!(s.window_active(), "ウィンドウを前面にする");
     assert_eq!(s.input_text(), "書きかけ");
 }
 
