@@ -129,15 +129,17 @@ impl Shelf {
     /// クリップボードを見る（[`History::observe`]）。ピン留めした文字列のコピーは履歴に入れず、
     /// ピン留めの「最後にコピーした時刻」だけを進める。
     pub fn observe(&mut self, board: &dyn Pasteboard, at: SystemTime) -> Observed {
-        let observed = self.history.observe(board, at);
-        if observed == Observed::Added {
-            let text = &self.history.entries()[0].text;
-            if let Some(pin) = self.pins.iter_mut().find(|p| &p.text == text) {
-                pin.copied_at = at;
-                self.history.remove(0);
+        let pins = &mut self.pins;
+        // 履歴に入れる前に見分ける。入れてから取り除くと、上限で押し出された 1 件が戻らない
+        self.history.observe_with(board, at, |text| {
+            match pins.iter_mut().find(|p| p.text == text) {
+                Some(pin) => {
+                    pin.copied_at = at;
+                    false
+                }
+                None => true,
             }
-        }
-        observed
+        })
     }
 
     /// `query` を含むピン留めと履歴。並びはそれぞれの並び（ピン留めした順・新しい順）のまま。
@@ -283,16 +285,41 @@ mod tests {
 
     #[test]
     fn pins_survive_the_history_limit() {
-        let (mut s, _) = open(history(&[(0, "定型文")]));
+        // クリップボードから実際に入る経路（observe）で、150 件コピーする
+        let board = FakePasteboard::new(Some("定型文"));
+        let (mut s, _) = open(History::default());
+        s.observe(&board, t(0));
         s.toggle_pin(Item::History(0), t(1));
 
         for i in 0..150 {
-            s.history.push(&format!("item {i}"), t(10 + i));
+            board.copy(&format!("item {i}"));
+            s.observe(&board, t(10 + i));
         }
 
         assert_eq!(pinned(&s), ["定型文"]);
         // ピン留めは履歴の 100 件に数えない
         assert_eq!(s.history().len(), 100);
+        assert_eq!(texts(&s)[99], "item 50");
+    }
+
+    #[test]
+    fn copying_a_pinned_text_with_a_full_history_drops_nothing() {
+        // 履歴が 100 件で埋まっているときに、ピン留めの文字列をコピーしても、一番古い履歴は押し出されない
+        let board = FakePasteboard::new(Some("定型文"));
+        let (mut s, _) = open(History::default());
+        s.observe(&board, t(0));
+        s.toggle_pin(Item::History(0), t(1));
+        for i in 0..100 {
+            board.copy(&format!("item {i}"));
+            s.observe(&board, t(10 + i));
+        }
+
+        board.copy("定型文");
+        assert_eq!(s.observe(&board, t(500)), Observed::Added);
+
+        assert_eq!(s.history().len(), 100);
+        assert_eq!(texts(&s)[99], "item 0");
+        assert_eq!(s.pins()[0].copied_at, t(500));
     }
 
     #[test]

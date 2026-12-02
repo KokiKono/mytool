@@ -119,6 +119,18 @@ impl History {
     /// 印（[`CONCEALED_TYPES`]）が付いていれば中身を読まずに見送る。型と中身を読んでいる間に次のコピーが
     /// あったときは、型と中身が別のコピーのものかもしれないので入れず、次に見たときに読み直す。
     pub fn observe(&mut self, board: &dyn Pasteboard, at: SystemTime) -> Observed {
+        self.observe_with(board, at, |_| true)
+    }
+
+    /// [`History::observe`] と同じだが、新しいコピーの文字列を履歴に入れる前に `accept` に渡す。
+    /// `accept` が false を返したら履歴には入れない（上限での押し出しも起きない）。そのときも新しいコピーとして
+    /// 変更回数は覚え、[`Observed::Added`] を返す（ピン留めの側が受け取ったコピーに使う）
+    pub fn observe_with(
+        &mut self,
+        board: &dyn Pasteboard,
+        at: SystemTime,
+        accept: impl FnOnce(&str) -> bool,
+    ) -> Observed {
         let change = board.change_count();
         if Some(change) == self.last_change {
             return Observed::Unchanged;
@@ -131,6 +143,8 @@ impl History {
         self.last_change = Some(change);
         match text {
             _ if concealed => Observed::Concealed,
+            Some(text) if text.trim().is_empty() => Observed::Skipped,
+            Some(text) if !accept(&text) => Observed::Added,
             Some(text) if self.push(&text, at) => Observed::Added,
             _ => Observed::Skipped,
         }

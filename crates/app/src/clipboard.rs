@@ -124,7 +124,12 @@ impl ClipboardScreen {
             selected: 0,
             restored: None,
             pin_error: load_error.map(|e| {
-                format!("ピン留めを読めませんでした。次にピン留めするとき、壊れたファイルを退避して作り直します（{e}）")
+                // 退避して作り直すのは、中身を読めないとき（壊れている・知らない形）だけ
+                if e.kind() == std::io::ErrorKind::InvalidData {
+                    format!("ピン留めを読めませんでした。次にピン留めするとき、壊れたファイルを退避して作り直します（{e}）")
+                } else {
+                    format!("ピン留めを読めませんでした（{e}）")
+                }
             }),
             list: ScrollHandle::new(),
             focus_handle: cx.focus_handle(),

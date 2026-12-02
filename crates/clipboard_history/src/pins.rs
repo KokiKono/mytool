@@ -111,9 +111,17 @@ impl FilePinStore {
         &self.path
     }
 
-    /// 壊れていて読めなかったファイルを、上書きする前に退避する先
+    /// 壊れていて読めなかったファイルを、上書きする前に退避する先。前に退避したものを上書きしないよう、
+    /// まだ無い名前（`pins.json.broken`、`pins.json.broken-2`、…）を選ぶ
     pub fn broken_path(&self) -> PathBuf {
-        self.path.with_extension("json.broken")
+        let first = self.path.with_extension("json.broken");
+        if !first.exists() {
+            return first;
+        }
+        (2..)
+            .map(|n| self.path.with_extension(format!("json.broken-{n}")))
+            .find(|p| !p.exists())
+            .expect("空いている名前は必ず見つかる")
     }
 
     fn read(&self) -> io::Result<Option<Vec<Pin>>> {
@@ -237,9 +245,16 @@ mod tests {
         store.save(&[pin("新しいピン留め", 0)]).unwrap();
         assert_eq!(store.load().unwrap(), [pin("新しいピン留め", 0)]);
         // 壊れていた中身は失わずに残っている
+        let first = store.path().with_extension("json.broken");
+        assert_eq!(fs::read_to_string(&first).unwrap(), "{ 途中で切れた");
+
+        // もう一度壊れても、前に退避したものを上書きせず、別の名前で退避する
+        fs::write(store.path(), "2 回目の壊れた中身").unwrap();
+        store.save(&[pin("新しいピン留め", 0)]).unwrap();
+        assert_eq!(fs::read_to_string(&first).unwrap(), "{ 途中で切れた");
         assert_eq!(
-            fs::read_to_string(store.broken_path()).unwrap(),
-            "{ 途中で切れた"
+            fs::read_to_string(store.path().with_extension("json.broken-2")).unwrap(),
+            "2 回目の壊れた中身"
         );
     }
 
