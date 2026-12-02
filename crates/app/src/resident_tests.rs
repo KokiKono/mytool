@@ -483,7 +483,10 @@ fn copying_an_answer_hides_only_the_launcher_and_the_history_records_it(cx: &mut
     assert_eq!(s.presence.take(), ["bring_to_front", "yield_focus"]);
     // クリップボード履歴は、ランチャーが入れた答えも覚える
     let latest = s.clipboard.read_with(s.cx, |c, _| {
-        c.history().entries().first().map(|e| e.text.clone())
+        c.history()
+            .entries()
+            .first()
+            .and_then(|e| e.text().map(str::to_owned))
     });
     assert_eq!(latest.as_deref(), Some("1500"));
 }
@@ -555,7 +558,7 @@ fn history_keeps_recording_copies_while_hidden(cx: &mut TestAppContext) {
             c.history()
                 .entries()
                 .iter()
-                .map(|e| e.text.clone())
+                .map(|e| e.text().unwrap_or("<画像>").to_string())
                 .collect::<Vec<_>>()
         })
     };
@@ -777,7 +780,7 @@ fn demo_tour_shows_each_screen_from_the_menu_and_shortcuts(cx: &mut TestAppConte
             .history()
             .entries()
             .iter()
-            .map(|e| e.text.clone())
+            .map(|e| e.text().unwrap_or("<画像>").to_string())
             .collect();
         assert!(history.iter().any(|t| t.contains("会議メモ")));
         assert_eq!(d.pasted().len(), 1, "戻した文を他のアプリに貼った");

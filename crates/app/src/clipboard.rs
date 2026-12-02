@@ -1,16 +1,20 @@
-//! クリップボード履歴の画面。履歴とピン留めの規則・保存は `clipboard_history` にあり、ここは見た目と操作だけを持つ。
+//! クリップボード履歴の画面。履歴とピン留めの規則・保存と、画像の縮小は `clipboard_history` にあり、
+//! ここは見た目と操作と、縮小画像を裏で作って覚えておくことだけを持つ。
 
+use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use clipboard_history::{
-    History, Item, Listing, MemoryPinStore, NEWLINE_MARK, Observed, PREVIEW_CHARS, Pasteboard,
-    PinStore, Shelf, preview, relative_time,
+    Clip, Content, History, Item, Listing, MemoryPinStore, NEWLINE_MARK, Observed, PREVIEW_CHARS,
+    Pasteboard, PinStore, Shelf, relative_time,
 };
 use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    HighlightStyle, IntoElement, KeyBinding, Pixels, Render, ScrollHandle, SharedString,
-    StyledText, Subscription, Task, Window, actions, div, prelude::*, px, rgb,
+    HighlightStyle, Image, ImageFormat, IntoElement, KeyBinding, ObjectFit, Pixels, Render,
+    ScrollHandle, SharedString, StyledText, Subscription, Task, Window, actions, div, img,
+    prelude::*, px, rgb,
 };
 
 use crate::screens::ScreenEvent;
@@ -42,6 +46,27 @@ const AGE_WIDTH: Pixels = px(88.);
 /// 時刻の左に置く、ピン留めの付け外しの印（「ピン留め」「外す」）の幅。
 const PIN_WIDTH: Pixels = px(76.);
 
+/// 画像の行に出す縮小画像の枠の大きさ。
+const THUMB_WIDTH: Pixels = px(64.);
+const THUMB_HEIGHT: Pixels = px(40.);
+
+/// 縮小画像を作るときの大きさ（枠の 2 倍。Retina の画面でもぼやけないように）
+const THUMB_PIXELS: u32 = 128;
+
+/// 画像の行で ⌘P を押したときの知らせ。
+pub const IMAGE_PIN_HINT: &str =
+    "画像はピン留めできません。画像は保存せず、アプリを終了すると履歴から消えるためです。";
+
+/// 画像の縮小画像の、作り終えたかどうか。
+#[derive(Clone)]
+enum Thumbnail {
+    /// 裏で作っている
+    Pending,
+    Ready(Arc<Image>),
+    /// 作れなかった（画像の後ろが欠けているなど）。枠だけを出す
+    Failed,
+}
+
 /// 一覧の 1 行分の表示。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
@@ -50,6 +75,8 @@ pub struct Row {
     pub selected: bool,
     /// ピン留めの行なら true（「ピン留め」の見出しの下に出る）
     pub pinned: bool,
+    /// 画像の行なら、その画像の hash（縮小画像を引く鍵）
+    pub image: Option<u64>,
 }
 
 pub struct ClipboardScreen {
@@ -62,8 +89,12 @@ pub struct ClipboardScreen {
     matches: Listing,
     /// 上から何行目を選んでいるか（見出しは数えない）
     selected: usize,
-    /// 直前にクリップボードへ戻した文字列。画面の下に知らせを出す
-    restored: Option<String>,
+    /// 直前にクリップボードへ戻した中身。画面の下に知らせを出す
+    restored: Option<Content>,
+    /// 操作できなかった理由など、次の操作で消える知らせ（画像の行で ⌘P を押したときなど）
+    hint: Option<&'static str>,
+    /// 履歴の画像の縮小画像。鍵は画像の hash
+    thumbnails: HashMap<u64, Thumbnail>,
     /// ピン留めを読めなかった・保存できなかったときの知らせ。次に保存できたら消す
     pin_error: Option<String>,
     list: ScrollHandle,
@@ -114,7 +145,7 @@ impl ClipboardScreen {
             this.set_query(query, cx);
         });
         let matches = shelf.search("");
-        Self {
+        let mut this = Self {
             shelf,
             clipboard,
             now,
@@ -123,6 +154,8 @@ impl ClipboardScreen {
             matches,
             selected: 0,
             restored: None,
+            hint: None,
+            thumbnails: HashMap::new(),
             pin_error: load_error.map(|e| {
                 // 退避して作り直すのは、中身を読めないとき（壊れている・知らない形）だけ
                 if e.kind() == std::io::ErrorKind::InvalidData {
@@ -135,7 +168,9 @@ impl ClipboardScreen {
             focus_handle: cx.focus_handle(),
             _poll: None,
             _search_changed: search_changed,
-        }
+        };
+        this.refresh_thumbnails(cx);
+        this
     }
 
     /// ピン留めしていない履歴。
@@ -155,8 +190,63 @@ impl ClipboardScreen {
         &self.search
     }
 
-    pub fn restored(&self) -> Option<&str> {
-        self.restored.as_deref()
+    pub fn restored(&self) -> Option<&Content> {
+        self.restored.as_ref()
+    }
+
+    pub fn hint(&self) -> Option<&str> {
+        self.hint
+    }
+
+    /// 縮小画像を作り終えた画像の hash（テスト用）
+    pub fn ready_thumbnails(&self) -> Vec<u64> {
+        let mut ready: Vec<_> = self
+            .thumbnails
+            .iter()
+            .filter(|(_, t)| matches!(t, Thumbnail::Ready(_)))
+            .map(|(h, _)| *h)
+            .collect();
+        ready.sort();
+        ready
+    }
+
+    /// 履歴にある画像の縮小画像を、まだ無いものだけ裏で作る。履歴から消えた画像の縮小画像は捨てる
+    fn refresh_thumbnails(&mut self, cx: &mut Context<Self>) {
+        let images: Vec<_> = self
+            .shelf
+            .history()
+            .entries()
+            .iter()
+            .filter_map(|e| e.content.image().cloned())
+            .collect();
+        self.thumbnails
+            .retain(|hash, _| images.iter().any(|i| i.hash() == *hash));
+        for image in images {
+            let hash = image.hash();
+            if self.thumbnails.contains_key(&hash) {
+                continue;
+            }
+            self.thumbnails.insert(hash, Thumbnail::Pending);
+            // 大きな画像を読み解くのは時間がかかるので、画面の動きを止めないよう裏で作る
+            let made = cx
+                .background_executor()
+                .spawn(async move { image.thumbnail(THUMB_PIXELS) });
+            cx.spawn(async move |this, cx| {
+                let thumbnail = match made.await {
+                    Ok(png) => Thumbnail::Ready(Arc::new(Image::from_bytes(ImageFormat::Png, png))),
+                    Err(_) => Thumbnail::Failed,
+                };
+                this.update(cx, |this, cx| {
+                    // 作っている間に履歴から消えていれば捨てる
+                    if let Some(slot) = this.thumbnails.get_mut(&hash) {
+                        *slot = thumbnail;
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
     }
 
     /// デモ用。OS からの文字入力（キーボード・IME）を検索欄に入れない。台本は [`TextArea::set_text`] で打つ。
@@ -174,6 +264,7 @@ impl ClipboardScreen {
     /// 履歴そのものは隠している間もコピーを覚え続けているので、そのまま残す
     pub fn reset(&mut self, cx: &mut Context<Self>) {
         self.restored = None;
+        self.hint = None;
         self.search
             .update(cx, |search, cx| search.set_text(String::new(), cx));
         self.query.clear();
@@ -199,6 +290,7 @@ impl ClipboardScreen {
     pub fn poll(&mut self, cx: &mut Context<Self>) {
         if self.shelf.observe(&*self.clipboard, (self.now)()) == Observed::Added {
             self.refresh_matches();
+            self.refresh_thumbnails(cx);
             self.selected = 0;
         }
         cx.notify();
@@ -238,18 +330,23 @@ impl ClipboardScreen {
         (0..self.matches.len())
             .filter_map(|row| {
                 let item = self.matches.get(row)?;
-                let (text, copied_at) = self.shelf.get(item)?;
+                let (clip, copied_at) = self.shelf.get(item)?;
                 Some(Row {
-                    preview: preview(text, PREVIEW_CHARS),
+                    preview: clip.preview(PREVIEW_CHARS),
                     age: relative_time(copied_at, now),
                     selected: row == self.selected,
                     pinned: matches!(item, Item::Pinned(_)),
+                    image: match clip {
+                        Clip::Image(image) => Some(image.hash()),
+                        Clip::Text(_) => None,
+                    },
                 })
             })
             .collect()
     }
 
     pub fn select_next(&mut self, cx: &mut Context<Self>) {
+        self.hint = None;
         if self.selected + 1 < self.matches.len() {
             self.select(self.selected + 1);
             cx.notify();
@@ -257,22 +354,24 @@ impl ClipboardScreen {
     }
 
     pub fn select_previous(&mut self, cx: &mut Context<Self>) {
+        self.hint = None;
         if self.selected > 0 {
             self.select(self.selected - 1);
             cx.notify();
         }
     }
 
-    /// 選んでいる行の文字列をクリップボードへ戻す。履歴の行は履歴の一番上へ移り、選択もそれに付いていく。
+    /// 選んでいる行の中身（文字列か画像）をクリップボードへ戻す。履歴の行は履歴の一番上へ移り、選択もそれに付いていく。
     /// ピン留めの行は動かない
     pub fn restore_selected(&mut self, cx: &mut Context<Self>) {
         let Some(item) = self.matches.get(self.selected) else {
             return;
         };
-        let Some(text) = self.shelf.restore(item, &*self.clipboard, (self.now)()) else {
+        let Some(content) = self.shelf.restore(item, &*self.clipboard, (self.now)()) else {
             return;
         };
-        self.restored = Some(text);
+        self.restored = Some(content);
+        self.hint = None;
         self.refresh_matches();
         // 戻した履歴の文字列は検索に合ったまま一番新しくなるので、絞った一覧でも履歴の先頭に来る
         let now_at = match item {
@@ -289,6 +388,12 @@ impl ClipboardScreen {
         let Some(item) = self.matches.get(self.selected) else {
             return;
         };
+        if !self.shelf.can_toggle_pin(item) {
+            self.hint = Some(IMAGE_PIN_HINT);
+            cx.notify();
+            return;
+        }
+        self.hint = None;
         let Some(toggled) = self.shelf.toggle_pin(item, (self.now)()) else {
             return;
         };
@@ -360,10 +465,29 @@ impl ClipboardScreen {
         StyledText::new(preview).with_highlights(ranges)
     }
 
-    fn render_row(i: usize, row: Row, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row(
+        i: usize,
+        row: Row,
+        thumbnail: Option<Thumbnail>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         // 本文は flex の子にすると幅の決まらないまま測られ、gpui が「…」で切らずにはみ出す。
         // 行は普通の積み方にして本文の幅を行の幅から決め、ピン留めの印と時刻は右端に重ねて置く
         let group: SharedString = format!("row-{i}").into();
+        let is_image = row.image.is_some();
+        let body = if is_image {
+            // 縮小画像を左に、大きさを右に並べる。文字は短いので flex にしてもはみ出さない
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(Self::render_thumbnail(i, thumbnail, row.selected))
+                .child(div().child(row.preview))
+                .into_any_element()
+        } else {
+            Self::styled_preview(row.preview, row.selected).into_any_element()
+        };
         div()
             .id(("row", i))
             .debug_selector(move || format!("row-{i}"))
@@ -376,19 +500,17 @@ impl ClipboardScreen {
             .when(row.selected, |d| d.bg(rgb(0x2f4a7a)))
             .when(!row.selected, |d| d.hover(|d| d.bg(rgb(0x2a2a2a))))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.click_row(i, cx)))
-            .child(
-                div()
-                    .mr(AGE_WIDTH + PIN_WIDTH)
-                    .truncate()
-                    .child(Self::styled_preview(row.preview, row.selected)),
-            )
-            .child(Self::render_pin_mark(
-                i,
-                row.pinned,
-                row.selected,
-                group,
-                cx,
-            ))
+            .child(div().mr(AGE_WIDTH + PIN_WIDTH).truncate().child(body))
+            // 画像はピン留めできないので、付け外しの印を出さない
+            .when(!is_image, |d| {
+                d.child(Self::render_pin_mark(
+                    i,
+                    row.pinned,
+                    row.selected,
+                    group,
+                    cx,
+                ))
+            })
             .child(
                 div()
                     .absolute()
@@ -406,6 +528,35 @@ impl ClipboardScreen {
                     .child(row.age),
             )
             .into_any_element()
+    }
+
+    /// 画像の行の左に出す縮小画像。縦横の比を保って枠に収め、余りは枠の地の色にする。
+    /// 作っている間と作れなかったときは枠だけを出す
+    fn render_thumbnail(i: usize, thumbnail: Option<Thumbnail>, selected: bool) -> AnyElement {
+        let frame = div()
+            .id(("thumb", i))
+            .debug_selector(move || format!("thumb-{i}"))
+            .flex_none()
+            .w(THUMB_WIDTH)
+            .h(THUMB_HEIGHT)
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_sm()
+            .border_1()
+            .border_color(if selected {
+                rgb(0x8fa9d6)
+            } else {
+                rgb(0x4a4a4a)
+            })
+            .bg(rgb(0x121212))
+            .overflow_hidden();
+        match thumbnail {
+            Some(Thumbnail::Ready(image)) => frame
+                .child(img(image).size_full().object_fit(ObjectFit::Contain))
+                .into_any_element(),
+            _ => frame.into_any_element(),
+        }
     }
 
     /// 行の右に出す、ピン留めの付け外しの印。選んでいる行と、マウスを載せた行にだけ見せる。
@@ -479,7 +630,7 @@ impl ClipboardScreen {
             .px_3()
             .py_1()
             .text_color(rgb(0x8a8a8a))
-            .child("まだ履歴がありません。ほかのアプリでコピーすると、ここに新しい順に並びます。")
+            .child("まだ履歴がありません。ほかのアプリで文字列や画像をコピーすると、ここに新しい順に並びます。")
             .into_any_element()
     }
 
@@ -489,13 +640,13 @@ impl ClipboardScreen {
             (
                 "empty-history",
                 "まだ履歴がありません".into(),
-                "ほかのアプリで文字列をコピーすると、ここに新しい順に並びます。\n↑↓ で選んで Enter を押すと、その文字列をもう一度クリップボードに入れます。⌘P で上に固定（ピン留め）できます。",
+                "ほかのアプリで文字列や画像をコピーすると、ここに新しい順に並びます。\n↑↓ で選んで Enter を押すと、それをもう一度クリップボードに入れます。⌘P で文字列を上に固定（ピン留め）できます。",
             )
         } else {
             (
                 "no-match",
                 format!("「{}」を含むピン留めと履歴はありません", self.query.trim()).into(),
-                "検索欄の文字を消すと、すべてのピン留めと履歴に戻ります。",
+                "画像は「画像」で探せます。検索欄の文字を消すと、すべてのピン留めと履歴に戻ります。",
             )
         };
         div()
@@ -538,7 +689,7 @@ impl ClipboardScreen {
         if !self.matches.pinned.is_empty() {
             children.push(Self::render_heading("heading-pinned", "ピン留め"));
             while let Some((i, row)) = rows.next_if(|(_, r)| r.pinned) {
-                children.push(Self::render_row(i, row, cx));
+                children.push(Self::render_row(i, row, None, cx));
             }
         }
         // 検索で履歴が 1 件も合わないときは、履歴の見出しも出さない
@@ -549,7 +700,10 @@ impl ClipboardScreen {
         if no_history && self.query.trim().is_empty() {
             children.push(Self::render_no_history());
         }
-        children.extend(rows.map(|(i, row)| Self::render_row(i, row, cx)));
+        for (i, row) in rows {
+            let thumbnail = row.image.and_then(|h| self.thumbnails.get(&h).cloned());
+            children.push(Self::render_row(i, row, thumbnail, cx));
+        }
         children
     }
 }
@@ -626,12 +780,16 @@ impl Render for ClipboardScreen {
                     .clone()
                     .map(|text| Self::render_notice("pin-error", 0xa05a4c, 0x3a2420, text)),
             )
-            .children(self.restored.as_ref().map(|text| {
+            .children(
+                self.hint
+                    .map(|text| Self::render_notice("hint", 0x6a6a6a, 0x2a2a2a, text.into())),
+            )
+            .children(self.restored.as_ref().map(|content| {
                 Self::render_notice(
                     "restored",
                     0x4c9a5c,
                     0x1f3324,
-                    format!("クリップボードに戻した: {}", preview(text, 60)),
+                    format!("クリップボードに戻した: {}", content.preview(60)),
                 )
             }))
             .child(

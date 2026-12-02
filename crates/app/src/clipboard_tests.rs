@@ -110,12 +110,14 @@ fn rows_show_a_one_line_preview_and_a_relative_time(cx: &mut TestAppContext) {
                 age: "3 分前".into(),
                 selected: true,
                 pinned: false,
+                image: None,
             },
             Row {
                 preview: "一行目⏎二行目".into(),
                 age: "10 分前".into(),
                 selected: false,
                 pinned: false,
+                image: None,
             },
         ]
     );
@@ -240,7 +242,9 @@ fn enter_puts_the_selected_text_back_on_the_clipboard(cx: &mut TestAppContext) {
     // 改行を含めて元の文字列のまま戻る
     assert_eq!(clipboard.content().as_deref(), Some("SELECT 1\nFROM dual"));
     assert_eq!(
-        screen.read_with(cx, |s, _| s.restored().map(str::to_string)),
+        screen.read_with(cx, |s, _| s
+            .restored()
+            .and_then(|c| c.text().map(str::to_string))),
         Some("SELECT 1\nFROM dual".into())
     );
     assert!(cx.debug_bounds("restored").is_some());
@@ -341,7 +345,9 @@ fn the_restore_demo_ends_with_a_restored_search_result(cx: &mut TestAppContext) 
     let restored = clipboard.content().unwrap();
     assert!(restored.to_lowercase().contains("select"));
     assert_eq!(
-        screen.read_with(cx, |s, _| s.restored().map(str::to_string)),
+        screen.read_with(cx, |s, _| s
+            .restored()
+            .and_then(|c| c.text().map(str::to_string))),
         Some(restored)
     );
 }
@@ -361,6 +367,9 @@ fn demo_scenarios_never_touch_the_real_clipboard(cx: &mut TestAppContext) {
         "pins-search",
         "pins-only",
         "pin",
+        "images",
+        "images-search",
+        "images-restore",
     ] {
         let demo = clipboard_demo::scenario(name, t(0)).unwrap();
         let now = clock.clock();
@@ -667,7 +676,9 @@ fn search_narrows_both_pins_and_history(cx: &mut TestAppContext) {
     });
     cx.simulate_keystrokes("enter");
     assert_eq!(
-        screen.read_with(cx, |s, _| s.restored().map(str::to_string)),
+        screen.read_with(cx, |s, _| s
+            .restored()
+            .and_then(|c| c.text().map(str::to_string))),
         Some("定型のあいさつ".into())
     );
     assert_eq!(listed(&screen, cx), ["📌 定型のあいさつ"]);

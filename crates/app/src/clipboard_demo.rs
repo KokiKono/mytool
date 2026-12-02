@@ -4,7 +4,8 @@
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
-use clipboard_history::{FakePasteboard, History, Pin};
+use clipboard_history::image::sample;
+use clipboard_history::{ClipImage, FakePasteboard, History, ImageFormat, Pin};
 use gpui::Context;
 
 use crate::clipboard::ClipboardScreen;
@@ -26,6 +27,11 @@ pub enum Step {
     Copy {
         text: String,
         types: Vec<&'static str>,
+    },
+    /// ほかのアプリが画像をコピーしたことにする（作り物の画像）
+    CopyImage {
+        format: ImageFormat,
+        bytes: Vec<u8>,
     },
 }
 
@@ -74,6 +80,87 @@ const FAKE_PINS: &[(u64, &str)] = &[
     (6 * 86_400, "https://example.com/meeting/weekly"),
     (2 * 86_400, "SELECT * FROM members WHERE id = ?;"),
 ];
+
+/// 作り物の画像 1 枚。リポジトリの中で描いた単色と図形だけで、利用者の画像は使わない
+struct FakeImage {
+    /// コピーしてから経った秒数
+    ago: u64,
+    width: u32,
+    height: u32,
+    format: ImageFormat,
+    /// 背景の色と、図形の色（`None` なら一色だけ）
+    bg: [u8; 3],
+    fg: Option<[u8; 3]>,
+}
+
+impl FakeImage {
+    fn bytes(&self) -> Vec<u8> {
+        match self.fg {
+            Some(fg) => sample::shapes(self.width, self.height, self.bg, fg, self.format),
+            None => sample::solid(self.width, self.height, self.bg, self.format),
+        }
+    }
+}
+
+/// `images` の台本で履歴に混ぜる作り物の画像（新しい順）。スクリーンショットらしい横長の PNG、
+/// TIFF の単色、縦長の TIFF の図形
+const FAKE_IMAGES: &[FakeImage] = &[
+    FakeImage {
+        ago: 90,
+        width: 1280,
+        height: 720,
+        format: ImageFormat::Png,
+        bg: [32, 52, 92],
+        fg: Some([240, 170, 60]),
+    },
+    FakeImage {
+        ago: 30 * 60,
+        width: 640,
+        height: 480,
+        format: ImageFormat::Tiff,
+        bg: [60, 150, 90],
+        fg: None,
+    },
+    FakeImage {
+        ago: 3 * 3_600,
+        width: 300,
+        height: 600,
+        format: ImageFormat::Tiff,
+        bg: [230, 230, 220],
+        fg: Some([180, 60, 120]),
+    },
+];
+
+/// `images-restore` の台本で、録っている間に新しくコピーする作り物の画像（スクリーンショットらしい PNG）
+pub fn fake_new_image() -> Vec<u8> {
+    sample::shapes(1440, 900, [20, 20, 28], [90, 200, 220], ImageFormat::Png)
+}
+
+/// 作り物の文字列と画像を混ぜた履歴と、一番新しい文字列が残っている偽のクリップボード
+pub fn fake_history_with_images(now: SystemTime) -> (History, Rc<FakePasteboard>) {
+    let at = |ago: u64| now - Duration::from_secs(ago);
+    let clipboard = Rc::new(FakePasteboard::new(Some(FAKE_COPIES[0].1)));
+    // 文字列と画像を、コピーした時刻の古い順に入れる（History は先頭に入れていく）
+    let mut copies: Vec<(u64, Option<&str>, Option<&FakeImage>)> = FAKE_COPIES
+        .iter()
+        .map(|(ago, text)| (*ago, Some(*text), None))
+        .chain(FAKE_IMAGES.iter().map(|i| (i.ago, None, Some(i))))
+        .collect();
+    copies.sort_by_key(|(ago, ..)| std::cmp::Reverse(*ago));
+    let mut history = History::default();
+    for (ago, text, image) in copies {
+        if let Some(text) = text {
+            history.push(text, at(ago));
+        } else if let Some(image) = image {
+            let image =
+                ClipImage::new(image.format, image.bytes()).expect("作り物の画像が読めない");
+            history.push_image(image, at(ago));
+        }
+    }
+    // 一番新しい文字列はクリップボードに残っているもの。起動してすぐに重ねて数えないよう、今の変更回数を覚える
+    history.note_own_write(&*clipboard);
+    (history, clipboard)
+}
 
 /// 作り物のピン留め。最後にコピーした時刻はピン留めした時刻と同じにする
 pub fn fake_pins(now: SystemTime) -> Vec<Pin> {
@@ -198,6 +285,53 @@ pub fn scenario(name: &str, now: SystemTime) -> Option<Demo> {
             ]);
             steps
         }
+        // 文字列と画像が混ざった一覧
+        "images" => {
+            let (history, clipboard) = fake_history_with_images(now);
+            return Some(Demo {
+                history,
+                pins: fake_pins(now)[..1].to_vec(),
+                clipboard,
+                steps: vec![],
+            });
+        }
+        // 「画像」で絞り込んだところ。画像の行だけが残る
+        "images-search" => {
+            let (history, clipboard) = fake_history_with_images(now);
+            return Some(Demo {
+                history,
+                pins: fake_pins(now)[..1].to_vec(),
+                clipboard,
+                steps: vec![Step::Type("画像".into())],
+            });
+        }
+        // 画像を新しくコピーすると先頭に入り、⌘P では「ピン留めできない」と知らせ、Enter でクリップボードへ戻す
+        "images-restore" => {
+            let (history, clipboard) = fake_history_with_images(now);
+            let pause = ms(1_200);
+            // record.sh は起動から 2 秒待って録り始めるので、最初の状態が映るよう間を置く
+            let mut steps = vec![
+                Step::Wait(ms(2_500)),
+                Step::CopyImage {
+                    format: ImageFormat::Png,
+                    bytes: fake_new_image(),
+                },
+                Step::Wait(ms(1_800)),
+            ];
+            // 先頭（今コピーした画像）から、2 つ目の画像（1280×720）まで降りる
+            for _ in 0..2 {
+                steps.extend([Step::Down, Step::Wait(ms(500))]);
+            }
+            steps.extend([Step::Wait(pause), Step::TogglePin, Step::Wait(ms(2_200))]);
+            steps.push(Step::Enter);
+            steps.push(Step::Wait(ms(2_000)));
+            return Some(Demo {
+                history,
+                pins: Vec::new(),
+                clipboard,
+                steps,
+            });
+        }
         "concealed" => {
             // 印の無いコピーで印付きのコピーを挟む。画面は 0.5 秒ごとに見に行くので、1 件ずつ見えるよう間を空ける
             let gap = ms(700);
@@ -240,6 +374,10 @@ impl ClipboardScreen {
                         clipboard.copy_with_types(&text, &types);
                         continue;
                     }
+                    Step::CopyImage { format, bytes } => {
+                        clipboard.copy_image(format, bytes, &[]);
+                        continue;
+                    }
                     _ => {}
                 }
                 if this.update(cx, |this, cx| this.apply(step, cx)).is_err() {
@@ -252,7 +390,7 @@ impl ClipboardScreen {
 
     fn apply(&mut self, step: Step, cx: &mut Context<Self>) {
         match step {
-            Step::Wait(_) | Step::Copy { .. } => {}
+            Step::Wait(_) | Step::Copy { .. } | Step::CopyImage { .. } => {}
             Step::Type(text) => self.search().update(cx, |search, cx| {
                 let text = format!("{}{}", search.text(), text);
                 search.set_text(text, cx);
