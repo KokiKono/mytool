@@ -1,12 +1,14 @@
-//! ランチャーの画面を、手元のアプリ一覧を使わずに動かすための作り物のアプリ一覧と、開いたふりをする偽物。
+//! ランチャーの画面を、手元のアプリ一覧とファイルを使わずに動かすための作り物のアプリ一覧・ファイル一覧と、開いたふりをする偽物。
 //! `MYTOOL_SCREEN=launcher MYTOOL_DEMO=<台本>` で起動したときと、テストで使う。
 
 use std::cell::RefCell;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use launcher::files::{FileFind, FileIndex};
 use launcher::usage::Usage;
-use launcher::{AppEntry, AppSource, Opener};
+use launcher::{AppEntry, AppSource, FileOpener, Opener};
 
 use crate::launcher::Step;
 
@@ -115,10 +117,98 @@ pub fn usage(scenario: &str, now: SystemTime) -> Usage {
     usage
 }
 
-/// 開いたふりをして、開こうとしたアプリを覚えておく。
+/// 作り物のファイル。[`HOME`] からの相対パス。実在の会社名・人名は避ける。
+/// - 「ノート」は、アプリ（家計簿ノート）とファイルが両方出る状態を撮るためのもの
+/// - 「見積」は、ファイルだけが一致する状態を撮るためのもの
+/// - 4 段より深いフォルダは、置き場所の表記の間が「…」になる
+/// - `Library` の下と隠しファイルは、候補に出ないことを見せるためのもの（索引は返すが、並べるときに外す）
+const FILES: &[&str] = &[
+    "Documents/会議ノート.md",
+    "Documents/読書ノート.txt",
+    "Documents/家計簿/家計簿ノート_2026.csv",
+    "Desktop/ノート整理のコツ.pdf",
+    "Documents/講義/2026/前期/統計学/ノート第3回.pdf",
+    "Documents/議事録/ノート_全体ミーティング_第12回_議事録の清書と確認済みの最終版.md",
+    "Library/Caches/ノート一覧.db",
+    ".ノート下書き.md",
+    "Documents/見積書_2026-11.pdf",
+    "Documents/仕事/取引先/案件A/見積/見積書_改訂版.pdf",
+    "Downloads/見積もりメモ.txt",
+    "Desktop/見積の書き方.pdf",
+    "Documents/cooking-recipes.md",
+    "Documents/contract-draft.txt",
+    "Pictures/旅行/海辺の写真.jpg",
+];
+
+/// 作り物のファイル一覧を引く、偽の索引。`mdfind -name` と同じく、名前に検索語を含むもの（大文字と小文字は区別しない）を返す。
+/// 結果は `delay` の後に別のスレッドから届く（0 ならすぐ届く）。引いた検索語を覚えておく
+pub struct FakeFiles {
+    delay: Duration,
+    asked: RefCell<Vec<String>>,
+}
+
+impl FakeFiles {
+    pub fn new(delay: Duration) -> Self {
+        Self {
+            delay,
+            asked: RefCell::default(),
+        }
+    }
+
+    /// 引いた検索語。古い順
+    pub fn asked(&self) -> Vec<String> {
+        self.asked.borrow().clone()
+    }
+
+    /// `query` に一致する作り物のファイルのパス
+    pub fn matching(query: &str) -> Vec<PathBuf> {
+        let query = query.to_lowercase();
+        FILES
+            .iter()
+            .map(|f| Path::new(HOME).join(f))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.to_lowercase().contains(&query))
+            })
+            .collect()
+    }
+}
+
+impl FileIndex for FakeFiles {
+    fn find(&self, query: &str) -> FileFind {
+        self.asked.borrow_mut().push(query.to_string());
+        let found = Self::matching(query);
+        if self.delay.is_zero() {
+            return Box::pin(futures::future::ready(Ok(found)));
+        }
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let delay = self.delay;
+        std::thread::spawn(move || {
+            std::thread::sleep(delay);
+            let _ = tx.send(found);
+        });
+        Box::pin(async move {
+            rx.await
+                .map_err(|_| io::Error::other("デモの索引が止まった"))
+        })
+    }
+}
+
+/// 台本ごとの、偽の索引が結果を返すまでの時間。「探しています…」を撮る台本だけ長くする
+pub fn files_delay(scenario: &str) -> Duration {
+    match scenario {
+        "files-searching" => Duration::from_secs(600),
+        _ => Duration::from_millis(400),
+    }
+}
+
+/// 開いたふりをして、開こうとしたアプリとファイル、Finder で表示しようとしたファイルを覚えておく。
 #[derive(Default)]
 pub struct FakeOpener {
     opened: RefCell<Vec<AppEntry>>,
+    opened_files: RefCell<Vec<PathBuf>>,
+    revealed: RefCell<Vec<PathBuf>>,
     fail: bool,
 }
 
@@ -140,14 +230,40 @@ impl FakeOpener {
     }
 }
 
-impl Opener for FakeOpener {
-    fn open(&self, app: &AppEntry) -> io::Result<()> {
-        self.opened.borrow_mut().push(app.clone());
+impl FakeOpener {
+    pub fn opened_files(&self) -> Vec<PathBuf> {
+        self.opened_files.borrow().clone()
+    }
+
+    pub fn revealed(&self) -> Vec<PathBuf> {
+        self.revealed.borrow().clone()
+    }
+
+    fn result(&self) -> io::Result<()> {
         if self.fail {
             Err(io::Error::other("デモのため開けない"))
         } else {
             Ok(())
         }
+    }
+}
+
+impl FileOpener for FakeOpener {
+    fn open_file(&self, path: &Path) -> io::Result<()> {
+        self.opened_files.borrow_mut().push(path.to_path_buf());
+        self.result()
+    }
+
+    fn reveal(&self, path: &Path) -> io::Result<()> {
+        self.revealed.borrow_mut().push(path.to_path_buf());
+        self.result()
+    }
+}
+
+impl Opener for FakeOpener {
+    fn open(&self, app: &AppEntry) -> io::Result<()> {
+        self.opened.borrow_mut().push(app.clone());
+        self.result()
     }
 }
 
@@ -208,6 +324,31 @@ pub fn scenario(name: &str) -> Option<Vec<Step>> {
             Step::Type("(1200+34.5)*3"),
             Step::Wait(Duration::from_millis(1200)),
             Step::Enter,
+        ],
+        // アプリとファイルが両方一致した状態。アプリ「家計簿ノート」の下に「ファイル」の見出しとファイルが並ぶ
+        "files" => vec![Step::Type("ノート")],
+        // ファイルだけが一致した状態（「見積」に一致するアプリは無い）
+        "files-only" => vec![Step::Type("見積")],
+        // 索引を引いている途中。見出しの横に「探しています…」が出る（デモの索引は返事をしない）
+        "files-searching" => vec![Step::Type("ノート")],
+        // 打って、ファイルが届くのを待ち、↓ でファイルを選んで Enter で開く流れ（動画用）。録画は起動の 2 秒後に始まるので、最初に待つ
+        "files-open" => vec![
+            Step::Wait(Duration::from_millis(3000)),
+            Step::Type("見積"),
+            Step::Wait(Duration::from_millis(1500)),
+            Step::Down,
+            Step::Wait(Duration::from_millis(500)),
+            Step::Enter,
+        ],
+        // ファイルを選んで ⌘Enter で Finder に表示する流れ（動画用）
+        "files-reveal" => vec![
+            Step::Wait(Duration::from_millis(3000)),
+            Step::Type("ノート"),
+            Step::Wait(Duration::from_millis(1500)),
+            Step::Down,
+            Step::Down,
+            Step::Wait(Duration::from_millis(500)),
+            Step::CmdEnter,
         ],
         _ => return None,
     };

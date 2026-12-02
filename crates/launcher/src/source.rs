@@ -1,4 +1,4 @@
-//! アプリの一覧を集める部分と、アプリを開く部分。どちらも OS に触るので trait の向こうに置き、テストでは偽物に差し替える。
+//! アプリの一覧を集める部分と、アプリやファイルを開く部分。どちらも OS に触るので trait の向こうに置き、テストでは偽物に差し替える。
 
 use std::collections::HashSet;
 use std::io;
@@ -76,6 +76,14 @@ pub trait AppSource {
 /// アプリを開く。
 pub trait Opener {
     fn open(&self, app: &AppEntry) -> io::Result<()>;
+}
+
+/// ファイルを開く部分と、Finder で表示する部分。
+pub trait FileOpener {
+    /// 既定のアプリで開く
+    fn open_file(&self, path: &Path) -> io::Result<()>;
+    /// Finder で、ファイルを選んだ状態のフォルダを出す
+    fn reveal(&self, path: &Path) -> io::Result<()>;
 }
 
 /// 決まったフォルダの下にある `.app` を集める。
@@ -182,12 +190,27 @@ pub struct OpenCommand;
 
 impl Opener for OpenCommand {
     fn open(&self, app: &AppEntry) -> io::Result<()> {
-        let status = Command::new("open").arg(&app.path).status()?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(io::Error::other(format!("open が失敗した（{status}）")))
-        }
+        run_open(&[], &app.path)
+    }
+}
+
+impl FileOpener for OpenCommand {
+    fn open_file(&self, path: &Path) -> io::Result<()> {
+        run_open(&[], path)
+    }
+
+    /// `open -R` は、Finder でファイルを選んだ状態のフォルダを出す
+    fn reveal(&self, path: &Path) -> io::Result<()> {
+        run_open(&["-R"], path)
+    }
+}
+
+fn run_open(flags: &[&str], path: &Path) -> io::Result<()> {
+    let status = Command::new("open").args(flags).arg(path).status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("open が失敗した（{status}）")))
     }
 }
 

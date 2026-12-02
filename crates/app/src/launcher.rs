@@ -1,4 +1,5 @@
-//! アプリを名前で探して開くランチャーの画面。絞り込みと並べ方、計算式の答えは `launcher` crate に任せ、ここは描くこととキーの受け取りだけにする。
+//! アプリやファイルを名前で探して開くランチャーの画面。絞り込みと並べ方、計算式の答え、ファイルを引くまでの待ち方と古い結果の捨て方は
+//! `launcher` crate に任せ、ここは描くこととキーの受け取り、時間が来たら索引を引くことだけにする。
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -12,14 +13,18 @@ use gpui::{
     StyledText, Subscription, Task, TextRun, Window, actions, div, font, prelude::*, px, rgb,
 };
 use launcher::calc::CalcRow;
+use launcher::files::{FileHit, FileIndex};
 use launcher::fit::{self, ELLIPSIS};
 use launcher::usage::{self, MemoryUsageStore, UsageStore};
-use launcher::{AppEntry, Hit, Launcher, MatchedName, Opener, Selected};
+use launcher::{AppEntry, FileOpener, Hit, Launcher, MatchedName, Opener, Selected};
 
 use crate::screens::ScreenEvent;
 use crate::text_area::{self, TextArea};
 
-actions!(launcher, [SelectPrevious, SelectNext, Confirm, Dismiss]);
+actions!(
+    launcher,
+    [SelectPrevious, SelectNext, Confirm, Reveal, Dismiss]
+);
 
 const CONTEXT: &str = "Launcher";
 
@@ -34,6 +39,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-p", SelectPrevious, in_input),
         KeyBinding::new("ctrl-n", SelectNext, in_input),
         KeyBinding::new("enter", Confirm, in_input),
+        KeyBinding::new("cmd-enter", Reveal, in_input),
         KeyBinding::new("escape", Dismiss, Some(CONTEXT)),
     ]);
 }
@@ -46,6 +52,8 @@ pub enum Notice {
     Failed(String),
     /// 計算式の答えをクリップボードに入れた。中身は入れた文字列。常駐の起動ではすぐ画面を隠すので、デモでだけ目に入る
     Copied(String),
+    /// ファイルを Finder で表示した。中身はファイル名。常駐の起動ではすぐ画面を隠すので、デモでだけ目に入る
+    Revealed(String),
 }
 
 /// デモで流す操作。
@@ -59,6 +67,8 @@ pub enum Step {
     Down,
     Up,
     Enter,
+    /// ⌘Enter
+    CmdEnter,
 }
 
 /// 候補の行に出す文字と、強調するバイトの範囲。
@@ -72,6 +82,15 @@ pub struct RowText {
 }
 
 impl RowText {
+    /// ファイルの行。名前と、置き場所を短くした表記（[`FileHit::location_label`]）を出す
+    pub fn file(hit: &FileHit, home: Option<&Path>) -> Self {
+        Self {
+            name: (hit.name.clone(), hit.highlights.clone()),
+            file_name: None,
+            folder: Some(hit.location_label(home)),
+        }
+    }
+
     pub fn new(app: &AppEntry, hit: &Hit, home: Option<&Path>) -> Self {
         let (name, file_name) = match hit.matched {
             MatchedName::Name => ((app.name.clone(), hit.highlights.clone()), None),
@@ -168,6 +187,10 @@ pub struct LauncherView {
     notice: Option<Notice>,
     /// フォルダを `~` で書くためのホーム。デモでは作り物のホーム
     home: Option<PathBuf>,
+    /// ファイルも探すときの、索引と、開く・Finder で表示する部分（[`Self::enable_files`]）
+    files: Option<(Rc<dyn FileIndex>, Rc<dyn FileOpener>)>,
+    /// 打つのが止まるのを待ってからファイルを引くタスク。打つたびに作り直し、前のものは捨てる（捨てると止まる）
+    _debounce: Option<Task<()>>,
     _observe: Subscription,
     _script: Option<Task<()>>,
 }
@@ -206,7 +229,9 @@ impl LauncherView {
             // 貼り付けで改行が入っても、1 行の検索語として扱う
             let query = input.read(cx).text().replace('\n', " ");
             if query != this.state.query() {
-                this.state.set_query(&query);
+                let now = cx.background_executor().now();
+                let due = this.state.set_query_at(&query, now);
+                this.schedule_file_search(due, now, cx);
                 this.notice = None;
                 this.list.scroll_to_item(0);
                 cx.notify();
@@ -222,6 +247,8 @@ impl LauncherView {
             focus_handle: cx.focus_handle(),
             notice: None,
             home: None,
+            files: None,
+            _debounce: None,
             _observe: observe,
             _script: None,
         }
@@ -240,7 +267,61 @@ impl LauncherView {
     }
 
     pub fn set_home(&mut self, home: Option<PathBuf>) {
-        self.home = home;
+        self.home = home.clone();
+        if self.files.is_some() {
+            self.state.enable_files(home);
+        }
+    }
+
+    /// ファイルも名前で探すようにする。`index` は打つのが止まってから引き、届いた結果を並べてアプリの候補の下に出す。
+    /// ファイルの行で Enter を押すと `opener` で開き、⌘Enter で Finder で表示する
+    pub fn enable_files(&mut self, index: Rc<dyn FileIndex>, opener: Rc<dyn FileOpener>) {
+        self.files = Some((index, opener));
+        self.state.enable_files(self.home.clone());
+    }
+
+    /// `due` に、ファイルを引き始める。前に待っていたものは捨てる。`due` が `None`（引かない検索語）なら待たない
+    fn schedule_file_search(
+        &mut self,
+        due: Option<std::time::Instant>,
+        now: std::time::Instant,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(due) = due else {
+            self._debounce = None;
+            return;
+        };
+        let wait = due.saturating_duration_since(now);
+        self._debounce = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |this, cx| this.start_file_search(cx));
+        }));
+    }
+
+    /// 引き始めてよければ索引を引く。結果は後から届くので、UI のスレッドでは待たない。
+    /// 届いた結果が今の検索語のものでなければ、[`Launcher::deliver_files`] が捨てる
+    fn start_file_search(&mut self, cx: &mut Context<Self>) {
+        let Some((index, _)) = &self.files else {
+            return;
+        };
+        let Some(query) = self.state.poll_files(cx.background_executor().now()) else {
+            return;
+        };
+        let found = index.find(&query);
+        cx.spawn(async move |this, cx| {
+            let result = found.await;
+            let _ = this.update(cx, |this, cx| {
+                let failed = result.as_ref().err().map(|e| e.to_string());
+                if this.state.deliver_files(&query, result) {
+                    if let Some(e) = failed {
+                        this.notice = Some(Notice::Failed(format!("ファイルを探せなかった: {e}")));
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// 隠していた画面を出し直すときに、前の検索語と知らせを消し、アプリの一覧と開いた記録を読み直す。
@@ -250,6 +331,10 @@ impl LauncherView {
             eprintln!("ランチャーの記録を読めなかったので、空の記録から始める: {e}");
         });
         self.state = Launcher::with_usage(apps, usage, SystemTime::now());
+        if self.files.is_some() {
+            self.state.enable_files(self.home.clone());
+        }
+        self._debounce = None;
         self.notice = None;
         self.input
             .update(cx, |input, cx| input.set_text(String::new(), cx));
@@ -301,6 +386,7 @@ impl LauncherView {
             Step::Down => self.select_next(&SelectNext, window, cx),
             Step::Up => self.select_previous(&SelectPrevious, window, cx),
             Step::Enter => self.confirm(&Confirm, window, cx),
+            Step::CmdEnter => self.reveal(&Reveal, window, cx),
             Step::Wait(_) | Step::Type(_) => {}
         }
     }
@@ -339,7 +425,45 @@ impl LauncherView {
         self.confirm_selected(cx);
     }
 
-    /// 選んでいる行で Enter を押したときの動き。答えの行ならクリップボードに入れ、アプリの行なら開く
+    fn reveal(&mut self, _: &Reveal, _: &mut Window, cx: &mut Context<Self>) {
+        if self.composing(cx) {
+            return;
+        }
+        self.reveal_in_finder(cx);
+    }
+
+    /// 選んでいる行で ⌘Enter を押したときの動き。ファイルの行なら Finder で表示する。ほかの行では何もしない
+    pub fn reveal_in_finder(&mut self, cx: &mut Context<Self>) {
+        let (Some(file), Some((_, opener))) = (self.state.selected_file(), &self.files) else {
+            return;
+        };
+        let name = file.name.clone();
+        self.notice = Some(match opener.reveal(&file.path) {
+            Ok(()) => {
+                cx.emit(ScreenEvent::Done);
+                Notice::Revealed(name)
+            }
+            Err(e) => Notice::Failed(format!("「{name}」を Finder で表示できなかった: {e}")),
+        });
+        cx.notify();
+    }
+
+    fn open_selected_file(&mut self, cx: &mut Context<Self>) {
+        let (Some(file), Some((_, opener))) = (self.state.selected_file(), &self.files) else {
+            return;
+        };
+        let name = file.name.clone();
+        self.notice = Some(match opener.open_file(&file.path) {
+            Ok(()) => {
+                cx.emit(ScreenEvent::Done);
+                Notice::Opened(name)
+            }
+            Err(e) => Notice::Failed(format!("「{name}」を開けなかった: {e}")),
+        });
+        cx.notify();
+    }
+
+    /// 選んでいる行で Enter を押したときの動き。答えの行ならクリップボードに入れ、アプリやファイルの行なら開く
     pub fn confirm_selected(&mut self, cx: &mut Context<Self>) {
         match self.state.selected_row() {
             Some(Selected::Calc(CalcRow::Answer(answer))) => {
@@ -352,6 +476,7 @@ impl LauncherView {
             // 答えの出ない式は、入れるものが無い。理由は行に出ている
             Some(Selected::Calc(CalcRow::Problem(_))) | None => {}
             Some(Selected::App(_)) => self.open_selected(cx),
+            Some(Selected::File(_)) => self.open_selected_file(cx),
         }
     }
 
@@ -390,9 +515,23 @@ impl LauncherView {
     /// 候補の行に出す文字。表示名が行の幅に収まらないときは、末尾を「…」にして切る。
     /// gpui 0.2.2 の `text_ellipsis` は、縮められた幅で測り直さないので「…」が出ない。そのため幅を自分で測って切る
     pub fn row_text(&self, index: usize, window: &Window) -> RowText {
-        use row_metrics::*;
         let hit = &self.state.hits()[index];
-        let mut row = RowText::new(self.state.app(hit), hit, self.home.as_deref());
+        Self::fit_row(
+            RowText::new(self.state.app(hit), hit, self.home.as_deref()),
+            window,
+        )
+    }
+
+    /// ファイルの候補の行に出す文字。切り方は [`Self::row_text`] と同じ
+    pub fn file_row_text(&self, index: usize, window: &Window) -> RowText {
+        Self::fit_row(
+            RowText::file(&self.state.file_hits()[index], self.home.as_deref()),
+            window,
+        )
+    }
+
+    fn fit_row(mut row: RowText, window: &Window) -> RowText {
+        use row_metrics::*;
         let name_size = px(NAME_SIZE);
         let small = window.rem_size() * SMALL_REM;
         let mut available =
@@ -525,14 +664,30 @@ impl LauncherView {
     }
 
     fn render_hit(&self, index: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let row_index = self.state.row_of_hit(index);
+        let row = self.row_text(index, window);
+        self.render_row("hit", index, self.state.row_of_hit(index), row, cx)
+    }
+
+    fn render_file(&self, index: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let row = self.file_row_text(index, window);
+        self.render_row("file", index, self.state.row_of_file(index), row, cx)
+    }
+
+    /// アプリかファイルの候補の行。`kind` は要素の名前（`hit-0`・`file-0`）に使う
+    fn render_row(
+        &self,
+        kind: &'static str,
+        index: usize,
+        row_index: usize,
+        row: RowText,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let selected = self.state.selected_index() == Some(row_index);
         let emphasis = HighlightStyle {
             color: Some(rgb(0xffd166).into()),
             font_weight: Some(FontWeight::BOLD),
             ..Default::default()
         };
-        let row = self.row_text(index, window);
         let styled = |(text, ranges): (String, Vec<Range<usize>>)| {
             StyledText::new(SharedString::new(text))
                 .with_highlights(ranges.into_iter().map(move |r| (r, emphasis)))
@@ -540,7 +695,7 @@ impl LauncherView {
         let name = styled(row.name);
         let file_name = row.file_name.map(|file| {
             div()
-                .debug_selector(move || format!("hit-{index}-file-name"))
+                .debug_selector(move || format!("{kind}-{index}-file-name"))
                 .flex_none()
                 .whitespace_nowrap()
                 .text_xs()
@@ -553,7 +708,7 @@ impl LauncherView {
         });
         let folder = row.folder.map(|folder| {
             div()
-                .debug_selector(move || format!("hit-{index}-folder"))
+                .debug_selector(move || format!("{kind}-{index}-folder"))
                 .flex_none()
                 .whitespace_nowrap()
                 .text_xs()
@@ -565,8 +720,8 @@ impl LauncherView {
                 .child(folder)
         });
         div()
-            .id(("hit", index))
-            .debug_selector(move || format!("hit-{index}"))
+            .id((kind, index))
+            .debug_selector(move || format!("{kind}-{index}"))
             .flex()
             .flex_row()
             .items_center()
@@ -579,7 +734,7 @@ impl LauncherView {
             .when(!selected, |row| row.hover(|s| s.bg(rgb(0x2a2a2a))))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.state.select(row_index);
-                this.open_selected(cx);
+                this.confirm_selected(cx);
             }))
             .child(
                 div()
@@ -607,6 +762,10 @@ impl LauncherView {
 
     /// 何も打っていないときの、よく使うアプリと残りの見出し
     fn render_section(selector: &'static str, label: &'static str, gap_above: bool) -> AnyElement {
+        Self::section(selector, label, gap_above).into_any_element()
+    }
+
+    fn section(selector: &'static str, label: &'static str, gap_above: bool) -> gpui::Div {
         div()
             .debug_selector(move || selector.into())
             .when(gap_above, |d| d.mt_2())
@@ -616,7 +775,31 @@ impl LauncherView {
             .font_weight(FontWeight::BOLD)
             .text_color(rgb(0x9fb4d8))
             .child(label)
+    }
+
+    /// アプリの候補の下に出す「ファイル」の見出し。引くのを待っている間と引いている間は、横に小さく「探しています…」と出す
+    fn render_files_section(&self, gap_above: bool) -> AnyElement {
+        Self::section("section-files", "ファイル", gap_above)
+            .flex()
+            .flex_row()
+            .items_baseline()
+            .gap_2()
+            .when(self.state.files_searching(), |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "files-searching".into())
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(rgb(0x8a8a8a))
+                        .child("探しています…"),
+                )
+            })
             .into_any_element()
+    }
+
+    /// 「ファイル」の見出しを出すか。引かない検索語のときと、引き終えて 1 件も無かったときは出さない
+    pub fn shows_files_section(&self) -> bool {
+        self.state.files_active()
+            && (self.state.files_searching() || !self.state.file_hits().is_empty())
     }
 
     /// 候補が 1 つも無いときに出す文と、その下に添えるヒント
@@ -632,6 +815,16 @@ impl LauncherView {
             (
                 "アプリが見つかりませんでした".into(),
                 "表示名・ファイル名の一部や、単語の頭文字（例: vsc）でも探せます",
+            )
+        } else if self.state.files_active() {
+            (
+                format!(
+                    "「{}」に一致するアプリとファイルはありません",
+                    self.state.query().trim()
+                )
+                .into(),
+                // ファイルは索引が名前の一部に一致するものだけを返すので、頭文字の例は出さない
+                "名前の一部でも探せます。アプリは単語の頭文字（例: vsc）でも探せます",
             )
         } else {
             (
@@ -669,6 +862,11 @@ impl LauncherView {
                 rgb(0x4c9a5c),
                 format!("答え「{text}」をクリップボードに入れた"),
             ),
+            Notice::Revealed(name) => (
+                rgb(0x1f3324),
+                rgb(0x4c9a5c),
+                format!("「{name}」を Finder で表示した"),
+            ),
         };
         div()
             .id("launcher-notice")
@@ -694,6 +892,7 @@ impl Render for LauncherView {
         let keys = match self.state.selected_row() {
             Some(Selected::Calc(CalcRow::Answer(_))) => "↑↓ で選ぶ / Enter でコピー / Esc で閉じる",
             Some(Selected::Calc(CalcRow::Problem(_))) => "↑↓ で選ぶ / Esc で閉じる",
+            Some(Selected::File(_)) => "Enter で開く / ⌘Enter で Finder に表示 / Esc で閉じる",
             _ => "↑↓ で選ぶ / Enter で開く / Esc で閉じる",
         };
         // 「=」で始めたときはアプリを探していないので、件数の代わりにそのことを出す
@@ -702,12 +901,17 @@ impl Render for LauncherView {
         } else if self.state.calc().is_some() {
             // 答えの行は件数に入れない。何の件数かが分かるよう「アプリ」を付ける
             format!("アプリ {count} 件")
+        } else if self.state.files_active() {
+            format!(
+                "アプリ {count} 件・ファイル {} 件",
+                self.state.file_hits().len()
+            )
         } else {
             format!("{count} 件")
         };
         let frequent = self.state.frequent_count();
         // 見出しは行と同じ要素の中に入れる。一覧の子の数を候補の数とそろえ、scroll_to_item の番号をずらさない
-        let rows: Vec<AnyElement> = (0..count)
+        let mut rows: Vec<AnyElement> = (0..count)
             .map(|i| {
                 let row = self.render_hit(i, window, cx);
                 let header = match i {
@@ -726,6 +930,24 @@ impl Render for LauncherView {
                 }
             })
             .collect();
+        // ファイルの見出しも、1 件目のファイルの行と同じ要素に入れる（理由は上と同じ）。まだ 1 件も無いときは見出しだけを置く
+        if self.shows_files_section() {
+            let gap_above = self.state.row_of_file(0) > 0;
+            let mut header = Some(self.render_files_section(gap_above));
+            for i in 0..self.state.file_hits().len() {
+                let row = self.render_file(i, window, cx);
+                rows.push(match header.take() {
+                    Some(header) => div()
+                        .flex()
+                        .flex_col()
+                        .child(header)
+                        .child(row)
+                        .into_any_element(),
+                    None => row,
+                });
+            }
+            rows.extend(header);
+        }
 
         div()
             .key_context(CONTEXT)
@@ -733,6 +955,7 @@ impl Render for LauncherView {
             .on_action(cx.listener(Self::select_previous))
             .on_action(cx.listener(Self::select_next))
             .on_action(cx.listener(Self::confirm))
+            .on_action(cx.listener(Self::reveal))
             .on_action(cx.listener(Self::dismiss))
             .size_full()
             .flex()
@@ -765,9 +988,10 @@ impl Render for LauncherView {
                     .p_2()
                     .flex()
                     .flex_col()
-                    .when(self.state.row_count() == 0, |list| {
-                        list.child(self.render_empty())
-                    })
+                    .when(
+                        self.state.row_count() == 0 && !self.shows_files_section(),
+                        |list| list.child(self.render_empty()),
+                    )
                     .children(calc)
                     .children(rows),
             )

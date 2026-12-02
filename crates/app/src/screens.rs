@@ -10,6 +10,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use ::launcher::files::Spotlight;
 use ::launcher::usage::{FileUsageStore, MemoryUsageStore};
 use ::launcher::{AppSource, DirSource, OpenCommand};
 use ::resident::Screen;
@@ -27,7 +28,7 @@ use crate::asker::{Asker, OnThread};
 use crate::clipboard::{self, ClipboardScreen, Clock};
 use crate::composer::Composer;
 use crate::launcher::LauncherView;
-use crate::launcher_demo::{FakeApps, FakeOpener};
+use crate::launcher_demo::{FakeApps, FakeFiles, FakeOpener};
 use crate::resident::{Screens, Shell};
 use crate::resident_demo::ResidentDemo;
 use crate::root::Root;
@@ -194,13 +195,19 @@ pub fn open_demo(
                 cx.new(|cx| {
                     // デモの記録は作り物で、メモリにだけ置く。利用者の記録を読まず、書き込みもしない
                     let usage = launcher_demo::usage(name, SystemTime::now());
+                    let opener = Rc::new(FakeOpener::default());
                     let mut view = LauncherView::with_usage(
                         FakeApps.apps(),
-                        Rc::new(FakeOpener::default()),
+                        opener.clone(),
                         // 答えを入れる先も偽物にする。デモで本物のクリップボードを書き換えない
                         Rc::new(clipboard_history::FakePasteboard::default()),
                         Rc::new(MemoryUsageStore::new(usage)),
                         cx,
+                    );
+                    // ファイルも作り物の一覧から引く。本物の索引（Spotlight）は読まない
+                    view.enable_files(
+                        Rc::new(FakeFiles::new(launcher_demo::files_delay(name))),
+                        opener,
                     );
                     view.set_home(Some(PathBuf::from(launcher_demo::HOME)));
                     view.run_script(steps, window, cx);
@@ -375,6 +382,10 @@ fn run_resident(screen: Option<&str>) {
                     usage_store,
                     cx,
                 );
+                // ファイルは Spotlight の索引から、ホームの下だけを引く
+                if let Some(home) = &home {
+                    view.enable_files(Rc::new(Spotlight::new(home.clone())), Rc::new(OpenCommand));
+                }
                 view.set_home(home);
                 view
             }),
