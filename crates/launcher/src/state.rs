@@ -1,13 +1,16 @@
 //! 検索語・候補・選択位置の状態。
 //!
-//! 行は上から、計算式の答えの行（[`Launcher::calc`]。あれば 1 行）、アプリの候補（[`Launcher::hits`]）の順に並ぶ。
-//! 選択位置（[`Launcher::selected_index`]）はこの並び全体で数える
+//! 行は上から、計算式の答えの行（[`Launcher::calc`]。あれば 1 行）、アプリの候補（[`Launcher::hits`]）、
+//! ファイルの候補（[`Launcher::file_hits`]）の順に並ぶ。選択位置（[`Launcher::selected_index`]）はこの並び全体で数える
 
 use std::cmp::Reverse;
+use std::io;
 use std::ops::Range;
-use std::time::SystemTime;
+use std::path::PathBuf;
+use std::time::{Instant, SystemTime};
 
 use crate::calc::{self, CalcRow};
+use crate::files::{FileHit, FileLookup};
 use crate::matcher::{self, Match};
 use crate::source::{AppEntry, AppSource, Opener};
 use crate::usage::Usage;
@@ -39,6 +42,7 @@ pub struct Hit {
 pub enum Selected<'a> {
     Calc(&'a CalcRow),
     App(&'a AppEntry),
+    File(&'a FileHit),
 }
 
 pub struct Launcher {
@@ -54,6 +58,8 @@ pub struct Launcher {
     usage: Usage,
     /// よく使う度合いを測る時刻。開いている間に並びが勝手に変わらないよう、作ったときに決める
     now: SystemTime,
+    /// ファイルも探すときだけ `Some`（[`Self::enable_files`]）
+    files: Option<FileLookup>,
 }
 
 impl Launcher {
@@ -74,6 +80,7 @@ impl Launcher {
             selected: 0,
             usage,
             now,
+            files: None,
         };
         this.refresh();
         this
@@ -105,13 +112,87 @@ impl Launcher {
         &self.query
     }
 
+    /// ファイルも探すようにする。`home` は、ファイルの置き場所を `~` から書き、`~/Library` をファイルの候補から外すため
+    pub fn enable_files(&mut self, home: Option<PathBuf>) {
+        self.files = Some(FileLookup::new(home));
+        self.refresh_files(Instant::now());
+    }
+
     /// 検索語を変える。選択は一番上の候補に戻す
     pub fn set_query(&mut self, query: &str) {
+        self.set_query_at(query, Instant::now());
+    }
+
+    /// 検索語を `now` に変える。ファイルを引くなら、引き始めてよい時刻を返す（その時刻に [`Self::poll_files`] を呼ぶ）。
+    /// ファイルを引くのは、[`crate::files::MIN_QUERY_CHARS`] 文字以上で、計算式でも「=」で始めたのでもないとき
+    pub fn set_query_at(&mut self, query: &str, now: Instant) -> Option<Instant> {
         if self.query == query {
-            return;
+            return None;
         }
         self.query = query.to_string();
         self.refresh();
+        self.refresh_files(now)
+    }
+
+    fn refresh_files(&mut self, now: Instant) -> Option<Instant> {
+        let searchable = !self.calc_only && !calc::looks_like_expression(&self.query);
+        self.files.as_mut()?.set_query(&self.query, searchable, now)
+    }
+
+    /// 引き始めてよい時刻を過ぎていれば、ファイルを引く検索語を返す
+    pub fn poll_files(&mut self, now: Instant) -> Option<String> {
+        self.files.as_mut()?.poll(now)
+    }
+
+    /// `query` でファイルを引いた結果が届いた。今の検索語と違えば捨てて `false` を返す。
+    /// ファイルの行を選んでいたときは、同じファイルが新しい候補にもあればそれを選び続け、無ければファイルの先頭を選ぶ。
+    /// 結果が届いた瞬間に Enter を押しても、選んでいなかったファイルを開かないため
+    pub fn deliver_files(&mut self, query: &str, result: io::Result<Vec<PathBuf>>) -> bool {
+        let selected_file = match self.selected_row() {
+            Some(Selected::File(f)) => Some(f.path.clone()),
+            _ => None,
+        };
+        let Some(files) = self.files.as_mut() else {
+            return false;
+        };
+        if !files.deliver(query, result) {
+            return false;
+        }
+        if let Some(path) = selected_file {
+            let first = self.row_of_file(0);
+            let at = self.file_hits().iter().position(|f| f.path == path);
+            self.selected = match (at, self.file_hits().is_empty()) {
+                (Some(i), _) => first + i,
+                (None, false) => first,
+                (None, true) => self.row_count().saturating_sub(1),
+            };
+        }
+        true
+    }
+
+    /// 上から並べたファイルの候補。アプリの候補の下に出す
+    pub fn file_hits(&self) -> &[FileHit] {
+        self.files.as_ref().map_or(&[], |f| f.hits())
+    }
+
+    /// 今の検索語でファイルを引く（引いた）か。偽なら「ファイル」の見出しを出さない
+    pub fn files_active(&self) -> bool {
+        self.files.as_ref().is_some_and(|f| f.is_active())
+    }
+
+    /// ファイルを引くのを待っているか、引いている途中か
+    pub fn files_searching(&self) -> bool {
+        self.files.as_ref().is_some_and(|f| f.is_searching())
+    }
+
+    /// ファイルの置き場所を `~` から書くためのホーム
+    pub fn home(&self) -> Option<&std::path::Path> {
+        self.files.as_ref()?.home()
+    }
+
+    /// ファイルの候補の `file` 番目が、行全体の何番目か
+    pub fn row_of_file(&self, file: usize) -> usize {
+        usize::from(self.calc.is_some()) + self.hits.len() + file
     }
 
     /// 上から並べたアプリの候補。
@@ -132,9 +213,9 @@ impl Launcher {
         self.calc_only
     }
 
-    /// 計算式の答えの行とアプリの候補を合わせた行の数
+    /// 計算式の答えの行・アプリの候補・ファイルの候補を合わせた行の数
     pub fn row_count(&self) -> usize {
-        usize::from(self.calc.is_some()) + self.hits.len()
+        self.row_of_file(self.file_hits().len())
     }
 
     /// アプリの候補の `hit` 番目が、行全体の何番目か
@@ -154,19 +235,31 @@ impl Launcher {
     /// 選んでいる行
     pub fn selected_row(&self) -> Option<Selected<'_>> {
         let i = self.selected_index()?;
-        match (&self.calc, i) {
-            (Some(row), 0) => Some(Selected::Calc(row)),
-            _ => Some(Selected::App(
-                self.app(&self.hits[i - usize::from(self.calc.is_some())]),
-            )),
+        if let (Some(row), 0) = (&self.calc, i) {
+            return Some(Selected::Calc(row));
         }
+        let first_file = self.row_of_file(0);
+        if i >= first_file {
+            return self.file_hits().get(i - first_file).map(Selected::File);
+        }
+        Some(Selected::App(
+            self.app(&self.hits[i - usize::from(self.calc.is_some())]),
+        ))
     }
 
-    /// 選んでいるアプリ。計算式の答えの行を選んでいるときは `None`
+    /// 選んでいるアプリ。計算式の答えの行やファイルの行を選んでいるときは `None`
     pub fn selected(&self) -> Option<&AppEntry> {
         match self.selected_row()? {
             Selected::App(app) => Some(app),
-            Selected::Calc(_) => None,
+            Selected::Calc(_) | Selected::File(_) => None,
+        }
+    }
+
+    /// 選んでいるファイル。ファイルの行を選んでいなければ `None`
+    pub fn selected_file(&self) -> Option<&FileHit> {
+        match self.selected_row()? {
+            Selected::File(file) => Some(file),
+            _ => None,
         }
     }
 
@@ -661,6 +754,144 @@ mod tests {
         l.set_query("1*1");
         assert!(l.open_selected(&opener).is_none());
         assert!(opener.opened.borrow().is_empty());
+    }
+
+    /// `now` に `query` と打ち、待ち時間の後に `files`（ホーム `/h` の下の相対パス）が索引から届いたことにする
+    fn type_and_deliver(l: &mut Launcher, query: &str, files: &[&str], now: Instant) {
+        let due = l.set_query_at(query, now).expect("ファイルを引く検索語");
+        let asked = l.poll_files(due).expect("待ち時間の後に引く");
+        assert_eq!(asked, query);
+        let paths = files
+            .iter()
+            .map(|f| PathBuf::from(format!("/h/{f}")))
+            .collect();
+        assert!(l.deliver_files(&asked, Ok(paths)));
+    }
+
+    fn with_home(names: &[&str]) -> Launcher {
+        let mut l = launcher(names);
+        l.enable_files(Some(PathBuf::from("/h")));
+        l
+    }
+
+    fn file_names(l: &Launcher) -> Vec<&str> {
+        l.file_hits().iter().map(|f| f.name.as_str()).collect()
+    }
+
+    #[test]
+    fn file_rows_come_after_the_app_rows() {
+        let mut l = with_home(&["Notes", "Numbers"]);
+        type_and_deliver(&mut l, "no", &["Documents/notes.txt"], Instant::now());
+        assert_eq!(shown(&l), ["Notes"]);
+        assert_eq!(file_names(&l), ["notes.txt"]);
+        assert_eq!(l.row_count(), 2);
+        assert_eq!(l.row_of_file(0), 1);
+        l.select_next();
+        assert!(matches!(l.selected_row(), Some(Selected::File(f)) if f.name == "notes.txt"));
+        assert_eq!(l.selected(), None);
+        assert_eq!(l.selected_file().unwrap().name, "notes.txt");
+        // 一番下で止まる
+        l.select_next();
+        assert_eq!(l.selected_index(), Some(1));
+    }
+
+    #[test]
+    fn only_files_can_match() {
+        let mut l = with_home(&["Mail"]);
+        type_and_deliver(&mut l, "見積", &["Documents/見積書.pdf"], Instant::now());
+        assert!(l.hits().is_empty());
+        assert_eq!(l.selected_file().unwrap().name, "見積書.pdf");
+    }
+
+    #[test]
+    fn does_not_search_files_for_short_queries_or_expressions() {
+        let now = Instant::now();
+        let mut l = with_home(&["Timer 10-2"]);
+        // 1 文字
+        assert_eq!(l.set_query_at("n", now), None);
+        assert!(!l.files_active());
+        // 計算式（答えが出る式・打ちかけの式・アプリの名前にも一致する式）
+        for q in ["1+1", "(1200+34", "10-2"] {
+            assert_eq!(l.set_query_at(q, now), None, "{q}");
+            assert!(!l.files_active(), "{q}");
+            assert!(!l.files_searching(), "{q}");
+        }
+        // 「=」で始めた
+        assert_eq!(l.set_query_at("=ab", now), None);
+        assert!(!l.files_active());
+        // 2 文字の名前なら引く
+        assert!(l.set_query_at("ti", now).is_some());
+        assert!(l.files_active());
+        assert!(l.files_searching());
+    }
+
+    #[test]
+    fn switching_to_an_expression_clears_the_files() {
+        let now = Instant::now();
+        let mut l = with_home(&[]);
+        type_and_deliver(&mut l, "12", &["Documents/12月.txt"], now);
+        assert_eq!(file_names(&l), ["12月.txt"]);
+        l.set_query_at("12+", now);
+        l.set_query_at("12+3", now);
+        assert!(l.file_hits().is_empty());
+        assert_eq!(l.row_count(), 1);
+    }
+
+    #[test]
+    fn keeps_the_selected_file_when_new_results_arrive() {
+        let now = Instant::now();
+        let mut l = with_home(&[]);
+        type_and_deliver(
+            &mut l,
+            "re",
+            &["a/report.pdf", "a/read.md", "a/rest.txt"],
+            now,
+        );
+        assert_eq!(file_names(&l), ["read.md", "rest.txt", "report.pdf"]);
+        l.select(1);
+        // 同じ検索語の結果がもう一度届き、並びが変わった。選んでいた rest.txt を選び続ける
+        assert!(l.deliver_files("re", Ok(vec!["/h/a/rest.txt".into(), "/h/a/re.txt".into()])));
+        assert_eq!(file_names(&l), ["re.txt", "rest.txt"]);
+        assert_eq!(l.selected_file().unwrap().name, "rest.txt");
+        // 選んでいたファイルが無くなったら、ファイルの先頭を選ぶ
+        assert!(l.deliver_files("re", Ok(vec!["/h/a/red.txt".into()])));
+        assert_eq!(l.selected_file().unwrap().name, "red.txt");
+        // ファイルが 1 つも無くなったら、残った行の一番下を選ぶ（行が無ければ選ばない）
+        assert!(l.deliver_files("re", Ok(vec![])));
+        assert_eq!(l.selected_index(), None);
+    }
+
+    #[test]
+    fn app_selection_is_untouched_by_arriving_files() {
+        let now = Instant::now();
+        let mut l = with_home(&["Reader", "Recorder"]);
+        let due = l.set_query_at("re", now).unwrap();
+        l.select_next();
+        assert_eq!(l.selected().unwrap().name, "Recorder");
+        l.poll_files(due);
+        assert!(l.deliver_files("re", Ok(vec!["/h/report.pdf".into()])));
+        assert_eq!(l.selected().unwrap().name, "Recorder");
+    }
+
+    #[test]
+    fn drops_file_results_for_an_older_query() {
+        let now = Instant::now();
+        let mut l = with_home(&[]);
+        let due = l.set_query_at("re", now).unwrap();
+        assert_eq!(l.poll_files(due).as_deref(), Some("re"));
+        l.set_query_at("rep", due);
+        assert!(!l.deliver_files("re", Ok(vec!["/h/read.md".into()])));
+        assert!(l.file_hits().is_empty());
+        assert!(l.files_searching());
+    }
+
+    #[test]
+    fn does_not_search_files_unless_enabled() {
+        let mut l = launcher(&["Notes"]);
+        assert_eq!(l.set_query_at("notes", Instant::now()), None);
+        assert!(!l.files_active());
+        assert!(!l.deliver_files("notes", Ok(vec!["/h/notes.txt".into()])));
+        assert_eq!(l.row_count(), 1);
     }
 
     #[derive(Default)]
