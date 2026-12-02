@@ -138,7 +138,7 @@ fn hotkey_modifiers(s: Shortcut) -> Modifiers {
     m
 }
 
-/// キーを、global-hotkey と muda が使うキーの位置（W3C の KeyboardEvent.code）にする。どちらも同じ型を使う
+/// キーを、global-hotkey と muda が使うキーの位置（テストで全部のキーが変換できることを確かめている）（W3C の KeyboardEvent.code）にする。どちらも同じ型を使う
 fn hotkey_code(key: Key) -> Option<Code> {
     let name = match key {
         Key::Letter(c) => format!("Key{c}"),
@@ -209,5 +209,41 @@ impl Presence for App {
     fn yield_focus(&self) {
         // 前面から降りると、macOS はその前に前面だったアプリを前面に戻す。ウィンドウは見えたまま残る
         self.app().deactivate();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 使えるキーは全部、OS に登録するキーの位置へ変えられる。変えられないと、本物の起動で初めて
+    /// 「他のアプリが使っていて登録できませんでした」と、原因と違う知らせが出てしまう
+    #[test]
+    fn every_supported_key_has_a_key_code() {
+        let mut keys: Vec<Key> = ('A'..='Z').map(Key::Letter).collect();
+        keys.extend((0..=9).map(Key::Digit));
+        keys.extend((1..=12).map(Key::F));
+        keys.extend([
+            Key::Space,
+            Key::Return,
+            Key::Tab,
+            Key::Left,
+            Key::Right,
+            Key::Up,
+            Key::Down,
+            Key::Comma,
+            Key::Period,
+            Key::Slash,
+            Key::Minus,
+            Key::Semicolon,
+        ]);
+        for key in keys {
+            assert!(hotkey_code(key).is_some(), "{key:?}");
+        }
+        assert_eq!(hotkey_code(Key::Letter('L')), Some(Code::KeyL));
+        assert_eq!(hotkey_code(Key::Digit(7)), Some(Code::Digit7));
+        assert_eq!(hotkey_code(Key::F(12)), Some(Code::F12));
+        assert_eq!(hotkey_code(Key::Return), Some(Code::Enter));
+        assert_eq!(hotkey_code(Key::Left), Some(Code::ArrowLeft));
     }
 }

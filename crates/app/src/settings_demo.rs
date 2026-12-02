@@ -16,6 +16,8 @@ pub fn scenario(name: &str) -> Option<Vec<Step>> {
         "taken" => vec![Step::Click(Compose), Step::Press("ctrl-cmd-v")],
         // 修飾キーなしで K を押した状態
         "no-modifier" => vec![Step::Click(Compose), Step::Press("k")],
+        // 配列で位置が変わる記号（⌘[）を押した状態。理由の文言が一番長い
+        "unsupported" => vec![Step::Click(Compose), Step::Press("cmd-[")],
         // クリップボード履歴を ⌃⌥V に変えたが、他のアプリが使っていて登録できなかった状態
         "taken-by-other-app" => vec![
             Step::Click(Clipboard),
@@ -26,7 +28,9 @@ pub fn scenario(name: &str) -> Option<Vec<Step>> {
         "tour" => vec![
             Step::Wait(Duration::from_millis(3000)),
             Step::Click(Launcher),
+            // ⌃⌥ を押さえかけて離し、修飾キーなしで K を押した
             Step::Hold("ctrl-alt"),
+            Step::Hold(""),
             Step::Press("k"),
             Step::Wait(Duration::from_millis(1200)),
             Step::Press("ctrl-cmd-v"),

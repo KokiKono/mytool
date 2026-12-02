@@ -255,9 +255,9 @@ impl Rejection {
     /// 設定画面のその欄の下に出す説明。
     pub fn message(&self) -> String {
         match self {
-            Rejection::Unsupported(key) => format!(
-                "{key} はショートカットに使えません。A〜Z・0〜9・F1〜F12・Space・矢印などと組み合わせてください"
-            ),
+            Rejection::Unsupported(key) => {
+                format!("{key} は使えません。A〜Z・0〜9・F1〜F12・Space・矢印などを押してください")
+            }
             Rejection::NoModifier(s) => format!(
                 "{} だけでは使えません。⌘ ⌥ ⌃ ⇧ のどれかと一緒に押してください",
                 s.label()

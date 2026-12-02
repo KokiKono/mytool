@@ -192,6 +192,7 @@ fn demo_scripts_reach_the_states_they_are_named_after(cx: &mut TestAppContext) {
         "recording",
         "taken",
         "no-modifier",
+        "unsupported",
         "taken-by-other-app",
         "tour",
     ] {
@@ -209,7 +210,7 @@ fn demo_scripts_reach_the_states_they_are_named_after(cx: &mut TestAppContext) {
                     assert_eq!(*e.shortcuts(), Shortcuts::default(), "{name}");
                 }
                 "recording" => assert_eq!(e.recording(), Some(Launcher)),
-                "taken" | "no-modifier" => {
+                "taken" | "no-modifier" | "unsupported" => {
                     assert_eq!(e.recording(), Some(Compose), "{name}");
                     assert!(e.rejected().is_some(), "{name}");
                 }
