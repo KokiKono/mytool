@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
-use clipboard_history::{FakePasteboard, History};
+use clipboard_history::{FakePasteboard, FilePinStore, History, MemoryPinStore, Pin, PinStore};
 use gpui::{Entity, TestAppContext, VisualTestContext};
 
 use crate::clipboard::{self, ClipboardScreen, Clock, POLL_INTERVAL, Row};
@@ -109,11 +109,13 @@ fn rows_show_a_one_line_preview_and_a_relative_time(cx: &mut TestAppContext) {
                 preview: "新しいほう".into(),
                 age: "3 分前".into(),
                 selected: true,
+                pinned: false,
             },
             Row {
                 preview: "一行目⏎二行目".into(),
                 age: "10 分前".into(),
                 selected: false,
+                pinned: false,
             },
         ]
     );
@@ -349,12 +351,28 @@ fn demo_scenarios_never_touch_the_real_clipboard(cx: &mut TestAppContext) {
     assert!(clipboard_demo::scenario("unknown", t(0)).is_none());
     let clock = TestClock::at(0);
     cx.update(text_area::bind_keys);
-    for name in ["list", "search", "empty", "restore", "concealed"] {
+    for name in [
+        "list",
+        "search",
+        "empty",
+        "restore",
+        "concealed",
+        "pins",
+        "pins-search",
+        "pins-only",
+        "pin",
+    ] {
         let demo = clipboard_demo::scenario(name, t(0)).unwrap();
         let now = clock.clock();
         let fake = demo.clipboard.clone();
         let (screen, vcx) = cx.add_window_view(|window, cx| {
-            let mut screen = ClipboardScreen::new(demo.history, fake.clone(), now, cx);
+            let mut screen = ClipboardScreen::with_pins(
+                demo.history,
+                Rc::new(MemoryPinStore::new(demo.pins)),
+                fake.clone(),
+                now,
+                cx,
+            );
             screen.focus_search(window, cx);
             screen.start_polling(cx);
             screen
@@ -499,5 +517,277 @@ fn demo_windows_ignore_keyboard_input_but_follow_the_script(cx: &mut TestAppCont
     assert_eq!(
         screen.read_with(cx, |s, cx| s.search().read(cx).text().to_string()),
         "select"
+    );
+}
+
+/// ピン留めを `store` から読んで開く。
+fn open_with_pins<'a>(
+    cx: &'a mut TestAppContext,
+    history: History,
+    store: Rc<dyn PinStore>,
+    clipboard: Rc<FakePasteboard>,
+    clock: &TestClock,
+) -> (Entity<ClipboardScreen>, &'a mut VisualTestContext) {
+    cx.update(|cx| {
+        text_area::bind_keys(cx);
+        clipboard::bind_keys(cx);
+    });
+    let now = clock.clock();
+    let (screen, cx) = cx.add_window_view(|window, cx| {
+        let screen = ClipboardScreen::with_pins(history, store, clipboard, now, cx);
+        screen.focus_search(window, cx);
+        screen
+    });
+    cx.run_until_parked();
+    (screen, cx)
+}
+
+/// 一覧の行を、ピン留めの行には「📌 」を付けて並べる。
+fn listed(screen: &Entity<ClipboardScreen>, cx: &mut VisualTestContext) -> Vec<String> {
+    rows(screen, cx)
+        .into_iter()
+        .map(|r| {
+            if r.pinned {
+                format!("📌 {}", r.preview)
+            } else {
+                r.preview
+            }
+        })
+        .collect()
+}
+
+#[gpui::test]
+fn cmd_p_pins_the_selected_row_and_again_unpins_it(cx: &mut TestAppContext) {
+    let clock = TestClock::at(100);
+    let store = Rc::new(MemoryPinStore::default());
+    let h = history(&[(0, "a"), (1, "b"), (2, "c")]);
+    let (screen, cx) = open_with_pins(
+        cx,
+        h,
+        store.clone(),
+        Rc::new(FakePasteboard::default()),
+        &clock,
+    );
+    assert!(cx.debug_bounds("heading-pinned").is_none());
+
+    // b を選んで ⌘P
+    cx.simulate_keystrokes("down cmd-p");
+
+    assert_eq!(listed(&screen, cx), ["📌 b", "c", "a"]);
+    // 選択はピン留めした行に付いていく
+    assert_eq!(selected(&screen, cx), "b");
+    assert_eq!(store.saves(), 1);
+    assert!(cx.debug_bounds("heading-pinned").is_some());
+    assert!(cx.debug_bounds("heading-history").is_some());
+    // 見出しは行の上にある
+    let heading = cx.debug_bounds("heading-pinned").unwrap();
+    let first = cx.debug_bounds("row-0").unwrap();
+    assert!(heading.bottom() <= first.top());
+
+    // 続けて c もピン留めすると、ピン留めした順（b、c）に並ぶ
+    cx.simulate_keystrokes("down cmd-p");
+    assert_eq!(listed(&screen, cx), ["📌 b", "📌 c", "a"]);
+    assert_eq!(selected(&screen, cx), "c");
+
+    // b でもう一度 ⌘P を押すと外れ、コピーした時刻の位置で履歴に戻る
+    cx.simulate_keystrokes("up cmd-p");
+    assert_eq!(listed(&screen, cx), ["📌 c", "b", "a"]);
+    assert_eq!(selected(&screen, cx), "b");
+    assert_eq!(store.saved().len(), 1);
+    assert_eq!(store.saves(), 3);
+}
+
+#[gpui::test]
+fn clicking_the_pin_mark_pins_without_putting_it_on_the_clipboard(cx: &mut TestAppContext) {
+    let clock = TestClock::at(100);
+    let clipboard = Rc::new(FakePasteboard::new(Some("今の中身")));
+    let (screen, cx) = open(
+        cx,
+        history(&[(0, "a"), (1, "b")]),
+        clipboard.clone(),
+        &clock,
+    );
+    let got = events(&screen, cx);
+
+    // 2 行目（a）の右の印を押す
+    let mark = cx.debug_bounds("pin-1").expect("印が描かれていない");
+    cx.simulate_click(mark.center(), gpui::Modifiers::none());
+
+    assert_eq!(listed(&screen, cx), ["📌 a", "b"]);
+    // 行のクリック（クリップボードへ戻して閉じる）にはならない
+    assert_eq!(clipboard.content().as_deref(), Some("今の中身"));
+    assert!(got.borrow().is_empty());
+
+    // ピン留めの行の印（「外す」）を押すと外れる
+    let mark = cx.debug_bounds("pin-0").unwrap();
+    cx.simulate_click(mark.center(), gpui::Modifiers::none());
+    assert_eq!(listed(&screen, cx), ["b", "a"]);
+}
+
+#[gpui::test]
+fn search_narrows_both_pins_and_history(cx: &mut TestAppContext) {
+    let clock = TestClock::at(100);
+    let store = Rc::new(MemoryPinStore::new(vec![
+        Pin {
+            text: "SELECT * FROM members".into(),
+            pinned_at: t(0),
+            copied_at: t(0),
+        },
+        Pin {
+            text: "定型のあいさつ".into(),
+            pinned_at: t(0),
+            copied_at: t(0),
+        },
+    ]));
+    let h = history(&[(1, "select 1"), (2, "ほかのコピー")]);
+    let (screen, cx) = open_with_pins(cx, h, store, Rc::new(FakePasteboard::default()), &clock);
+    assert_eq!(
+        listed(&screen, cx),
+        [
+            "📌 SELECT * FROM members",
+            "📌 定型のあいさつ",
+            "ほかのコピー",
+            "select 1"
+        ]
+    );
+
+    cx.simulate_input("select");
+    assert_eq!(
+        listed(&screen, cx),
+        ["📌 SELECT * FROM members", "select 1"]
+    );
+
+    cx.simulate_input(" 1");
+    assert_eq!(listed(&screen, cx), ["select 1"]);
+
+    // 選んで Enter で戻すと、ピン留めの行は動かない
+    screen.update(cx, |s, cx| {
+        s.search()
+            .update(cx, |search, cx| search.set_text("あいさつ".into(), cx))
+    });
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        screen.read_with(cx, |s, _| s.restored().map(str::to_string)),
+        Some("定型のあいさつ".into())
+    );
+    assert_eq!(listed(&screen, cx), ["📌 定型のあいさつ"]);
+}
+
+#[gpui::test]
+fn copying_a_pinned_text_does_not_add_it_to_the_history(cx: &mut TestAppContext) {
+    let clock = TestClock::at(100);
+    let clipboard = Rc::new(FakePasteboard::new(Some("定型文")));
+    let (screen, cx) = open(cx, History::default(), clipboard.clone(), &clock);
+    screen.update(cx, |s, cx| s.start_polling(cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("cmd-p");
+
+    clipboard.copy("定型文");
+    cx.executor().advance_clock(POLL_INTERVAL);
+    cx.run_until_parked();
+
+    assert_eq!(listed(&screen, cx), ["📌 定型文"]);
+}
+
+#[gpui::test]
+fn pins_survive_a_restart_through_the_file(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = TestClock::at(100);
+    let mut again = cx.clone();
+    let (screen, cx) = open_with_pins(
+        cx,
+        history(&[(0, "定型文"), (1, "ただのコピー")]),
+        Rc::new(FilePinStore::new(dir.path())),
+        Rc::new(FakePasteboard::default()),
+        &clock,
+    );
+    cx.simulate_keystrokes("down cmd-p");
+    assert_eq!(listed(&screen, cx), ["📌 定型文", "ただのコピー"]);
+
+    // 起動し直したのと同じく、空の履歴と同じファイルで開き直す
+    let (screen, cx) = open_with_pins(
+        &mut again,
+        History::default(),
+        Rc::new(FilePinStore::new(dir.path())),
+        Rc::new(FakePasteboard::default()),
+        &clock,
+    );
+    assert_eq!(listed(&screen, cx), ["📌 定型文"]);
+    assert!(cx.debug_bounds("no-history").is_some());
+}
+
+#[gpui::test]
+fn a_broken_pins_file_still_opens_the_screen_with_a_notice(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FilePinStore::new(dir.path());
+    std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+    std::fs::write(store.path(), "壊れた中身").unwrap();
+    let clock = TestClock::at(100);
+
+    let (screen, cx) = open_with_pins(
+        cx,
+        history(&[(0, "a")]),
+        Rc::new(store),
+        Rc::new(FakePasteboard::default()),
+        &clock,
+    );
+
+    assert_eq!(listed(&screen, cx), ["a"]);
+    assert!(cx.debug_bounds("pin-error").is_some());
+
+    // ピン留めすると保存でき、知らせは消える
+    cx.simulate_keystrokes("cmd-p");
+    assert_eq!(listed(&screen, cx), ["📌 a"]);
+    assert!(screen.read_with(cx, |s, _| s.pin_error().is_none()));
+}
+
+/// 保存に必ず失敗する置き場。
+struct FailingStore;
+
+impl PinStore for FailingStore {
+    fn load(&self) -> std::io::Result<Vec<Pin>> {
+        Ok(Vec::new())
+    }
+    fn save(&self, _: &[Pin]) -> std::io::Result<()> {
+        Err(std::io::Error::other("書き込めない"))
+    }
+}
+
+#[gpui::test]
+fn a_failed_save_keeps_the_pin_on_screen_and_says_so(cx: &mut TestAppContext) {
+    let clock = TestClock::at(100);
+    let (screen, cx) = open_with_pins(
+        cx,
+        history(&[(0, "a")]),
+        Rc::new(FailingStore),
+        Rc::new(FakePasteboard::default()),
+        &clock,
+    );
+
+    cx.simulate_keystrokes("cmd-p");
+
+    assert_eq!(listed(&screen, cx), ["📌 a"]);
+    let error = screen.read_with(cx, |s, _| s.pin_error().map(str::to_string));
+    assert!(error.unwrap().contains("書き込めない"));
+}
+
+#[gpui::test]
+fn the_pin_demo_pins_a_row_and_unpins_the_top_one(cx: &mut TestAppContext) {
+    let demo = clipboard_demo::scenario("pin", t(0)).unwrap();
+    let clock = TestClock::at(0);
+    let fake = demo.clipboard.clone();
+    let store = Rc::new(MemoryPinStore::new(demo.pins));
+    let (screen, cx) = open_with_pins(cx, demo.history, store.clone(), fake.clone(), &clock);
+    screen.update(cx, |s, cx| s.run_script(demo.steps, fake, cx));
+    cx.executor().advance_clock(Duration::from_secs(60));
+    cx.run_until_parked();
+
+    let pins: Vec<String> = store.saved().into_iter().map(|p| p.text).collect();
+    assert_eq!(
+        pins,
+        [
+            "https://example.com/meeting/weekly",
+            "SELECT id, name\nFROM members\nWHERE joined_at >= '2026-01-01';"
+        ]
     );
 }

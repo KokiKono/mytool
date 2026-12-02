@@ -6,18 +6,25 @@
 //! - 空の文字列と空白だけの文字列は入れない
 //! - 新しいコピーかどうかは、中身ではなくクリップボードの変更回数で見分ける（同じ文字列を続けてコピーしても時刻が今になる）
 //! - 「履歴に残さないで」の印（[`CONCEALED_TYPES`]）が付いたコピーは入れない。中身も読まない
+//! - 履歴は保存しない（アプリを終了すると消える）。保存するのはピン留め（[`pins`]）だけ
+//!
+//! ピン留めと履歴を合わせた一覧の規則は [`shelf`] にある。
 
 use std::time::{Duration, SystemTime};
 
 #[cfg(target_os = "macos")]
 mod macos;
 mod pasteboard;
+pub mod pins;
+pub mod shelf;
 
 #[cfg(target_os = "macos")]
 pub use macos::SystemPasteboard;
 pub use pasteboard::{
     CONCEALED_TYPES, ChangeCount, FakePasteboard, Pasteboard, TEXT_TYPE, is_concealed,
 };
+pub use pins::{FilePinStore, MemoryPinStore, Pin, PinStore};
+pub use shelf::{Item, Listing, Shelf, Toggled};
 
 /// 何も指定しないときに覚えておく件数。
 pub const DEFAULT_LIMIT: usize = 100;
@@ -145,6 +152,50 @@ impl History {
         Some(text)
     }
 
+    /// 自分でクリップボードへ書いた分の変更回数を覚える。次に [`History::observe`] しても新しいコピーとして数えない。
+    pub fn note_own_write(&mut self, board: &dyn Pasteboard) {
+        self.last_change = Some(board.change_count());
+    }
+
+    /// `index` 番目を取り除いて返す。
+    pub fn remove(&mut self, index: usize) -> Option<Entry> {
+        (index < self.entries.len()).then(|| self.entries.remove(index))
+    }
+
+    /// `text` と同じ文字列があれば取り除く。
+    pub fn remove_text(&mut self, text: &str) -> Option<Entry> {
+        let i = self.entries.iter().position(|e| e.text == text)?;
+        self.remove(i)
+    }
+
+    /// `at` にコピーした文字列として、時刻の順に合う位置へ入れ、その位置を返す。
+    /// すでに同じ文字列があれば動かさずにその位置を返す。上限からあふれて入らなければ `None`
+    pub fn insert_by_time(&mut self, text: &str, at: SystemTime) -> Option<usize> {
+        if text.trim().is_empty() {
+            return None;
+        }
+        if let Some(i) = self.entries.iter().position(|e| e.text == text) {
+            return Some(i);
+        }
+        let i = self
+            .entries
+            .iter()
+            .position(|e| e.copied_at < at)
+            .unwrap_or(self.entries.len());
+        if i >= self.limit {
+            return None;
+        }
+        self.entries.insert(
+            i,
+            Entry {
+                text: text.to_string(),
+                copied_at: at,
+            },
+        );
+        self.entries.truncate(self.limit);
+        Some(i)
+    }
+
     /// `query` を含む履歴の位置を、新しい順に返す。大文字と小文字は区別しない。
     /// 前後の空白は無視し、空なら全件を返す。
     pub fn search(&self, query: &str) -> Vec<usize> {
@@ -152,10 +203,15 @@ impl History {
         self.entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| query.is_empty() || e.text.to_lowercase().contains(&query))
+            .filter(|(_, e)| contains(&e.text, &query))
             .map(|(i, _)| i)
             .collect()
     }
+}
+
+/// `text` が `query`（前後の空白を落として小文字にしたもの）を含むか。`query` が空なら常に true。
+fn contains(text: &str, query: &str) -> bool {
+    query.is_empty() || text.to_lowercase().contains(query)
 }
 
 /// 一覧の 1 行に出す形にする。前後の空白を落とし、改行は [`NEWLINE_MARK`]、タブは空白にし、
@@ -486,6 +542,34 @@ mod tests {
         fn write_text(&self, text: &str) {
             self.inner.write_text(text);
         }
+    }
+
+    #[test]
+    fn insert_by_time_keeps_the_newest_first_order() {
+        let mut h = History::with_limit(3);
+        h.push("a", t(0));
+        h.push("c", t(20));
+
+        assert_eq!(h.insert_by_time("b", t(10)), Some(1));
+        assert_eq!(texts(&h), ["c", "b", "a"]);
+        // すでにあれば動かさない
+        assert_eq!(h.insert_by_time("a", t(30)), Some(2));
+        // 一番古く、上限からあふれるものは入らない
+        assert_eq!(h.insert_by_time("古い", t(0)), None);
+        // 新しいものは入り、一番古いものが押し出される
+        assert_eq!(h.insert_by_time("d", t(30)), Some(0));
+        assert_eq!(texts(&h), ["d", "c", "b"]);
+    }
+
+    #[test]
+    fn remove_text_takes_the_entry_out() {
+        let mut h = History::default();
+        h.push("a", t(0));
+        h.push("b", t(1));
+        assert_eq!(h.remove_text("a").map(|e| e.text), Some("a".into()));
+        assert_eq!(h.remove_text("a"), None);
+        assert_eq!(h.remove(5), None);
+        assert_eq!(texts(&h), ["b"]);
     }
 
     #[test]

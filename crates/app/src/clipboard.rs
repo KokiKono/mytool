@@ -1,10 +1,11 @@
-//! クリップボード履歴の画面。履歴の規則は `clipboard_history` にあり、ここは見た目と操作だけを持つ。
+//! クリップボード履歴の画面。履歴とピン留めの規則・保存は `clipboard_history` にあり、ここは見た目と操作だけを持つ。
 
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 use clipboard_history::{
-    History, NEWLINE_MARK, Observed, PREVIEW_CHARS, Pasteboard, preview, relative_time,
+    History, Item, Listing, MemoryPinStore, NEWLINE_MARK, Observed, PREVIEW_CHARS, Pasteboard,
+    PinStore, Shelf, preview, relative_time,
 };
 use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
@@ -15,14 +16,18 @@ use gpui::{
 use crate::screens::ScreenEvent;
 use crate::text_area::{self, TextArea};
 
-actions!(clipboard_history, [Dismiss]);
+actions!(clipboard_history, [Dismiss, TogglePin]);
 
 const CONTEXT: &str = "ClipboardHistory";
 
-/// Esc で画面を隠す。入力欄（TextArea）のキーは `text_area::bind_keys` で別に割り当てる。
-/// ここで割り当て直すと、後から足したほうが勝つ gpui の決まりで、ランチャーが上書きした ↑↓ を戻してしまうため
+/// Esc で画面を隠し、⌘P で選んでいる行をピン留めする（もう一度で外す）。入力欄（TextArea）のキーは
+/// `text_area::bind_keys` で別に割り当てる。ここで割り当て直すと、後から足したほうが勝つ gpui の決まりで、
+/// ランチャーが上書きした ↑↓ を戻してしまうため
 pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("escape", Dismiss, Some(CONTEXT))]);
+    cx.bind_keys([
+        KeyBinding::new("escape", Dismiss, Some(CONTEXT)),
+        KeyBinding::new("cmd-p", TogglePin, Some(CONTEXT)),
+    ]);
 }
 
 /// 今の時刻を返す。テストとデモでは決まった時刻にする。
@@ -34,26 +39,33 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// 行の右端に置く時刻（「23 時間前」まで）の幅と、本文との間。
 const AGE_WIDTH: Pixels = px(88.);
 
+/// 時刻の左に置く、ピン留めの付け外しの印（「ピン留め」「外す」）の幅。
+const PIN_WIDTH: Pixels = px(76.);
+
 /// 一覧の 1 行分の表示。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
     pub preview: String,
     pub age: String,
     pub selected: bool,
+    /// ピン留めの行なら true（「ピン留め」の見出しの下に出る）
+    pub pinned: bool,
 }
 
 pub struct ClipboardScreen {
-    history: History,
+    shelf: Shelf,
     clipboard: Rc<dyn Pasteboard>,
     now: Clock,
     search: Entity<TextArea>,
     query: String,
-    /// 検索に合う履歴の位置（新しい順）
-    matches: Vec<usize>,
-    /// `matches` の中で選んでいる位置
+    /// 検索に合うピン留めと履歴
+    matches: Listing,
+    /// 上から何行目を選んでいるか（見出しは数えない）
     selected: usize,
     /// 直前にクリップボードへ戻した文字列。画面の下に知らせを出す
     restored: Option<String>,
+    /// ピン留めを読めなかった・保存できなかったときの知らせ。次に保存できたら消す
+    pin_error: Option<String>,
     list: ScrollHandle,
     focus_handle: FocusHandle,
     _poll: Option<Task<()>>,
@@ -61,12 +73,31 @@ pub struct ClipboardScreen {
 }
 
 impl ClipboardScreen {
+    /// ピン留めをメモリにだけ置いて開く（テスト用）。
     pub fn new(
         history: History,
         clipboard: Rc<dyn Pasteboard>,
         now: Clock,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::with_pins(
+            history,
+            Rc::new(MemoryPinStore::default()),
+            clipboard,
+            now,
+            cx,
+        )
+    }
+
+    /// ピン留めを `pins` から読んで開く。読めなくても開き、画面の下に知らせを出す
+    pub fn with_pins(
+        history: History,
+        pins: Rc<dyn PinStore>,
+        clipboard: Rc<dyn Pasteboard>,
+        now: Clock,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (shelf, load_error) = Shelf::open(history, pins);
         let search = cx.new(|cx| TextArea::new("履歴を検索", cx).single_line());
         let search_changed = cx.observe(&search, |this, search, cx| {
             let (query, composing) = {
@@ -82,9 +113,9 @@ impl ClipboardScreen {
             }
             this.set_query(query, cx);
         });
-        let matches = history.search("");
+        let matches = shelf.search("");
         Self {
-            history,
+            shelf,
             clipboard,
             now,
             search,
@@ -92,6 +123,9 @@ impl ClipboardScreen {
             matches,
             selected: 0,
             restored: None,
+            pin_error: load_error.map(|e| {
+                format!("ピン留めを読めませんでした。次にピン留めするとき、壊れたファイルを退避して作り直します（{e}）")
+            }),
             list: ScrollHandle::new(),
             focus_handle: cx.focus_handle(),
             _poll: None,
@@ -99,8 +133,17 @@ impl ClipboardScreen {
         }
     }
 
+    /// ピン留めしていない履歴。
     pub fn history(&self) -> &History {
-        &self.history
+        self.shelf.history()
+    }
+
+    pub fn shelf(&self) -> &Shelf {
+        &self.shelf
+    }
+
+    pub fn pin_error(&self) -> Option<&str> {
+        self.pin_error.as_deref()
     }
 
     pub fn search(&self) -> &Entity<TextArea> {
@@ -130,8 +173,7 @@ impl ClipboardScreen {
             .update(cx, |search, cx| search.set_text(String::new(), cx));
         self.query.clear();
         self.refresh_matches();
-        self.selected = 0;
-        self.list.scroll_to_item(0);
+        self.select(0);
         cx.notify();
     }
 
@@ -150,7 +192,7 @@ impl ClipboardScreen {
 
     /// クリップボードを 1 回見る。相対時刻（「3 分前」）を進めるため、変化が無くても描き直す。
     pub fn poll(&mut self, cx: &mut Context<Self>) {
-        if self.history.observe(&*self.clipboard, (self.now)()) == Observed::Added {
+        if self.shelf.observe(&*self.clipboard, (self.now)()) == Observed::Added {
             self.refresh_matches();
             self.selected = 0;
         }
@@ -163,68 +205,114 @@ impl ClipboardScreen {
         }
         self.query = query;
         self.refresh_matches();
-        self.selected = 0;
-        self.list.scroll_to_item(0);
+        self.select(0);
         cx.notify();
     }
 
     fn refresh_matches(&mut self) {
-        self.matches = self.history.search(&self.query);
+        self.matches = self.shelf.search(&self.query);
     }
 
-    /// 表示中の行。
+    /// 上から `row` 行目を選び、見えるところまで送る。
+    fn select(&mut self, row: usize) {
+        self.selected = row;
+        self.list.scroll_to_item(self.child_index(row));
+    }
+
+    /// 上から `row` 行目が、一覧の子要素の何番目か。見出し（「ピン留め」「履歴」）の分だけずれる
+    fn child_index(&self, row: usize) -> usize {
+        let pinned = self.matches.pinned.len();
+        let pin_heading = usize::from(pinned > 0);
+        let history_heading = usize::from(row >= pinned);
+        row + pin_heading + history_heading
+    }
+
+    /// 表示中の行。ピン留めの行が先、履歴の行が後。
     pub fn rows(&self) -> Vec<Row> {
         let now = (self.now)();
-        self.matches
-            .iter()
-            .enumerate()
-            .map(|(i, &ix)| {
-                let entry = &self.history.entries()[ix];
-                Row {
-                    preview: preview(&entry.text, PREVIEW_CHARS),
-                    age: relative_time(entry.copied_at, now),
-                    selected: i == self.selected,
-                }
+        (0..self.matches.len())
+            .filter_map(|row| {
+                let item = self.matches.get(row)?;
+                let (text, copied_at) = self.shelf.get(item)?;
+                Some(Row {
+                    preview: preview(text, PREVIEW_CHARS),
+                    age: relative_time(copied_at, now),
+                    selected: row == self.selected,
+                    pinned: matches!(item, Item::Pinned(_)),
+                })
             })
             .collect()
     }
 
     pub fn select_next(&mut self, cx: &mut Context<Self>) {
         if self.selected + 1 < self.matches.len() {
-            self.selected += 1;
-            self.list.scroll_to_item(self.selected);
+            self.select(self.selected + 1);
             cx.notify();
         }
     }
 
     pub fn select_previous(&mut self, cx: &mut Context<Self>) {
         if self.selected > 0 {
-            self.selected -= 1;
-            self.list.scroll_to_item(self.selected);
+            self.select(self.selected - 1);
             cx.notify();
         }
     }
 
-    /// 選んでいる行の文字列をクリップボードへ戻す。戻した行は一番上へ移り、選択もそれに付いていく。
+    /// 選んでいる行の文字列をクリップボードへ戻す。履歴の行は履歴の一番上へ移り、選択もそれに付いていく。
+    /// ピン留めの行は動かない
     pub fn restore_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(&ix) = self.matches.get(self.selected) else {
+        let Some(item) = self.matches.get(self.selected) else {
             return;
         };
-        let Some(text) = self.history.restore(ix, &*self.clipboard, (self.now)()) else {
+        let Some(text) = self.shelf.restore(item, &*self.clipboard, (self.now)()) else {
             return;
         };
         self.restored = Some(text);
         self.refresh_matches();
-        // 戻した文字列は検索に合ったまま一番新しくなるので、絞った一覧でも先頭に来る
-        self.selected = 0;
-        self.list.scroll_to_item(0);
+        // 戻した履歴の文字列は検索に合ったまま一番新しくなるので、絞った一覧でも履歴の先頭に来る
+        let now_at = match item {
+            Item::Pinned(_) => item,
+            Item::History(_) => Item::History(0),
+        };
+        self.select(self.matches.row_of(now_at).unwrap_or(0));
         cx.emit(ScreenEvent::Done);
+        cx.notify();
+    }
+
+    /// 選んでいる行をピン留めする。ピン留めの行なら外して履歴へ戻す。選択は付け外しした行に付いていく
+    pub fn toggle_pin_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.matches.get(self.selected) else {
+            return;
+        };
+        let Some(toggled) = self.shelf.toggle_pin(item, (self.now)()) else {
+            return;
+        };
+        self.pin_error = toggled.saved.err().map(|e| {
+            format!("ピン留めを保存できませんでした。アプリを終了すると元に戻ります（{e}）")
+        });
+        self.refresh_matches();
+        // 外した文字列が上限からあふれて戻らなければ、同じ高さの行を選ぶ
+        let row = toggled
+            .now
+            .and_then(|item| self.matches.row_of(item))
+            .unwrap_or(self.selected)
+            .min(self.matches.len().saturating_sub(1));
+        self.select(row);
         cx.notify();
     }
 
     fn click_row(&mut self, i: usize, cx: &mut Context<Self>) {
         self.selected = i;
         self.restore_selected(cx);
+    }
+
+    fn click_pin(&mut self, i: usize, cx: &mut Context<Self>) {
+        self.selected = i;
+        self.toggle_pin_selected(cx);
+    }
+
+    fn on_toggle_pin(&mut self, _: &TogglePin, _: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_pin_selected(cx);
     }
 
     fn on_up(&mut self, _: &text_area::Up, _: &mut Window, cx: &mut Context<Self>) {
@@ -269,10 +357,12 @@ impl ClipboardScreen {
 
     fn render_row(i: usize, row: Row, cx: &mut Context<Self>) -> AnyElement {
         // 本文は flex の子にすると幅の決まらないまま測られ、gpui が「…」で切らずにはみ出す。
-        // 行は普通の積み方にして本文の幅を行の幅から決め、時刻は右端に重ねて置く
+        // 行は普通の積み方にして本文の幅を行の幅から決め、ピン留めの印と時刻は右端に重ねて置く
+        let group: SharedString = format!("row-{i}").into();
         div()
             .id(("row", i))
             .debug_selector(move || format!("row-{i}"))
+            .group(group.clone())
             .relative()
             .px_3()
             .py_1p5()
@@ -283,10 +373,17 @@ impl ClipboardScreen {
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.click_row(i, cx)))
             .child(
                 div()
-                    .mr(AGE_WIDTH)
+                    .mr(AGE_WIDTH + PIN_WIDTH)
                     .truncate()
                     .child(Self::styled_preview(row.preview, row.selected)),
             )
+            .child(Self::render_pin_mark(
+                i,
+                row.pinned,
+                row.selected,
+                group,
+                cx,
+            ))
             .child(
                 div()
                     .absolute()
@@ -306,19 +403,94 @@ impl ClipboardScreen {
             .into_any_element()
     }
 
+    /// 行の右に出す、ピン留めの付け外しの印。選んでいる行と、マウスを載せた行にだけ見せる。
+    /// 押すと行をクリックしたこと（クリップボードへ戻す）にはせず、付け外しだけをする
+    fn render_pin_mark(
+        i: usize,
+        pinned: bool,
+        selected: bool,
+        group: SharedString,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let label = if pinned { "外す" } else { "ピン留め" };
+        let (text, border) = if selected {
+            (rgb(0xe6eefc), rgb(0x8fa9d6))
+        } else {
+            (rgb(0xb0b0b0), rgb(0x5a5a5a))
+        };
+        div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .right(AGE_WIDTH)
+            .w(PIN_WIDTH)
+            .flex()
+            .items_center()
+            .justify_end()
+            .child(
+                div()
+                    .id(("pin", i))
+                    .debug_selector(move || format!("pin-{i}"))
+                    .px_1p5()
+                    .rounded_sm()
+                    .border_1()
+                    .text_xs()
+                    .line_height(px(16.))
+                    .when(selected, |d| d.text_color(text).border_color(border))
+                    .when(!selected, |d| {
+                        d.text_color(gpui::transparent_black())
+                            .border_color(gpui::transparent_black())
+                            .group_hover(group, move |d| d.text_color(text).border_color(border))
+                    })
+                    .hover(|d| d.bg(rgb(0x3a3a3a)).text_color(rgb(0xffffff)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.click_pin(i, cx);
+                    }))
+                    .child(label),
+            )
+            .into_any_element()
+    }
+
+    /// 「ピン留め」「履歴」の見出し。
+    fn render_heading(id: &'static str, title: &'static str) -> AnyElement {
+        div()
+            .id(id)
+            .debug_selector(move || id.into())
+            .px_3()
+            .pt_2()
+            .pb_0p5()
+            .text_xs()
+            .text_color(rgb(0x9a9a9a))
+            .child(title)
+            .into_any_element()
+    }
+
+    /// ピン留めはあるが履歴がまだ無いとき（起動した直後など）に、履歴の見出しの下に出す一言。
+    fn render_no_history() -> AnyElement {
+        div()
+            .id("no-history")
+            .debug_selector(|| "no-history".into())
+            .px_3()
+            .py_1()
+            .text_color(rgb(0x8a8a8a))
+            .child("まだ履歴がありません。ほかのアプリでコピーすると、ここに新しい順に並びます。")
+            .into_any_element()
+    }
+
     fn render_empty(&self) -> AnyElement {
-        let (selector, title, body): (&'static str, SharedString, &str) = if self.history.is_empty()
-        {
+        let empty = self.shelf.history().is_empty() && self.shelf.pins().is_empty();
+        let (selector, title, body): (&'static str, SharedString, &str) = if empty {
             (
                 "empty-history",
                 "まだ履歴がありません".into(),
-                "ほかのアプリで文字列をコピーすると、ここに新しい順に並びます。\n↑↓ で選んで Enter を押すと、その文字列をもう一度クリップボードに入れます。",
+                "ほかのアプリで文字列をコピーすると、ここに新しい順に並びます。\n↑↓ で選んで Enter を押すと、その文字列をもう一度クリップボードに入れます。⌘P で上に固定（ピン留め）できます。",
             )
         } else {
             (
                 "no-match",
-                format!("「{}」を含む履歴はありません", self.query.trim()).into(),
-                "検索欄の文字を消すと、すべての履歴に戻ります。",
+                format!("「{}」を含むピン留めと履歴はありません", self.query.trim()).into(),
+                "検索欄の文字を消すと、すべてのピン留めと履歴に戻ります。",
             )
         };
         div()
@@ -332,20 +504,63 @@ impl ClipboardScreen {
             .child(div().text_color(rgb(0x8a8a8a)).child(body))
             .into_any_element()
     }
+
+    fn render_notice(id: &'static str, border: u32, bg: u32, text: String) -> AnyElement {
+        div()
+            .id(id)
+            .debug_selector(move || id.into())
+            .mx_4()
+            .mt_2()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(border))
+            .bg(rgb(bg))
+            .truncate()
+            .child(text)
+            .into_any_element()
+    }
+
+    /// 一覧の中身。見出しと行を上から並べる。
+    fn render_list(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut rows = self.rows().into_iter().enumerate().peekable();
+        let mut children = Vec::new();
+        if self.matches.is_empty() {
+            children.push(self.render_empty());
+            return children;
+        }
+        if !self.matches.pinned.is_empty() {
+            children.push(Self::render_heading("heading-pinned", "ピン留め"));
+            while let Some((i, row)) = rows.next_if(|(_, r)| r.pinned) {
+                children.push(Self::render_row(i, row, cx));
+            }
+        }
+        // 検索で履歴が 1 件も合わないときは、履歴の見出しも出さない
+        let no_history = self.shelf.history().is_empty();
+        if !self.matches.history.is_empty() || (no_history && self.query.trim().is_empty()) {
+            children.push(Self::render_heading("heading-history", "履歴"));
+        }
+        if no_history && self.query.trim().is_empty() {
+            children.push(Self::render_no_history());
+        }
+        children.extend(rows.map(|(i, row)| Self::render_row(i, row, cx)));
+        children
+    }
 }
 
 impl Render for ClipboardScreen {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let rows: Vec<AnyElement> = self
-            .rows()
-            .into_iter()
-            .enumerate()
-            .map(|(i, row)| Self::render_row(i, row, cx))
-            .collect();
+        let children = self.render_list(cx);
+        let pinned = self.shelf.pins().len();
+        let total = pinned + self.shelf.history().len();
         let count = if self.query.trim().is_empty() {
-            format!("{} 件", self.history.len())
+            format!(
+                "ピン留め {pinned} 件・履歴 {} 件",
+                self.shelf.history().len()
+            )
         } else {
-            format!("{} / {} 件", self.matches.len(), self.history.len())
+            format!("{} / {total} 件", self.matches.len())
         };
 
         div()
@@ -363,6 +578,7 @@ impl Render for ClipboardScreen {
             .on_action(cx.listener(Self::on_up))
             .on_action(cx.listener(Self::on_down))
             .on_action(cx.listener(Self::on_enter))
+            .on_action(cx.listener(Self::on_toggle_pin))
             .child(
                 div()
                     .flex()
@@ -398,23 +614,20 @@ impl Render for ClipboardScreen {
                     .flex()
                     .flex_col()
                     .gap_0p5()
-                    .when(rows.is_empty(), |list| list.child(self.render_empty()))
-                    .children(rows),
+                    .children(children),
+            )
+            .children(
+                self.pin_error
+                    .clone()
+                    .map(|text| Self::render_notice("pin-error", 0xa05a4c, 0x3a2420, text)),
             )
             .children(self.restored.as_ref().map(|text| {
-                div()
-                    .id("restored")
-                    .debug_selector(|| "restored".into())
-                    .mx_4()
-                    .mt_2()
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(0x4c9a5c))
-                    .bg(rgb(0x1f3324))
-                    .truncate()
-                    .child(format!("クリップボードに戻した: {}", preview(text, 60)))
+                Self::render_notice(
+                    "restored",
+                    0x4c9a5c,
+                    0x1f3324,
+                    format!("クリップボードに戻した: {}", preview(text, 60)),
+                )
             }))
             .child(
                 div()
@@ -422,7 +635,7 @@ impl Render for ClipboardScreen {
                     .py_2()
                     .text_xs()
                     .text_color(rgb(0x8a8a8a))
-                    .child("文字で絞り込む / ↑↓ で選ぶ / Enter で戻して閉じる / Esc で閉じる"),
+                    .child("↑↓ で選ぶ / Enter で戻して閉じる / ⌘P でピン留め・外す / Esc で閉じる"),
             )
     }
 }
