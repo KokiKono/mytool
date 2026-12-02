@@ -51,14 +51,6 @@ pub enum Step {
     ConfirmNewRequest,
 }
 
-/// 次に描くときにフォーカスを移す先。台本やクリックの処理にはウィンドウが無いので、描くときに移す
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MoveFocus {
-    Input,
-    /// 確かめる表示を出しているあいだは、打った文字が裏の入力欄に入らないよう画面そのものに置く
-    Dialog,
-}
-
 /// 会話の背景色。一覧の上端のぼかしもこの色から透明へ変える
 const BACKGROUND: u32 = 0x1e1e1e;
 /// 本文の行の高さ。空行の高さにも使う
@@ -90,7 +82,8 @@ pub struct Composer {
     _pause: Option<Task<()>>,
     /// 片付ける前に確かめる表示を出している
     confirming: bool,
-    move_focus: Option<MoveFocus>,
+    /// 次に描くときにフォーカスを入れ直す。台本やクリックの処理にはウィンドウが無いので、描くときに移す
+    refocus: bool,
 }
 
 impl Composer {
@@ -112,7 +105,7 @@ impl Composer {
             _ticker: None,
             _pause: None,
             confirming: false,
-            move_focus: None,
+            refocus: false,
         }
     }
 
@@ -128,7 +121,7 @@ impl Composer {
         }
         if self.conversation.needs_confirm_to_clear() {
             self.confirming = true;
-            self.move_focus = Some(MoveFocus::Dialog);
+            self.refocus = true;
             cx.notify();
         } else {
             self.clear(cx);
@@ -146,7 +139,7 @@ impl Composer {
     pub fn cancel_new_request(&mut self, cx: &mut Context<Self>) {
         if self.confirming {
             self.confirming = false;
-            self.move_focus = Some(MoveFocus::Input);
+            self.refocus = true;
             cx.notify();
         }
     }
@@ -163,7 +156,7 @@ impl Composer {
         self._ticker = None;
         self.confirming = false;
         self.log.set_offset(point(px(0.), px(0.)));
-        self.move_focus = Some(MoveFocus::Input);
+        self.refocus = true;
         cx.notify();
     }
 
@@ -272,8 +265,14 @@ impl Composer {
         &self.input
     }
 
+    /// 入力欄にフォーカスを入れる。片付ける前に確かめる表示を出しているあいだは、
+    /// 打った文字が覆いの裏の入力欄に入って会話が進まないよう、画面そのものに置く
     pub fn focus_input(&self, window: &mut Window, cx: &mut App) {
-        window.focus(&self.input.focus_handle(cx));
+        if self.confirming {
+            window.focus(&self.focus_handle);
+        } else {
+            window.focus(&self.input.focus_handle(cx));
+        }
     }
 
     pub fn run_script(&mut self, steps: Vec<Step>, cx: &mut Context<Self>) {
@@ -737,10 +736,9 @@ impl Composer {
 
 impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        match self.move_focus.take() {
-            Some(MoveFocus::Input) => self.focus_input(window, cx),
-            Some(MoveFocus::Dialog) => window.focus(&self.focus_handle),
-            None => {}
+        // 確かめる表示を出しているかどうかで、入力欄か画面そのものかを focus_input が選ぶ
+        if std::mem::take(&mut self.refocus) {
+            self.focus_input(window, cx);
         }
         let pending = self.conversation.pending();
         // 札を出したあと、利用者が自分で最後まで送ったら札を下げる

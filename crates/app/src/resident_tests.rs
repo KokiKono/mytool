@@ -139,7 +139,7 @@ fn start_with_fakes<'a>(cx: &'a mut TestAppContext, data_dir: &std::path::Path) 
     };
     let store = Box::new(RequestStore::new(data_dir));
     let window = cx.update(|cx| {
-        text_area::bind_keys(cx);
+        crate::composer::bind_keys(cx);
         let asker = Rc::new(ScriptedAssistant::new(vec![]));
         start(cx, shell, move |cx| Composer::new(asker, store, cx)).0
     });
@@ -193,6 +193,46 @@ fn shortcut_hides_and_shows_keeping_the_draft(cx: &mut TestAppContext) {
     assert!(s.input_focused());
     assert!(s.window_active(), "ウィンドウを前面にする");
     assert_eq!(s.input_text(), "書きかけ");
+}
+
+#[gpui::test]
+fn showing_again_while_asking_to_clear_keeps_typing_out_of_the_input(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut s = start_with_fakes(cx, tmp.path());
+    s.cx.simulate_input("要望");
+    s.cx.simulate_keystrokes("cmd-enter");
+    s.cx.run_until_parked();
+    s.cx.simulate_keystrokes("cmd-n");
+    s.cx.run_until_parked();
+    let messages = |s: &mut Started| {
+        s.composer
+            .read_with(s.cx, |c, _| c.conversation().messages().len())
+    };
+    assert!(
+        s.composer
+            .read_with(s.cx, |c, _| c.is_confirming_new_request())
+    );
+    assert_eq!(messages(&mut s), 2);
+
+    s.send(Event::Toggle);
+    s.blur();
+    s.send(Event::Toggle);
+
+    // 出し直しても確かめる表示は残り、打った文字や ⌘Enter は覆いの裏の入力欄に届かない
+    assert!(
+        s.composer
+            .read_with(s.cx, |c, _| c.is_confirming_new_request())
+    );
+    assert!(!s.input_focused());
+    s.cx.simulate_input("x");
+    s.cx.simulate_keystrokes("cmd-enter");
+    s.cx.run_until_parked();
+    assert_eq!(s.input_text(), "");
+    assert_eq!(messages(&mut s), 2);
+    // esc で戻れば入力欄に戻る
+    s.cx.simulate_keystrokes("escape");
+    s.cx.run_until_parked();
+    assert!(s.input_focused());
 }
 
 #[gpui::test]
