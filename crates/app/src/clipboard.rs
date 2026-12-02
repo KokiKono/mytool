@@ -1,13 +1,14 @@
 //! クリップボード履歴の画面。履歴の規則は `clipboard_history` にあり、ここは見た目と操作だけを持つ。
 
-use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
-use clipboard_history::{History, NEWLINE_MARK, PREVIEW_CHARS, preview, relative_time};
+use clipboard_history::{
+    History, NEWLINE_MARK, Observed, PREVIEW_CHARS, Pasteboard, preview, relative_time,
+};
 use gpui::{
-    AnyElement, App, ClickEvent, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, HighlightStyle, IntoElement, KeyBinding, Pixels, Render, ScrollHandle, SharedString,
+    AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    HighlightStyle, IntoElement, KeyBinding, Pixels, Render, ScrollHandle, SharedString,
     StyledText, Subscription, Task, Window, actions, div, prelude::*, px, rgb,
 };
 
@@ -22,59 +23,6 @@ const CONTEXT: &str = "ClipboardHistory";
 /// ここで割り当て直すと、後から足したほうが勝つ gpui の決まりで、ランチャーが上書きした ↑↓ を戻してしまうため
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([KeyBinding::new("escape", Dismiss, Some(CONTEXT))]);
-}
-
-/// クリップボードを読む・書く口。本物は OS のクリップボード、テストとデモでは [`FakeClipboard`]。
-pub trait Clipboard {
-    /// 今の中身が文字列ならそれを返す。画像などは `None`
-    fn read(&self, cx: &App) -> Option<String>;
-    fn write(&self, text: &str, cx: &mut App);
-}
-
-/// OS のクリップボード。
-pub struct SystemClipboard;
-
-impl Clipboard for SystemClipboard {
-    fn read(&self, cx: &App) -> Option<String> {
-        cx.read_from_clipboard().and_then(|item| item.text())
-    }
-
-    fn write(&self, text: &str, cx: &mut App) {
-        cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
-    }
-}
-
-/// 中身を覚えておくだけのクリップボード。本物の中身を読まず、書き換えもしない。
-#[derive(Default)]
-pub struct FakeClipboard {
-    content: RefCell<Option<String>>,
-}
-
-impl FakeClipboard {
-    pub fn new(content: Option<&str>) -> Self {
-        Self {
-            content: RefCell::new(content.map(str::to_string)),
-        }
-    }
-
-    pub fn content(&self) -> Option<String> {
-        self.content.borrow().clone()
-    }
-
-    /// 利用者がほかのアプリでコピーしたことにする
-    pub fn copy(&self, text: &str) {
-        *self.content.borrow_mut() = Some(text.to_string());
-    }
-}
-
-impl Clipboard for FakeClipboard {
-    fn read(&self, _: &App) -> Option<String> {
-        self.content()
-    }
-
-    fn write(&self, text: &str, _: &mut App) {
-        self.copy(text);
-    }
 }
 
 /// 今の時刻を返す。テストとデモでは決まった時刻にする。
@@ -96,7 +44,7 @@ pub struct Row {
 
 pub struct ClipboardScreen {
     history: History,
-    clipboard: Rc<dyn Clipboard>,
+    clipboard: Rc<dyn Pasteboard>,
     now: Clock,
     search: Entity<TextArea>,
     query: String,
@@ -115,13 +63,23 @@ pub struct ClipboardScreen {
 impl ClipboardScreen {
     pub fn new(
         history: History,
-        clipboard: Rc<dyn Clipboard>,
+        clipboard: Rc<dyn Pasteboard>,
         now: Clock,
         cx: &mut Context<Self>,
     ) -> Self {
         let search = cx.new(|cx| TextArea::new("履歴を検索", cx).single_line());
         let search_changed = cx.observe(&search, |this, search, cx| {
-            let query = search.read(cx).text().to_string();
+            let (query, composing) = {
+                let search = search.read(cx);
+                (search.text().to_string(), search.is_composing())
+            };
+            // 検索は前後の空白を無視するので、空白だけの検索欄は空に戻す。残すと何も絞り込まないまま
+            // プレースホルダだけが消え、カーソルが右へずれて、何か入っているのか分からなくなる。
+            // 変換中（IME）の空白は確定するまで触らない
+            if !query.is_empty() && query.trim().is_empty() && !composing {
+                search.update(cx, |search, cx| search.set_text(String::new(), cx));
+                return;
+            }
             this.set_query(query, cx);
         });
         let matches = history.search("");
@@ -151,6 +109,13 @@ impl ClipboardScreen {
 
     pub fn restored(&self) -> Option<&str> {
         self.restored.as_deref()
+    }
+
+    /// デモ用。OS からの文字入力（キーボード・IME）を検索欄に入れない。台本は [`TextArea::set_text`] で打つ。
+    /// デモは人の作業中に画面の外で動くので、もしデモのウィンドウにキー入力が届いても、人の打鍵を写さない
+    pub fn ignore_os_input(&self, cx: &mut App) {
+        self.search
+            .update(cx, |search, _| search.set_accepts_os_input(false));
     }
 
     pub fn focus_search(&self, window: &mut Window, cx: &mut App) {
@@ -185,8 +150,7 @@ impl ClipboardScreen {
 
     /// クリップボードを 1 回見る。相対時刻（「3 分前」）を進めるため、変化が無くても描き直す。
     pub fn poll(&mut self, cx: &mut Context<Self>) {
-        let current = self.clipboard.read(cx);
-        if self.history.observe(current, (self.now)()) {
+        if self.history.observe(&*self.clipboard, (self.now)()) == Observed::Added {
             self.refresh_matches();
             self.selected = 0;
         }
@@ -246,10 +210,9 @@ impl ClipboardScreen {
         let Some(&ix) = self.matches.get(self.selected) else {
             return;
         };
-        let Some(text) = self.history.restore(ix, (self.now)()) else {
+        let Some(text) = self.history.restore(ix, &*self.clipboard, (self.now)()) else {
             return;
         };
-        self.clipboard.write(&text, cx);
         self.restored = Some(text);
         self.refresh_matches();
         // 戻した文字列は検索に合ったまま一番新しくなるので、絞った一覧でも先頭に来る
@@ -470,4 +433,15 @@ impl Focusable for ClipboardScreen {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
     }
+}
+
+#[cfg(target_os = "macos")]
+pub fn system_pasteboard() -> Rc<dyn Pasteboard> {
+    Rc::new(clipboard_history::SystemPasteboard)
+}
+
+/// macOS 以外ではクリップボードを読まない（このアプリは macOS 用）。
+#[cfg(not(target_os = "macos"))]
+pub fn system_pasteboard() -> Rc<dyn Pasteboard> {
+    Rc::new(clipboard_history::FakePasteboard::default())
 }

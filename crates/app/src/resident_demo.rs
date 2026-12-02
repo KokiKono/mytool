@@ -7,6 +7,7 @@
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
+use clipboard_history::FakePasteboard;
 use gpui::{
     AnyElement, Context, Entity, IntoElement, Pixels, Render, SharedString, Size, Window, div,
     prelude::*, px, rgb, rgba, size,
@@ -14,7 +15,7 @@ use gpui::{
 use launcher::AppSource;
 use resident::{Action, Event, Focus, Resident, Screen, Visibility};
 
-use crate::clipboard::{ClipboardScreen, Clock, FakeClipboard};
+use crate::clipboard::{ClipboardScreen, Clock};
 use crate::clipboard_demo;
 use crate::composer::Composer;
 use crate::launcher::{LauncherView, Notice};
@@ -111,7 +112,7 @@ pub enum Layer {
 pub struct ResidentDemo {
     composer: Entity<Composer>,
     clipboard: Entity<ClipboardScreen>,
-    fake_clipboard: Rc<FakeClipboard>,
+    fake_clipboard: Rc<FakePasteboard>,
     launcher: Entity<LauncherView>,
     state: Resident,
     /// 奥から手前の順。最後が一番手前

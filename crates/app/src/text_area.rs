@@ -132,6 +132,8 @@ pub struct TextArea {
     is_selecting: bool,
     /// 1 行の入力欄として使う。↑↓ と Enter を自分で扱わず親へ流し、貼り付けた改行は空白にする
     single_line: bool,
+    /// false なら OS からの文字入力（キーボード・IME）を受け付けない。[`TextArea::set_text`] は効く
+    accepts_os_input: bool,
 }
 
 impl TextArea {
@@ -145,6 +147,7 @@ impl TextArea {
             reveal_cursor: true,
             is_selecting: false,
             single_line: false,
+            accepts_os_input: true,
         }
     }
 
@@ -152,6 +155,11 @@ impl TextArea {
     pub fn single_line(mut self) -> Self {
         self.single_line = true;
         self
+    }
+
+    /// OS からの文字入力を受け付けるか。デモで人の打鍵を拾わないために切る
+    pub fn set_accepts_os_input(&mut self, accepts: bool) {
+        self.accepts_os_input = accepts;
     }
 
     pub fn text(&self) -> &str {
@@ -409,6 +417,9 @@ impl EntityInputHandler for TextArea {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.accepts_os_input {
+            return;
+        }
         let range = range_utf16.map(|r| self.buffer.range_from_utf16(&r));
         self.buffer.replace(range, new_text);
         self.changed(cx);
@@ -422,6 +433,9 @@ impl EntityInputHandler for TextArea {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.accepts_os_input {
+            return;
+        }
         let range = range_utf16.map(|r| self.buffer.range_from_utf16(&r));
         // 選択範囲は new_text の中の UTF-16 位置で来る
         let selected = new_selected_range_utf16.map(|r| {

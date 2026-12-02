@@ -15,6 +15,10 @@ request = { path = "../request" }
 resident = { path = "../resident" }
 text_buffer = { path = "../text_buffer" }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+raw-window-handle = "0.6"
+
 [lints]
 workspace = true
 

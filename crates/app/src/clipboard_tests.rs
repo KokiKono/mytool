@@ -1,13 +1,13 @@
-//! クリップボード履歴の画面のテスト。本物のクリップボードには触らず、[`FakeClipboard`] で動かす。
+//! クリップボード履歴の画面のテスト。本物のクリップボードには触らず、[`FakePasteboard`] で動かす。
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
-use clipboard_history::History;
+use clipboard_history::{FakePasteboard, History};
 use gpui::{Entity, TestAppContext, VisualTestContext};
 
-use crate::clipboard::{self, ClipboardScreen, Clock, FakeClipboard, POLL_INTERVAL, Row};
+use crate::clipboard::{self, ClipboardScreen, Clock, POLL_INTERVAL, Row};
 use crate::clipboard_demo::{self, Step};
 use crate::screens::ScreenEvent;
 use crate::text_area;
@@ -38,7 +38,7 @@ impl TestClock {
 fn open<'a>(
     cx: &'a mut TestAppContext,
     history: History,
-    clipboard: Rc<FakeClipboard>,
+    clipboard: Rc<FakePasteboard>,
     clock: &TestClock,
 ) -> (Entity<ClipboardScreen>, &'a mut VisualTestContext) {
     cx.update(|cx| {
@@ -75,7 +75,7 @@ fn events(
 fn history(copies: &[(u64, &str)]) -> History {
     let mut h = History::default();
     for (at, text) in copies {
-        h.observe(Some(text.to_string()), t(*at));
+        h.push(text, t(*at));
     }
     h
 }
@@ -100,7 +100,7 @@ fn selected(screen: &Entity<ClipboardScreen>, cx: &mut VisualTestContext) -> Str
 fn rows_show_a_one_line_preview_and_a_relative_time(cx: &mut TestAppContext) {
     let clock = TestClock::at(10 * 60);
     let h = history(&[(0, "一行目\n二行目"), (7 * 60, "新しいほう")]);
-    let (screen, cx) = open(cx, h, Rc::new(FakeClipboard::default()), &clock);
+    let (screen, cx) = open(cx, h, Rc::new(FakePasteboard::default()), &clock);
 
     assert_eq!(
         rows(&screen, cx),
@@ -122,7 +122,7 @@ fn rows_show_a_one_line_preview_and_a_relative_time(cx: &mut TestAppContext) {
 #[gpui::test]
 fn polling_records_new_copies_from_the_clipboard(cx: &mut TestAppContext) {
     let clock = TestClock::at(0);
-    let clipboard = Rc::new(FakeClipboard::new(Some("最初から入っていた")));
+    let clipboard = Rc::new(FakePasteboard::new(Some("最初から入っていた")));
     let (screen, cx) = open(cx, History::default(), clipboard.clone(), &clock);
 
     screen.update(cx, |s, cx| s.start_polling(cx));
@@ -149,7 +149,7 @@ fn polling_records_new_copies_from_the_clipboard(cx: &mut TestAppContext) {
 fn typing_in_the_search_box_narrows_the_list(cx: &mut TestAppContext) {
     let clock = TestClock::at(100);
     let h = history(&[(0, "apple pie"), (1, "banana"), (2, "Pineapple")]);
-    let (screen, cx) = open(cx, h, Rc::new(FakeClipboard::default()), &clock);
+    let (screen, cx) = open(cx, h, Rc::new(FakePasteboard::default()), &clock);
 
     cx.simulate_input("apple");
     assert_eq!(previews(&screen, cx), ["Pineapple", "apple pie"]);
@@ -164,7 +164,7 @@ fn no_match_shows_an_explanation(cx: &mut TestAppContext) {
     let (screen, cx) = open(
         cx,
         history(&[(0, "banana")]),
-        Rc::new(FakeClipboard::default()),
+        Rc::new(FakePasteboard::default()),
         &clock,
     );
 
@@ -182,7 +182,7 @@ fn empty_history_shows_how_to_use_it(cx: &mut TestAppContext) {
     let (screen, cx) = open(
         cx,
         History::default(),
-        Rc::new(FakeClipboard::default()),
+        Rc::new(FakePasteboard::default()),
         &clock,
     );
 
@@ -199,7 +199,7 @@ fn empty_history_shows_how_to_use_it(cx: &mut TestAppContext) {
 fn arrows_move_the_selection_within_the_list(cx: &mut TestAppContext) {
     let clock = TestClock::at(100);
     let h = history(&[(0, "c"), (1, "b"), (2, "a")]);
-    let (screen, cx) = open(cx, h, Rc::new(FakeClipboard::default()), &clock);
+    let (screen, cx) = open(cx, h, Rc::new(FakePasteboard::default()), &clock);
 
     assert_eq!(selected(&screen, cx), "a");
     cx.simulate_keystrokes("down down");
@@ -219,7 +219,7 @@ fn arrows_move_the_selection_within_the_list(cx: &mut TestAppContext) {
 #[gpui::test]
 fn enter_puts_the_selected_text_back_on_the_clipboard(cx: &mut TestAppContext) {
     let clock = TestClock::at(100);
-    let clipboard = Rc::new(FakeClipboard::new(Some("今のクリップボード")));
+    let clipboard = Rc::new(FakePasteboard::new(Some("今のクリップボード")));
     let h = history(&[
         (0, "SELECT 1\nFROM dual"),
         (1, "関係ない"),
@@ -287,7 +287,7 @@ fn reset_clears_the_search_and_notice_but_keeps_the_history(cx: &mut TestAppCont
     let (screen, cx) = open(
         cx,
         history(&[(0, "alpha"), (1, "beta"), (2, "gamma")]),
-        Rc::new(FakeClipboard::new(Some("gamma"))),
+        Rc::new(FakePasteboard::new(Some("gamma"))),
         &clock,
     );
     cx.simulate_input("a");
@@ -306,7 +306,7 @@ fn reset_clears_the_search_and_notice_but_keeps_the_history(cx: &mut TestAppCont
 #[gpui::test]
 fn restoring_does_not_add_the_text_again_when_polled(cx: &mut TestAppContext) {
     let clock = TestClock::at(100);
-    let clipboard = Rc::new(FakeClipboard::new(Some("b")));
+    let clipboard = Rc::new(FakePasteboard::new(Some("b")));
     let (screen, cx) = open(
         cx,
         history(&[(0, "a"), (1, "b")]),
@@ -326,12 +326,13 @@ fn restoring_does_not_add_the_text_again_when_polled(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_restore_demo_ends_with_a_restored_search_result(cx: &mut TestAppContext) {
     let now = t(0);
-    let (h, clipboard, steps) = clipboard_demo::scenario("restore", now).unwrap();
-    assert!(steps.contains(&Step::Enter));
+    let demo = clipboard_demo::scenario("restore", now).unwrap();
+    assert!(demo.steps.contains(&Step::Enter));
     let clock = TestClock::at(0);
-    let (screen, cx) = open(cx, h, clipboard.clone(), &clock);
+    let clipboard = demo.clipboard.clone();
+    let (screen, cx) = open(cx, demo.history, clipboard.clone(), &clock);
 
-    screen.update(cx, |s, cx| s.run_script(steps, cx));
+    screen.update(cx, |s, cx| s.run_script(demo.steps, clipboard.clone(), cx));
     cx.executor().advance_clock(Duration::from_secs(30));
     cx.run_until_parked();
 
@@ -348,27 +349,29 @@ fn demo_scenarios_never_touch_the_real_clipboard(cx: &mut TestAppContext) {
     assert!(clipboard_demo::scenario("unknown", t(0)).is_none());
     let clock = TestClock::at(0);
     cx.update(text_area::bind_keys);
-    for name in ["list", "search", "empty", "restore"] {
-        let (h, fake, steps) = clipboard_demo::scenario(name, t(0)).unwrap();
+    for name in ["list", "search", "empty", "restore", "concealed"] {
+        let demo = clipboard_demo::scenario(name, t(0)).unwrap();
         let now = clock.clock();
+        let fake = demo.clipboard.clone();
         let (screen, vcx) = cx.add_window_view(|window, cx| {
-            let screen = ClipboardScreen::new(h, fake, now, cx);
+            let mut screen = ClipboardScreen::new(demo.history, fake.clone(), now, cx);
             screen.focus_search(window, cx);
+            screen.start_polling(cx);
             screen
         });
-        screen.update(vcx, |s, cx| s.run_script(steps, cx));
+        screen.update(vcx, |s, cx| s.run_script(demo.steps, fake, cx));
         vcx.executor().advance_clock(Duration::from_secs(30));
         vcx.run_until_parked();
     }
     // 台本を最後まで流しても、gpui 側のクリップボード（本物の代わりの TestPlatform のもの）は空のまま。
-    // restore の台本が Enter で書いた先は FakeClipboard だけ
+    // restore の台本が Enter で書いた先と、concealed の台本がコピーした先は FakePasteboard だけ
     assert!(cx.update(|cx| cx.read_from_clipboard()).is_none());
 }
 
 #[gpui::test]
 fn clicking_a_row_puts_it_back_on_the_clipboard(cx: &mut TestAppContext) {
     let clock = TestClock::at(100);
-    let clipboard = Rc::new(FakeClipboard::new(Some("b")));
+    let clipboard = Rc::new(FakePasteboard::new(Some("b")));
     let (screen, cx) = open(
         cx,
         history(&[(0, "a"), (1, "b")]),
@@ -382,4 +385,119 @@ fn clicking_a_row_puts_it_back_on_the_clipboard(cx: &mut TestAppContext) {
     assert_eq!(clipboard.content().as_deref(), Some("a"));
     assert_eq!(previews(&screen, cx), ["a", "b"]);
     assert_eq!(selected(&screen, cx), "a");
+}
+
+#[gpui::test]
+fn polling_skips_copies_marked_not_to_be_kept(cx: &mut TestAppContext) {
+    let clock = TestClock::at(0);
+    let clipboard = Rc::new(FakePasteboard::new(Some("ふつうのコピー")));
+    let (screen, cx) = open(cx, History::default(), clipboard.clone(), &clock);
+    screen.update(cx, |s, cx| s.start_polling(cx));
+    cx.run_until_parked();
+
+    clipboard.copy_with_types("作り物のパスワード", &["org.nspasteboard.ConcealedType"]);
+    cx.executor().advance_clock(POLL_INTERVAL);
+    cx.run_until_parked();
+
+    assert_eq!(previews(&screen, cx), ["ふつうのコピー"]);
+}
+
+#[gpui::test]
+fn copying_the_same_text_again_updates_its_time_in_the_list(cx: &mut TestAppContext) {
+    let clock = TestClock::at(0);
+    let clipboard = Rc::new(FakePasteboard::new(Some("同じ文字列")));
+    let (screen, cx) = open(cx, History::default(), clipboard.clone(), &clock);
+    screen.update(cx, |s, cx| s.start_polling(cx));
+    cx.run_until_parked();
+
+    clock.set(10 * 60);
+    assert_eq!(rows(&screen, cx)[0].age, "10 分前");
+    clipboard.copy("同じ文字列");
+    cx.executor().advance_clock(POLL_INTERVAL);
+    cx.run_until_parked();
+
+    assert_eq!(previews(&screen, cx), ["同じ文字列"]);
+    assert_eq!(rows(&screen, cx)[0].age, "たった今");
+}
+
+#[gpui::test]
+fn the_concealed_demo_lists_only_the_unmarked_copies(cx: &mut TestAppContext) {
+    let demo = clipboard_demo::scenario("concealed", t(0)).unwrap();
+    let before = demo.history.len();
+    let clock = TestClock::at(0);
+    let fake = demo.clipboard.clone();
+    let (screen, cx) = open(cx, demo.history, fake.clone(), &clock);
+    screen.update(cx, |s, cx| {
+        s.start_polling(cx);
+        s.run_script(demo.steps, fake.clone(), cx);
+    });
+    cx.executor().advance_clock(Duration::from_secs(30));
+    cx.run_until_parked();
+
+    let list = previews(&screen, cx);
+    // 印の無い 2 件だけが先頭に増える
+    assert_eq!(list.len(), before + 2);
+    assert!(list[0].starts_with("印の無いコピー 2"), "{list:?}");
+    assert!(list[1].starts_with("印の無いコピー 1"), "{list:?}");
+    for (_, text) in clipboard_demo::FAKE_CONCEALED {
+        assert!(
+            !list.iter().any(|row| row.contains(text)),
+            "{text} が一覧に出た"
+        );
+    }
+}
+
+#[gpui::test]
+fn spaces_alone_in_the_search_box_are_cleared_and_the_placeholder_stays(cx: &mut TestAppContext) {
+    let clock = TestClock::at(100);
+    let h = history(&[(0, "a b"), (1, "select 1")]);
+    let (screen, cx) = open(cx, h, Rc::new(FakePasteboard::default()), &clock);
+    let search_text = |screen: &Entity<ClipboardScreen>, cx: &mut VisualTestContext| -> String {
+        screen.read_with(cx, |s, cx| s.search().read(cx).text().to_string())
+    };
+
+    // 半角・全角の空白だけを打っても、検索欄は空のまま（プレースホルダが出る）
+    cx.simulate_input("  ");
+    assert_eq!(search_text(&screen, cx), "");
+    cx.simulate_input("\u{3000}");
+    assert_eq!(search_text(&screen, cx), "");
+    assert_eq!(previews(&screen, cx), ["select 1", "a b"]);
+
+    // 先頭で打った空白は消え、続けて打った文字から検索が始まる
+    cx.simulate_input(" sel");
+    assert_eq!(search_text(&screen, cx), "sel");
+    assert_eq!(previews(&screen, cx), ["select 1"]);
+
+    // 文字の間の空白は残る
+    screen.update(cx, |s, cx| {
+        s.search()
+            .update(cx, |search, cx| search.set_text(String::new(), cx))
+    });
+    cx.simulate_input("a b");
+    assert_eq!(search_text(&screen, cx), "a b");
+    assert_eq!(previews(&screen, cx), ["a b"]);
+}
+
+#[gpui::test]
+fn demo_windows_ignore_keyboard_input_but_follow_the_script(cx: &mut TestAppContext) {
+    let demo = clipboard_demo::scenario("search", t(0)).unwrap();
+    let clock = TestClock::at(0);
+    let fake = demo.clipboard.clone();
+    let (screen, cx) = open(cx, demo.history, fake.clone(), &clock);
+    screen.update(cx, |s, cx| s.ignore_os_input(cx));
+
+    // 人がほかの作業で打った文字が、もしデモのウィンドウに届いても入らない
+    cx.simulate_input("  人の打鍵");
+    assert_eq!(
+        screen.read_with(cx, |s, cx| s.search().read(cx).text().to_string()),
+        ""
+    );
+
+    // 台本の入力は効く
+    screen.update(cx, |s, cx| s.run_script(demo.steps, fake, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        screen.read_with(cx, |s, cx| s.search().read(cx).text().to_string()),
+        "select"
+    );
 }
