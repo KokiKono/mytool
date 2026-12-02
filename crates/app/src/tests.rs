@@ -13,18 +13,17 @@ use request::{Ask, AskError, Notice, Pending, Reply, Role, prompt};
 use crate::asker::Asker;
 use crate::composer::Composer;
 use crate::demo::{Behavior, ScriptedAssistant};
-use crate::text_area;
 
 type Answer = oneshot::Sender<Result<Reply, AskError>>;
 
 /// 返答を届ける時機をテストが決める偽の AI。届けたら `run_until_parked` で画面まで進む。
 #[derive(Default)]
-struct GatedAsker {
+pub(crate) struct GatedAsker {
     waiting: RefCell<Vec<(Ask, Answer)>>,
 }
 
 impl GatedAsker {
-    fn asked(&self) -> Vec<Ask> {
+    pub(crate) fn asked(&self) -> Vec<Ask> {
         self.waiting
             .borrow()
             .iter()
@@ -32,7 +31,7 @@ impl GatedAsker {
             .collect()
     }
 
-    fn respond(&self, result: Result<Reply, AskError>) {
+    pub(crate) fn respond(&self, result: Result<Reply, AskError>) {
         let (_, tx) = self.waiting.borrow_mut().remove(0);
         tx.send(result).unwrap();
     }
@@ -55,12 +54,12 @@ impl Store for BrokenStore {
     }
 }
 
-fn open_with(
+pub(crate) fn open_with(
     cx: &mut TestAppContext,
     asker: Rc<dyn Asker>,
     store: Box<dyn Store>,
 ) -> (Entity<Composer>, &mut VisualTestContext) {
-    cx.update(text_area::bind_keys);
+    cx.update(crate::composer::bind_keys);
     let (composer, cx) = cx.add_window_view(|window, cx| {
         let composer = Composer::new(asker, store, cx);
         composer.focus_input(window, cx);
@@ -70,7 +69,7 @@ fn open_with(
     (composer, cx)
 }
 
-fn open<'a>(
+pub(crate) fn open<'a>(
     cx: &'a mut TestAppContext,
     asker: Rc<dyn Asker>,
     data_dir: &Path,
@@ -78,7 +77,7 @@ fn open<'a>(
     open_with(cx, asker, Box::new(RequestStore::new(data_dir)))
 }
 
-fn input_text(composer: &Entity<Composer>, cx: &mut VisualTestContext) -> String {
+pub(crate) fn input_text(composer: &Entity<Composer>, cx: &mut VisualTestContext) -> String {
     composer.read_with(cx, |c, cx| c.input().read(cx).text().to_string())
 }
 

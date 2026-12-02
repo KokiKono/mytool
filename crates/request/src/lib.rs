@@ -9,7 +9,7 @@ pub mod prompt;
 pub mod store;
 
 pub use conversation::{
-    Conversation, Message, Notice, Pending, Received, Rejected, Role, restore_input,
+    Conversation, Message, Notice, Pending, Received, Rejected, Role, Ticket, restore_input,
 };
 
 use std::fmt;
