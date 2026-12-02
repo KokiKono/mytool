@@ -26,9 +26,9 @@ fn main() {
     // デモはスクリーンショットを撮るための起動で、HOOTL が裏で何度も行う。人の作業中にキー入力を奪わないよう、
     // アプリを前面にしないパネルにする。ただの背面のウィンドウだと他のアプリに隠れ、macOS が描き直さなくなる
     let foreground = demo.is_none();
-    // デモの作り物の条件書を本物の置き場に混ぜない。保存先のパスは画面に出るので、ホームの外にする
+    // デモの作り物の条件書を本物の置き場に混ぜない。保存先のパスは画面に出るので、作り物のホームの下にする
     let data_dir = match &demo {
-        Some(_) if std::env::var_os("MYTOOL_DATA_DIR").is_none() => "/tmp/mytool-demo".into(),
+        Some(name) if std::env::var_os("MYTOOL_DATA_DIR").is_none() => demo::data_dir(name),
         _ => store::data_dir(),
     };
     // MYTOOL_DEMO があれば偽の AI で動かし、決めておいた操作を流す（スクリーンショット用）
@@ -77,6 +77,8 @@ fn main() {
             |window, cx| {
                 let composer = cx.new(|cx| {
                     let mut composer = Composer::new(asker, store, cx);
+                    // ここを通るのはデモの起動だけ。置き場所の表記も作り物のホームを基準にする
+                    composer.set_home(demo::home());
                     composer.focus_input(window, cx);
                     composer.run_script(steps, cx);
                     composer

@@ -6,6 +6,7 @@ use std::rc::Rc;
 use futures::channel::oneshot;
 use futures::future::BoxFuture;
 use gpui::{Entity, EntityInputHandler, TestAppContext, VisualTestContext};
+use request::place::FileOpener;
 use request::store::{RequestStore, Store};
 use request::{Ask, AskError, Notice, Pending, Reply, Role, prompt};
 
@@ -310,7 +311,12 @@ fn draft_that_cannot_be_saved_shows_an_error(cx: &mut TestAppContext) {
 #[gpui::test]
 fn demo_scenarios_reach_their_screens(cx: &mut TestAppContext) {
     let tmp = tempfile::tempdir().unwrap();
-    for (name, messages) in [("two-turns", 4), ("error", 2), ("saved", 5)] {
+    for (name, messages) in [
+        ("two-turns", 4),
+        ("error", 2),
+        ("saved", 5),
+        ("saved-long", 5),
+    ] {
         let (fake, steps) = crate::demo::scenario(name).unwrap();
         let (composer, vcx) = open(cx, Rc::new(fake), tmp.path());
         composer.update(vcx, |c, cx| c.run_script(steps, cx));
@@ -481,4 +487,138 @@ fn waiting_shows_elapsed_seconds_at_the_end_of_the_log(cx: &mut TestAppContext) 
 
     respond(&fake, "質問です", cx);
     assert_eq!(label(&composer, cx), None);
+}
+
+/// 開く操作を覚えておく偽物。`fail` なら失敗を返す
+#[derive(Default)]
+struct FakeOpener {
+    calls: RefCell<Vec<(&'static str, PathBuf)>>,
+    fail: bool,
+}
+
+impl FileOpener for FakeOpener {
+    fn reveal(&self, path: &Path) -> io::Result<()> {
+        self.calls.borrow_mut().push(("reveal", path.to_path_buf()));
+        if self.fail {
+            return Err(io::Error::other("見つからない"));
+        }
+        Ok(())
+    }
+
+    fn open(&self, path: &Path) -> io::Result<()> {
+        self.calls.borrow_mut().push(("open", path.to_path_buf()));
+        if self.fail {
+            return Err(io::Error::other("見つからない"));
+        }
+        Ok(())
+    }
+}
+
+/// 作り物のホームの下へ条件書を保存したところまで進め、保存したパスを返す
+fn save_draft<'a>(
+    cx: &'a mut TestAppContext,
+    home: &Path,
+    opener: Rc<FakeOpener>,
+) -> (Entity<Composer>, PathBuf, &'a mut VisualTestContext) {
+    let data_dir = home.join("Library/Application Support/mytool");
+    let fake = Rc::new(ScriptedAssistant::new(vec![
+        reply("質問"),
+        reply("# 今回の条件: x\n"),
+    ]));
+    let (composer, cx) = open(cx, fake, &data_dir);
+    cx.simulate_resize(gpui::size(gpui::px(760.), gpui::px(640.)));
+    composer.update(cx, |c, _| {
+        c.set_home(home.to_path_buf());
+        c.set_opener(opener);
+    });
+    send("要望", cx);
+    composer.update(cx, |c, cx| c.draft(cx));
+    cx.run_until_parked();
+    let path = composer.read_with(cx, |c, _| c.saved_path().unwrap().to_path_buf());
+    (composer, path, cx)
+}
+
+#[gpui::test]
+fn saved_notice_shows_the_file_name_and_a_short_place(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let (composer, path, cx) = save_draft(cx, home.path(), Rc::default());
+
+    let place = composer.read_with(cx, |c, _| c.saved_place().unwrap());
+    assert_eq!(place.file_name, path.file_name().unwrap().to_string_lossy());
+    assert!(place.file_name.starts_with("conditions-"));
+    assert_eq!(place.dir, "~/Library/Application Support/mytool/requests");
+    assert!(cx.debug_bounds("saved-file").is_some());
+    assert!(cx.debug_bounds("saved-dir").is_some());
+    // 置き場所が右の操作に重ならないことは、テストの窓では文字の幅を測れない（NoopTextSystem）ので、
+    // 撮影（media/saved.png・saved-long.png）で確かめている。ここでは置き場所の行が操作より左にあることだけを見る
+    let dir = cx.debug_bounds("saved-dir").unwrap();
+    let reveal = cx.debug_bounds("reveal").unwrap();
+    assert!(dir.right() <= reveal.left(), "{dir:?} {reveal:?}");
+}
+
+#[gpui::test]
+fn reveal_and_open_pass_the_saved_path(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let opener = Rc::new(FakeOpener::default());
+    let (composer, path, cx) = save_draft(cx, home.path(), opener.clone());
+
+    let reveal = cx.debug_bounds("reveal").unwrap();
+    cx.simulate_click(reveal.center(), gpui::Modifiers::none());
+    let open_file = cx.debug_bounds("open-file").unwrap();
+    cx.simulate_click(open_file.center(), gpui::Modifiers::none());
+
+    assert_eq!(
+        *opener.calls.borrow(),
+        vec![("reveal", path.clone()), ("open", path)]
+    );
+    composer.read_with(cx, |c, _| assert_eq!(c.open_error(), None));
+}
+
+#[gpui::test]
+fn failing_to_open_is_shown_in_the_notice(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let opener = Rc::new(FakeOpener {
+        fail: true,
+        ..Default::default()
+    });
+    let (composer, _, cx) = save_draft(cx, home.path(), opener);
+
+    let open_file = cx.debug_bounds("open-file").unwrap();
+    cx.simulate_click(open_file.center(), gpui::Modifiers::none());
+
+    composer.read_with(cx, |c, _| {
+        assert_eq!(c.open_error(), Some("「開く」に失敗した: 見つからない"));
+    });
+    assert!(cx.debug_bounds("open-error").is_some());
+    // 次の操作で知らせが消えると、失敗の知らせも一緒に消える。押したあとは入力欄から外れているので、直接送る
+    composer.update(cx, |c, cx| {
+        c.input()
+            .update(cx, |input, cx| input.set_text("続き".into(), cx));
+        c.send(cx);
+    });
+    cx.run_until_parked();
+    // gpui のテストの窓は描いた要素の位置を消さずに持ち続けるので、消えたことは画面ではなく状態で確かめる
+    composer.read_with(cx, |c, _| {
+        assert_eq!(c.conversation().notice(), None);
+        assert_eq!(c.open_error(), None);
+    });
+}
+
+#[test]
+fn demo_saves_under_a_made_up_home_and_the_long_one_is_shortened() {
+    let home = crate::demo::home();
+    assert!(!home.starts_with(std::env::var_os("HOME").unwrap_or_default()));
+    let place = |name| {
+        let path = crate::demo::data_dir(name).join("requests/conditions-20261202-031500Z.md");
+        assert!(path.starts_with(&home));
+        request::place::Place::new(&path, Some(&home), 56)
+    };
+    assert_eq!(
+        place("saved").dir,
+        "~/Library/Application Support/mytool/requests"
+    );
+    let long = place("saved-long");
+    assert!(long.dir.starts_with("~/…/"), "{}", long.dir);
+    assert!(long.dir.ends_with("/mytool/requests"), "{}", long.dir);
+    assert!(request::place::width(&long.dir) <= 56);
 }

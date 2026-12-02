@@ -1,6 +1,7 @@
 //! 本物の `claude` を呼ばずに画面の状態を作るための偽の AI と、作り物のやり取り。
 //! `MYTOOL_DEMO` で起動したときと、テストで使う。
 
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -103,6 +104,23 @@ const THINK: Duration = Duration::from_millis(2500);
 /// 返答を読んでから次を送るまでの間
 const READ: Duration = Duration::from_millis(1200);
 
+/// デモで `~` とみなす作り物のホーム。保存先のパスは画面に出るので、本物のホームの外に置く
+pub fn home() -> PathBuf {
+    PathBuf::from("/tmp/mytool-demo/home")
+}
+
+/// デモの条件書の保存先。本物の置き場に混ぜないよう、作り物のホームの下にする。
+/// `saved-long` は、置き場所が長くて途中を「…」で詰める様子を撮るための深い場所
+pub fn data_dir(name: &str) -> PathBuf {
+    let rest = match name {
+        "saved-long" => {
+            "Documents/プロジェクト/二〇二六年度/道具づくり/要望の置き場/とても長い名前のフォルダ/mytool"
+        }
+        _ => "Library/Application Support/mytool",
+    };
+    home().join(rest)
+}
+
 /// `MYTOOL_DEMO` の値から、偽の AI と起動時に流す操作を作る。知らない値なら `None`。
 pub fn scenario(name: &str) -> Option<(ScriptedAssistant, Vec<Step>)> {
     let two_sends = || vec![Step::Send(USER_1.into()), Step::Send(USER_2.into())];
@@ -120,7 +138,7 @@ pub fn scenario(name: &str) -> Option<(ScriptedAssistant, Vec<Step>)> {
             ],
             two_sends(),
         ),
-        "saved" => {
+        "saved" | "saved-long" => {
             let mut steps = two_sends();
             steps.push(Step::Draft);
             (

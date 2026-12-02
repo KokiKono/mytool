@@ -1,6 +1,7 @@
 //! 要望を書いて AI とやり取りし、条件書にする画面。
 
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -10,6 +11,7 @@ use gpui::{
     ScrollHandle, SharedString, Task, Window, div, linear_color_stop, linear_gradient, point,
     prelude::*, px, rgb, rgba,
 };
+use request::place::{FileOpener, OpenCommand, Place};
 use request::{
     Ask, AskError, Conversation, Notice, Received, Reply, Role, restore_input, store::Store,
 };
@@ -34,11 +36,19 @@ pub enum Step {
 const BACKGROUND: u32 = 0x1e1e1e;
 /// 本文の行の高さ。空行の高さにも使う
 const LINE_HEIGHT: f32 = 19.;
+/// 保存の知らせに出す置き場所の表示幅（半角 1・全角 2）。撮影と同じ 760px の窓で、
+/// 右の 2 つの操作と並べても 1 行に収まる幅にしている
+const PLACE_WIDTH: usize = 56;
 
 pub struct Composer {
     conversation: Conversation,
     asker: Rc<dyn Asker>,
     store: Box<dyn Store>,
+    opener: Rc<dyn FileOpener>,
+    /// 置き場所の表記で `~` に置き換えるホーム
+    home: Option<PathBuf>,
+    /// 保存したファイルを開けなかったときの知らせ。どのファイルについてかも覚え、別の保存では出さない
+    open_error: Option<(PathBuf, String)>,
     input: Entity<TextArea>,
     log: ScrollHandle,
     focus_handle: FocusHandle,
@@ -59,6 +69,9 @@ impl Composer {
             conversation: Conversation::new(),
             asker,
             store,
+            opener: Rc::new(OpenCommand),
+            home: std::env::var_os("HOME").map(PathBuf::from),
+            open_error: None,
             input: cx.new(|cx| TextArea::new("mytool に足したい機能を書く", cx)),
             log: ScrollHandle::new(),
             focus_handle: cx.focus_handle(),
@@ -69,6 +82,61 @@ impl Composer {
             _ticker: None,
             _pause: None,
         }
+    }
+
+    /// 保存したファイルを開く操作を差し替える。テストで偽物を使うために出す
+    pub fn set_opener(&mut self, opener: Rc<dyn FileOpener>) {
+        self.opener = opener;
+    }
+
+    /// 置き場所の表記で `~` にするホームを差し替える。デモとテストで作り物の場所を使うために出す
+    pub fn set_home(&mut self, home: PathBuf) {
+        self.home = Some(home);
+    }
+
+    /// 保存した条件書のパス。保存の知らせが出ていなければ `None`
+    pub fn saved_path(&self) -> Option<&Path> {
+        match self.conversation.notice()? {
+            Notice::Saved { path, .. } => Some(path),
+            Notice::Error(_) => None,
+        }
+    }
+
+    /// 保存の知らせに出す場所の表記
+    pub fn saved_place(&self) -> Option<Place> {
+        let path = self.saved_path()?;
+        Some(Place::new(path, self.home.as_deref(), PLACE_WIDTH))
+    }
+
+    /// 保存したファイルを開けなかったときの知らせ
+    pub fn open_error(&self) -> Option<&str> {
+        let (path, message) = self.open_error.as_ref()?;
+        (self.saved_path() == Some(path)).then_some(message.as_str())
+    }
+
+    /// 保存した条件書を Finder で選んだ状態で開く
+    pub fn reveal_saved(&mut self, cx: &mut Context<Self>) {
+        self.open_saved_with(|opener, path| opener.reveal(path), "Finder で表示", cx);
+    }
+
+    /// 保存した条件書を既定のアプリで開く
+    pub fn open_saved(&mut self, cx: &mut Context<Self>) {
+        self.open_saved_with(|opener, path| opener.open(path), "開く", cx);
+    }
+
+    fn open_saved_with(
+        &mut self,
+        run: impl FnOnce(&dyn FileOpener, &Path) -> std::io::Result<()>,
+        action: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.saved_path().map(Path::to_path_buf) else {
+            return;
+        };
+        self.open_error = run(&*self.opener, &path)
+            .err()
+            .map(|e| (path, format!("「{action}」に失敗した: {e}")));
+        cx.notify();
     }
 
     /// 会話の一覧のスクロール。テストで利用者のスクロールを再現するために出す
@@ -281,28 +349,102 @@ impl Composer {
             .into_any_element()
     }
 
-    fn render_notice(notice: &Notice) -> AnyElement {
-        let (bg, border, text): (_, _, SharedString) = match notice {
-            Notice::Error(message) => (rgb(0x3a1f1f), rgb(0xa34848), message.clone().into()),
-            Notice::Saved { path, missing } => {
-                let mut text = format!("条件書を保存した: {}", path.display());
-                if !missing.is_empty() {
-                    text.push_str(&format!("\n足りない見出し: {}", missing.join(" / ")));
-                }
-                (rgb(0x1f3324), rgb(0x4c9a5c), text.into())
-            }
+    fn render_notice(&self, notice: &Notice, cx: &mut Context<Self>) -> AnyElement {
+        let frame = |border, bg| {
+            div()
+                .id("notice")
+                .debug_selector(|| "notice".into())
+                .mx_4()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .border_1()
+                .border_color(border)
+                .bg(bg)
         };
-        div()
-            .id("notice")
-            .debug_selector(|| "notice".into())
-            .mx_4()
-            .px_3()
-            .py_2()
-            .rounded_md()
-            .border_1()
-            .border_color(border)
-            .bg(bg)
+        let missing = match notice {
+            Notice::Error(message) => {
+                return frame(rgb(0xa34848), rgb(0x3a1f1f))
+                    .child(SharedString::from(message.clone()))
+                    .into_any_element();
+            }
+            Notice::Saved { missing, .. } => missing,
+        };
+        let Some(place) = self.saved_place() else {
+            return div().into_any_element();
+        };
+        // ファイル名を大きく出し、置き場所は短くして下に添える。開く操作は右に並べる
+        let text = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x9fd39a))
+                    .child("条件書を保存した"),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "saved-file".into())
+                    .text_color(rgb(0xffffff))
+                    .child(place.file_name),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "saved-dir".into())
+                    .text_xs()
+                    .text_color(rgb(0xb0c8b4))
+                    // 幅は全角 2・半角 1 の見積もりで詰めている。画面のフォントでは見積もりとずれうるので、
+                    // 収まらなかった分は行の端で切り、右の操作に重ならないようにする
+                    .truncate()
+                    .child(format!("場所: {}", place.dir)),
+            )
+            .when(!missing.is_empty(), |text| {
+                text.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0xe6c07b))
+                        .child(format!("足りない見出し: {}", missing.join(" / "))),
+                )
+            })
+            .children(self.open_error().map(|message| {
+                div()
+                    .debug_selector(|| "open-error".into())
+                    .text_xs()
+                    .text_color(rgb(0xff8a8a))
+                    .child(message.to_string())
+            }));
+        frame(rgb(0x4c9a5c), rgb(0x1f3324))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
             .child(text)
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .child(Self::button(
+                        "reveal",
+                        "Finder で表示",
+                        true,
+                        false,
+                        cx,
+                        Self::reveal_saved,
+                    ))
+                    .child(Self::button(
+                        "open-file",
+                        "開く",
+                        true,
+                        false,
+                        cx,
+                        Self::open_saved,
+                    )),
+            )
             .into_any_element()
     }
 
@@ -372,6 +514,9 @@ impl Composer {
         };
         let mut button = div()
             .id(id)
+            .debug_selector(move || id.into())
+            .flex_none()
+            .whitespace_nowrap()
             .px_3()
             .py_1()
             .rounded_md()
@@ -468,7 +613,12 @@ impl Render for Composer {
                     .child("要望を条件書にする"),
             )
             .child(self.render_log(empty, messages, waiting, unread))
-            .children(self.conversation.notice().map(Self::render_notice))
+            .children(
+                self.conversation
+                    .notice()
+                    .cloned()
+                    .map(|notice| self.render_notice(&notice, cx)),
+            )
             .child(
                 div()
                     .p_4()
