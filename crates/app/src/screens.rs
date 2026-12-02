@@ -160,6 +160,7 @@ pub fn open_demo(
                 cx.new(|cx| {
                     let mut screen =
                         ClipboardScreen::new(demo.history, demo.clipboard.clone(), now, cx);
+                    screen.ignore_os_input(cx);
                     screen.start_polling(cx);
                     screen.run_script(demo.steps, demo.clipboard, cx);
                     screen

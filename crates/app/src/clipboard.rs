@@ -69,7 +69,17 @@ impl ClipboardScreen {
     ) -> Self {
         let search = cx.new(|cx| TextArea::new("履歴を検索", cx).single_line());
         let search_changed = cx.observe(&search, |this, search, cx| {
-            let query = search.read(cx).text().to_string();
+            let (query, composing) = {
+                let search = search.read(cx);
+                (search.text().to_string(), search.is_composing())
+            };
+            // 検索は前後の空白を無視するので、空白だけの検索欄は空に戻す。残すと何も絞り込まないまま
+            // プレースホルダだけが消え、カーソルが右へずれて、何か入っているのか分からなくなる。
+            // 変換中（IME）の空白は確定するまで触らない
+            if !query.is_empty() && query.trim().is_empty() && !composing {
+                search.update(cx, |search, cx| search.set_text(String::new(), cx));
+                return;
+            }
             this.set_query(query, cx);
         });
         let matches = history.search("");
@@ -99,6 +109,13 @@ impl ClipboardScreen {
 
     pub fn restored(&self) -> Option<&str> {
         self.restored.as_deref()
+    }
+
+    /// デモ用。OS からの文字入力（キーボード・IME）を検索欄に入れない。台本は [`TextArea::set_text`] で打つ。
+    /// デモは人の作業中に画面の外で動くので、もしデモのウィンドウにキー入力が届いても、人の打鍵を写さない
+    pub fn ignore_os_input(&self, cx: &mut App) {
+        self.search
+            .update(cx, |search, _| search.set_accepts_os_input(false));
     }
 
     pub fn focus_search(&self, window: &mut Window, cx: &mut App) {

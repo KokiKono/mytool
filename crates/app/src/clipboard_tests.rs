@@ -446,3 +446,58 @@ fn the_concealed_demo_lists_only_the_unmarked_copies(cx: &mut TestAppContext) {
         );
     }
 }
+
+#[gpui::test]
+fn spaces_alone_in_the_search_box_are_cleared_and_the_placeholder_stays(cx: &mut TestAppContext) {
+    let clock = TestClock::at(100);
+    let h = history(&[(0, "a b"), (1, "select 1")]);
+    let (screen, cx) = open(cx, h, Rc::new(FakePasteboard::default()), &clock);
+    let search_text = |screen: &Entity<ClipboardScreen>, cx: &mut VisualTestContext| -> String {
+        screen.read_with(cx, |s, cx| s.search().read(cx).text().to_string())
+    };
+
+    // 半角・全角の空白だけを打っても、検索欄は空のまま（プレースホルダが出る）
+    cx.simulate_input("  ");
+    assert_eq!(search_text(&screen, cx), "");
+    cx.simulate_input("\u{3000}");
+    assert_eq!(search_text(&screen, cx), "");
+    assert_eq!(previews(&screen, cx), ["select 1", "a b"]);
+
+    // 先頭で打った空白は消え、続けて打った文字から検索が始まる
+    cx.simulate_input(" sel");
+    assert_eq!(search_text(&screen, cx), "sel");
+    assert_eq!(previews(&screen, cx), ["select 1"]);
+
+    // 文字の間の空白は残る
+    screen.update(cx, |s, cx| {
+        s.search()
+            .update(cx, |search, cx| search.set_text(String::new(), cx))
+    });
+    cx.simulate_input("a b");
+    assert_eq!(search_text(&screen, cx), "a b");
+    assert_eq!(previews(&screen, cx), ["a b"]);
+}
+
+#[gpui::test]
+fn demo_windows_ignore_keyboard_input_but_follow_the_script(cx: &mut TestAppContext) {
+    let demo = clipboard_demo::scenario("search", t(0)).unwrap();
+    let clock = TestClock::at(0);
+    let fake = demo.clipboard.clone();
+    let (screen, cx) = open(cx, demo.history, fake.clone(), &clock);
+    screen.update(cx, |s, cx| s.ignore_os_input(cx));
+
+    // 人がほかの作業で打った文字が、もしデモのウィンドウに届いても入らない
+    cx.simulate_input("  人の打鍵");
+    assert_eq!(
+        screen.read_with(cx, |s, cx| s.search().read(cx).text().to_string()),
+        ""
+    );
+
+    // 台本の入力は効く
+    screen.update(cx, |s, cx| s.run_script(demo.steps, fake, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        screen.read_with(cx, |s, cx| s.search().read(cx).text().to_string()),
+        "select"
+    );
+}
