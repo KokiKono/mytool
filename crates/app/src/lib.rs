@@ -15,6 +15,8 @@ mod clipboard_tests;
 #[cfg(test)]
 mod launcher_tests;
 #[cfg(test)]
+mod new_request_tests;
+#[cfg(test)]
 mod resident_tests;
 #[cfg(test)]
 mod tests;

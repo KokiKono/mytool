@@ -33,9 +33,20 @@ pub enum Pending {
     Draft,
 }
 
+/// 問い合わせ 1 回ごとに配る札。返答を受け取るときに出させ、今待っている問い合わせの返答かを見分ける。
+/// 会話を片付けた後に届いた前の会話の返答を、新しい会話に混ぜないために使う
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ticket(u64);
+
 /// 返答を待っているあいだに持つもの。
 #[derive(Debug)]
-enum Waiting {
+struct Waiting {
+    ticket: Ticket,
+    kind: WaitingFor,
+}
+
+#[derive(Debug)]
+enum WaitingFor {
     /// 失敗したら、末尾の空白も含めて送った原文をそのまま入力欄に戻す
     Reply {
         sent: String,
@@ -71,6 +82,8 @@ pub enum Received {
     Failed {
         restore: Option<String>,
     },
+    /// 今待っている問い合わせの返答ではないので捨てた。片付ける前の会話の返答など。画面は何も変えない
+    Discarded,
 }
 
 /// 返答が失敗して戻ってきた `sent` と、待つあいだに入力欄へ書き足した `typed` をつなぐ。
@@ -89,6 +102,10 @@ pub struct Conversation {
     session_id: Option<String>,
     waiting: Option<Waiting>,
     notice: Option<Notice>,
+    /// 条件書を保存できたときの発言の数。その後に発言が増えていなければ、会話は条件書に残っている
+    saved_len: Option<usize>,
+    /// 次に配る札の番号。片付けても戻さず、前の会話の札と重ならないようにする
+    next_ticket: u64,
 }
 
 impl Conversation {
@@ -101,10 +118,48 @@ impl Conversation {
     }
 
     pub fn pending(&self) -> Option<Pending> {
-        self.waiting.as_ref().map(|w| match w {
-            Waiting::Reply { .. } => Pending::Reply,
-            Waiting::Draft => Pending::Draft,
+        self.waiting.as_ref().map(|w| match w.kind {
+            WaitingFor::Reply { .. } => Pending::Reply,
+            WaitingFor::Draft => Pending::Draft,
         })
+    }
+
+    /// 今待っている問い合わせの札。返答が届いたら [`Conversation::receive`] に渡す
+    pub fn ticket(&self) -> Option<Ticket> {
+        self.waiting.as_ref().map(|w| w.ticket)
+    }
+
+    /// 発言も、返答待ちも無い
+    pub fn is_empty(&self) -> bool {
+        self.messages.is_empty() && self.waiting.is_none()
+    }
+
+    /// ここまでの発言が全部、保存できた条件書に入っている。
+    /// 保存の後に発言を足したら、足した分は条件書に無いので偽になる
+    pub fn is_saved(&self) -> bool {
+        self.saved_len == Some(self.messages.len())
+    }
+
+    /// 片付ける前に利用者に確かめるか。会話が始まっていて、まだ条件書に残していないときだけ確かめる。
+    /// 条件書を保存した後や、会話が空のときは、片付けても失うものが無いので確かめない
+    pub fn needs_confirm_to_clear(&self) -> bool {
+        !self.is_empty() && !self.is_saved()
+    }
+
+    /// 会話を片付けて、新しい要望を始められる状態に戻す。
+    /// 発言・知らせ・返答待ちを消し、AI とのセッションも捨てて次の発言から新しく始める。
+    /// 待っていた返答は札が合わなくなるので、後で届いても [`Received::Discarded`] になる
+    pub fn clear(&mut self) {
+        *self = Self {
+            next_ticket: self.next_ticket,
+            ..Self::default()
+        };
+    }
+
+    fn wait(&mut self, kind: WaitingFor) {
+        let ticket = Ticket(self.next_ticket);
+        self.next_ticket += 1;
+        self.waiting = Some(Waiting { ticket, kind });
     }
 
     pub fn notice(&self) -> Option<&Notice> {
@@ -128,7 +183,7 @@ impl Conversation {
             return Err(Rejected::Empty);
         }
         self.messages.push(Message::new(Role::User, text));
-        self.waiting = Some(Waiting::Reply {
+        self.wait(WaitingFor::Reply {
             sent: text.to_string(),
         });
         self.notice = None;
@@ -146,7 +201,7 @@ impl Conversation {
         if !self.can_draft() {
             return Err(Rejected::Empty);
         }
-        self.waiting = Some(Waiting::Draft);
+        self.wait(WaitingFor::Draft);
         self.notice = None;
         Ok(Ask {
             prompt: prompt::DRAFT.to_string(),
@@ -155,33 +210,45 @@ impl Conversation {
     }
 
     /// 届いた返答を会話に足す。条件書なら `store` に保存し、足りない見出しを調べて知らせる。
-    pub fn receive(&mut self, result: Result<Reply, AskError>, store: &dyn Store) -> Received {
-        let Some(waiting) = self.waiting.take() else {
-            // 待っていないのに届いた返答は捨てる
-            return Received::Reply;
+    /// `ticket` は問い合わせたときの [`Conversation::ticket`]。今待っている札と違えば何も変えずに捨てる
+    pub fn receive(
+        &mut self,
+        ticket: Ticket,
+        result: Result<Reply, AskError>,
+        store: &dyn Store,
+    ) -> Received {
+        if self.ticket() != Some(ticket) {
+            // 待っていない・片付ける前の会話への返答は捨てる。セッションも引き継がない
+            return Received::Discarded;
+        }
+        let Some(Waiting { kind: waiting, .. }) = self.waiting.take() else {
+            unreachable!("札が合ったので待っている");
         };
         if let Ok(reply) = &result {
             self.session_id = Some(reply.session_id.clone());
         }
         match (waiting, result) {
-            (Waiting::Reply { .. }, Ok(reply)) => {
+            (WaitingFor::Reply { .. }, Ok(reply)) => {
                 self.messages
                     .push(Message::new(Role::Assistant, &reply.text));
                 Received::Reply
             }
-            (Waiting::Draft, Ok(reply)) => {
+            (WaitingFor::Draft, Ok(reply)) => {
                 let markdown = prompt::strip_fence(&reply.text);
                 self.messages.push(Message::new(Role::Assistant, &markdown));
                 self.notice = Some(match store.save(&markdown) {
-                    Ok(path) => Notice::Saved {
-                        path,
-                        missing: prompt::missing_sections(&markdown),
-                    },
+                    Ok(path) => {
+                        self.saved_len = Some(self.messages.len());
+                        Notice::Saved {
+                            path,
+                            missing: prompt::missing_sections(&markdown),
+                        }
+                    }
                     Err(error) => Notice::Error(format!("条件書を保存できなかった: {error}")),
                 });
                 Received::Draft
             }
-            (Waiting::Reply { sent }, Err(error)) => {
+            (WaitingFor::Reply { sent }, Err(error)) => {
                 // 届かなかった発言は会話から外して入力欄に戻す。残すと次に送ったとき二重になる
                 let last = self.messages.pop();
                 debug_assert!(last.is_some_and(|m| m.role == Role::User));
@@ -190,7 +257,7 @@ impl Conversation {
                     restore: Some(sent),
                 }
             }
-            (Waiting::Draft, Err(error)) => {
+            (WaitingFor::Draft, Err(error)) => {
                 self.notice = Some(Notice::Error(error.to_string()));
                 Received::Failed { restore: None }
             }
@@ -221,8 +288,18 @@ mod tests {
         }
     }
 
+    /// 今待っている問い合わせへの返答として受け取らせる
+    fn receive_with(
+        c: &mut Conversation,
+        result: Result<Reply, AskError>,
+        store: &FakeStore,
+    ) -> Received {
+        let ticket = c.ticket().expect("返答を待っている");
+        c.receive(ticket, result, store)
+    }
+
     fn receive_with_fake(c: &mut Conversation, result: Result<Reply, AskError>) -> Received {
-        c.receive(result, &FakeStore::default())
+        receive_with(c, result, &FakeStore::default())
     }
 
     fn reply(text: &str, session: &str) -> Result<Reply, AskError> {
@@ -335,7 +412,8 @@ mod tests {
         assert_eq!(c.pending(), Some(Pending::Draft));
 
         let store = FakeStore::default();
-        let got = c.receive(
+        let got = receive_with(
+            &mut c,
             reply("```markdown\n# 今回の条件: x\n\n## ゴール\n```", "s-2"),
             &store,
         );
@@ -367,7 +445,7 @@ mod tests {
             fail: true,
             ..Default::default()
         };
-        let got = c.receive(reply("# 今回の条件: x\n", "s-2"), &store);
+        let got = receive_with(&mut c, reply("# 今回の条件: x\n", "s-2"), &store);
 
         assert_eq!(got, Received::Draft);
         assert!(
@@ -415,5 +493,178 @@ mod tests {
         assert_eq!(got, Received::Failed { restore: None });
         assert_eq!(c.messages().len(), 2);
         assert!(c.can_draft());
+    }
+
+    /// 一往復して、AI の返答を 1 つ受け取った会話
+    fn one_turn() -> Conversation {
+        let mut c = Conversation::new();
+        c.send("一").unwrap();
+        receive_with_fake(&mut c, reply("二", "s-1"));
+        c
+    }
+
+    fn saved_once() -> Conversation {
+        let mut c = one_turn();
+        c.request_draft().unwrap();
+        receive_with_fake(&mut c, reply("# 今回の条件: x\n", "s-2"));
+        c
+    }
+
+    #[test]
+    fn an_empty_conversation_is_cleared_without_asking() {
+        let c = Conversation::new();
+        assert!(c.is_empty());
+        assert!(!c.needs_confirm_to_clear());
+    }
+
+    #[test]
+    fn an_unsaved_conversation_asks_before_clearing() {
+        // 送っただけで、まだ返答が来ていなくても確かめる
+        let mut c = Conversation::new();
+        c.send("一").unwrap();
+        assert!(c.needs_confirm_to_clear());
+
+        assert!(one_turn().needs_confirm_to_clear());
+    }
+
+    #[test]
+    fn a_saved_conversation_is_cleared_without_asking() {
+        let c = saved_once();
+        assert!(c.is_saved());
+        assert!(!c.needs_confirm_to_clear());
+    }
+
+    #[test]
+    fn talking_after_saving_asks_again_because_the_new_lines_are_not_in_the_file() {
+        let mut c = saved_once();
+        c.send("やっぱり画像も").unwrap();
+        assert!(!c.is_saved());
+        assert!(c.needs_confirm_to_clear());
+    }
+
+    #[test]
+    fn a_draft_that_failed_to_save_still_asks() {
+        let mut c = one_turn();
+        c.request_draft().unwrap();
+        let store = FakeStore {
+            fail: true,
+            ..Default::default()
+        };
+        receive_with(&mut c, reply("# 今回の条件: x\n", "s-2"), &store);
+        assert!(c.needs_confirm_to_clear());
+
+        // 条件書の問い合わせが失敗したときも、会話は残っていないので確かめる
+        let mut c = one_turn();
+        c.request_draft().unwrap();
+        receive_with_fake(&mut c, Err(AskError::Failed("x".into())));
+        assert!(c.needs_confirm_to_clear());
+    }
+
+    #[test]
+    fn clearing_forgets_messages_notice_and_session() {
+        let mut c = saved_once();
+        assert!(c.notice().is_some());
+
+        c.clear();
+
+        assert!(c.messages().is_empty());
+        assert_eq!(c.notice(), None);
+        assert_eq!(c.session_id(), None);
+        assert_eq!(c.pending(), None);
+        assert!(!c.can_draft());
+        assert!(!c.needs_confirm_to_clear());
+        // 次の発言は前のセッションを続けず、新しく始める
+        assert_eq!(c.send("新しい要望").unwrap().resume, None);
+    }
+
+    #[test]
+    fn a_reply_that_arrives_after_clearing_is_discarded() {
+        let mut c = one_turn();
+        c.send("三").unwrap();
+        let old = c.ticket().unwrap();
+
+        c.clear();
+        let got = c.receive(
+            old,
+            reply("前の会話への返答", "s-old"),
+            &FakeStore::default(),
+        );
+
+        assert_eq!(got, Received::Discarded);
+        assert!(c.messages().is_empty());
+        assert_eq!(c.session_id(), None);
+        assert_eq!(c.notice(), None);
+    }
+
+    #[test]
+    fn an_old_reply_is_not_mixed_into_the_new_conversation_even_while_it_waits() {
+        let mut c = one_turn();
+        c.send("三").unwrap();
+        let old = c.ticket().unwrap();
+        c.clear();
+
+        // 新しい会話で送り、その返答を待っているあいだに前の会話の返答が届く
+        c.send("新しい要望").unwrap();
+        let fresh = c.ticket().unwrap();
+        assert_ne!(old, fresh);
+        let got = c.receive(
+            old,
+            reply("前の会話への返答", "s-old"),
+            &FakeStore::default(),
+        );
+
+        assert_eq!(got, Received::Discarded);
+        assert_eq!(c.pending(), Some(Pending::Reply));
+        assert_eq!(c.messages().len(), 1);
+        assert_eq!(c.session_id(), None);
+
+        // 待っていた新しい返答は受け取れる
+        let got = c.receive(fresh, reply("新しい返答", "s-new"), &FakeStore::default());
+        assert_eq!(got, Received::Reply);
+        let log: Vec<_> = c.messages().iter().map(|m| &*m.text).collect();
+        assert_eq!(log, ["新しい要望", "新しい返答"]);
+        assert_eq!(c.session_id(), Some("s-new"));
+    }
+
+    #[test]
+    fn an_old_failure_does_not_put_text_back_or_show_an_error() {
+        let mut c = one_turn();
+        c.send("三").unwrap();
+        let old = c.ticket().unwrap();
+        c.clear();
+
+        let got = c.receive(
+            old,
+            Err(AskError::Failed("x".into())),
+            &FakeStore::default(),
+        );
+
+        assert_eq!(got, Received::Discarded);
+        assert_eq!(c.notice(), None);
+    }
+
+    #[test]
+    fn an_old_draft_is_not_saved_after_clearing() {
+        let mut c = one_turn();
+        c.request_draft().unwrap();
+        let old = c.ticket().unwrap();
+        c.clear();
+
+        let store = FakeStore::default();
+        let got = c.receive(old, reply("# 今回の条件: x\n", "s-2"), &store);
+
+        assert_eq!(got, Received::Discarded);
+        assert!(store.saved.borrow().is_empty());
+        assert!(!c.is_saved());
+    }
+
+    #[test]
+    fn a_reply_that_arrives_when_nothing_is_awaited_is_discarded() {
+        let mut c = one_turn();
+        let used = Ticket(0);
+        let got = c.receive(used, reply("二度目", "s-x"), &FakeStore::default());
+        assert_eq!(got, Received::Discarded);
+        assert_eq!(c.messages().len(), 2);
+        assert_eq!(c.session_id(), Some("s-1"));
     }
 }

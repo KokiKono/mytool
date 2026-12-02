@@ -6,10 +6,10 @@ use gpui::{
 };
 use mytool::asker::{Asker, OnThread};
 use mytool::composer::Composer;
+use mytool::demo;
 use mytool::resident::{self, Shell};
 use mytool::resident_demo::ResidentDemo;
 use mytool::root::Root;
-use mytool::{demo, text_area};
 use request::claude::ClaudeCli;
 use request::store::{self, RequestStore};
 
@@ -46,7 +46,7 @@ fn main() {
     let store = Box::new(RequestStore::new(&data_dir));
 
     Application::new().run(move |cx: &mut App| {
-        text_area::bind_keys(cx);
+        mytool::composer::bind_keys(cx);
         // 通常の起動は Dock に出さず、メニューバーとショートカットから要望入力画面を出す
         if foreground {
             let shell = Shell {

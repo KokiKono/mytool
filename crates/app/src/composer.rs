@@ -7,22 +7,37 @@ use std::time::{Duration, Instant};
 
 use chat_view::Line;
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Focusable, IntoElement, Render,
-    ScrollHandle, SharedString, Task, Window, div, linear_color_stop, linear_gradient, point,
-    prelude::*, px, rgb, rgba,
+    AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Focusable, IntoElement, KeyBinding,
+    Render, ScrollHandle, SharedString, Task, Window, actions, div, linear_color_stop,
+    linear_gradient, point, prelude::*, px, rgb, rgba,
 };
 use request::place::{FileOpener, OpenCommand, Place};
 use request::{
-    Ask, AskError, Conversation, Notice, Received, Reply, Role, restore_input, store::Store,
+    Ask, AskError, Conversation, Notice, Received, Reply, Role, Ticket, restore_input, store::Store,
 };
 
 use crate::asker::Asker;
 use crate::text_area::{self, TextArea};
 
+actions!(composer, [NewRequest, CancelNewRequest]);
+
+const CONTEXT: &str = "Composer";
+
+/// 要望入力画面のキー。入力欄のキーもここでまとめて割り当てる
+pub fn bind_keys(cx: &mut App) {
+    text_area::bind_keys(cx);
+    cx.bind_keys([
+        KeyBinding::new("cmd-n", NewRequest, Some(CONTEXT)),
+        KeyBinding::new("escape", CancelNewRequest, Some(CONTEXT)),
+    ]);
+}
+
 /// 起動時に自動で流す操作。スクリーンショット用の画面の状態を作るために使う。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
     Send(String),
+    /// 送らずに入力欄へ書く。書きかけの文がある状態を作る
+    Type(String),
     Draft,
     /// 次の操作まで間を置く。動画で動きを追えるようにするために使う
     Wait(Duration),
@@ -30,6 +45,18 @@ pub enum Step {
     ScrollToTop,
     /// 「新しい発言」の札を押したときと同じく、一覧を最後まで送る
     JumpToLatest,
+    /// 見出しの「新しい要望」を押す（⌘N と同じ）
+    NewRequest,
+    /// 確かめる表示で「片付ける」を押す
+    ConfirmNewRequest,
+}
+
+/// 次に描くときにフォーカスを移す先。台本やクリックの処理にはウィンドウが無いので、描くときに移す
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MoveFocus {
+    Input,
+    /// 確かめる表示を出しているあいだは、打った文字が裏の入力欄に入らないよう画面そのものに置く
+    Dialog,
 }
 
 /// 会話の背景色。一覧の上端のぼかしもこの色から透明へ変える
@@ -61,6 +88,9 @@ pub struct Composer {
     /// 返答待ちのあいだ、経過秒数を描き直すために 1 秒ごとに起こす
     _ticker: Option<Task<()>>,
     _pause: Option<Task<()>>,
+    /// 片付ける前に確かめる表示を出している
+    confirming: bool,
+    move_focus: Option<MoveFocus>,
 }
 
 impl Composer {
@@ -81,7 +111,60 @@ impl Composer {
             _task: None,
             _ticker: None,
             _pause: None,
+            confirming: false,
+            move_focus: None,
         }
+    }
+
+    /// 片付ける前に確かめる表示を出しているか
+    pub fn is_confirming_new_request(&self) -> bool {
+        self.confirming
+    }
+
+    /// 「新しい要望」。まだ条件書にしていない会話があれば、片付ける前に画面の中で確かめる
+    pub fn new_request(&mut self, cx: &mut Context<Self>) {
+        if self.confirming {
+            return;
+        }
+        if self.conversation.needs_confirm_to_clear() {
+            self.confirming = true;
+            self.move_focus = Some(MoveFocus::Dialog);
+            cx.notify();
+        } else {
+            self.clear(cx);
+        }
+    }
+
+    /// 確かめる表示で「片付ける」
+    pub fn confirm_new_request(&mut self, cx: &mut Context<Self>) {
+        if self.confirming {
+            self.clear(cx);
+        }
+    }
+
+    /// 確かめる表示で「戻る」。会話はそのまま、入力欄に戻る
+    pub fn cancel_new_request(&mut self, cx: &mut Context<Self>) {
+        if self.confirming {
+            self.confirming = false;
+            self.move_focus = Some(MoveFocus::Input);
+            cx.notify();
+        }
+    }
+
+    /// 会話・書きかけの文・知らせを消し、入力欄にフォーカスを戻す。
+    /// 待っている返答は札が合わなくなるので、後で届いても捨てられる
+    fn clear(&mut self, cx: &mut Context<Self>) {
+        self.conversation.clear();
+        self.input
+            .update(cx, |input, cx| input.set_text(String::new(), cx));
+        self.open_error = None;
+        self.unread = false;
+        self.waiting_since = None;
+        self._ticker = None;
+        self.confirming = false;
+        self.log.set_offset(point(px(0.), px(0.)));
+        self.move_focus = Some(MoveFocus::Input);
+        cx.notify();
     }
 
     /// 保存したファイルを開く操作を差し替える。テストで偽物を使うために出す
@@ -216,6 +299,9 @@ impl Composer {
                 self.send(cx);
             }
             Some(Step::Draft) => self.draft(cx),
+            Some(Step::Type(text)) => {
+                self.input.update(cx, |input, cx| input.set_text(text, cx));
+            }
             Some(Step::Wait(duration)) => {
                 self._pause = Some(cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(duration).await;
@@ -231,6 +317,8 @@ impl Composer {
                 cx.notify();
             }
             Some(Step::JumpToLatest) => self.jump_to_latest(cx),
+            Some(Step::NewRequest) => self.new_request(cx),
+            Some(Step::ConfirmNewRequest) => self.confirm_new_request(cx),
             None => return,
         }
         self.next_step(cx);
@@ -255,10 +343,14 @@ impl Composer {
     }
 
     fn ask(&mut self, ask: Ask, cx: &mut Context<Self>) {
+        let ticket = self
+            .conversation
+            .ticket()
+            .expect("問い合わせを作った直後は返答を待っている");
         let reply = self.asker.ask(ask);
         self._task = Some(cx.spawn(async move |this, cx| {
             let result = reply.await;
-            let _ = this.update(cx, |this, cx| this.receive(result, cx));
+            let _ = this.update(cx, |this, cx| this.receive(ticket, result, cx));
         }));
         self.waiting_since = Some(cx.background_executor().now());
         self._ticker = Some(cx.spawn(async move |this, cx| {
@@ -273,8 +365,13 @@ impl Composer {
         self.jump_to_latest(cx);
     }
 
-    fn receive(&mut self, result: Result<Reply, AskError>, cx: &mut Context<Self>) {
-        if let Received::Failed { restore } = self.conversation.receive(result, &*self.store) {
+    fn receive(&mut self, ticket: Ticket, result: Result<Reply, AskError>, cx: &mut Context<Self>) {
+        let received = self.conversation.receive(ticket, result, &*self.store);
+        if received == Received::Discarded {
+            // 片付ける前の会話への返答。新しい会話の表示には何も足さない
+            return;
+        }
+        if let Received::Failed { restore } = received {
             if let Some(sent) = restore {
                 self.input.update(cx, |input, cx| {
                     let text = restore_input(sent, input.text());
@@ -297,6 +394,108 @@ impl Composer {
 
     fn on_send(&mut self, _: &text_area::Send, _: &mut Window, cx: &mut Context<Self>) {
         self.send(cx);
+    }
+
+    fn on_new_request(&mut self, _: &NewRequest, _: &mut Window, cx: &mut Context<Self>) {
+        self.new_request(cx);
+    }
+
+    fn on_cancel_new_request(
+        &mut self,
+        _: &CancelNewRequest,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_new_request(cx);
+    }
+
+    /// 片付ける前に確かめる表示。画面全体を暗くして上に重ね、裏の操作を押せないようにする
+    fn render_confirm(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("confirm-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .bg(rgba(0x000000b3))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .id("confirm")
+                    .debug_selector(|| "confirm".into())
+                    .w(px(440.))
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(0x4a4a4a))
+                    .bg(rgb(0x262626))
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .text_color(rgb(0xffffff))
+                            .child("この会話を片付けて、新しい要望を始めますか？"),
+                    )
+                    .child(div().text_color(rgb(0xc8c8c8)).child(
+                        "まだ条件書にしていません。片付けると、ここまでの会話と書きかけの文は消え、元に戻せません。",
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(rgb(0x8a8a8a))
+                                    .child("esc で戻る"),
+                            )
+                            .child(Self::button(
+                                "confirm-cancel",
+                                "戻る",
+                                true,
+                                false,
+                                cx,
+                                Self::cancel_new_request,
+                            ))
+                            .child(Self::danger_button(
+                                "confirm-clear",
+                                "片付ける",
+                                cx,
+                                Self::confirm_new_request,
+                            )),
+                    ),
+            )
+    }
+
+    /// 取り消せない操作のボタン。赤くして、ほかのボタンと見分けられるようにする
+    fn danger_button(
+        id: &'static str,
+        label: &'static str,
+        cx: &mut Context<Self>,
+        on_click: fn(&mut Self, &mut Context<Self>),
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .debug_selector(move || id.into())
+            .flex_none()
+            .whitespace_nowrap()
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .bg(rgb(0xb3403f))
+            .text_color(rgb(0xffffff))
+            .cursor_pointer()
+            .child(label)
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| on_click(this, cx)))
+            .into_any_element()
     }
 
     /// AI の返答は箇条書きを字下げして並べる。利用者の発言は書いたとおりに出す
@@ -537,7 +736,12 @@ impl Composer {
 }
 
 impl Render for Composer {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        match self.move_focus.take() {
+            Some(MoveFocus::Input) => self.focus_input(window, cx),
+            Some(MoveFocus::Dialog) => window.focus(&self.focus_handle),
+            None => {}
+        }
         let pending = self.conversation.pending();
         // 札を出したあと、利用者が自分で最後まで送ったら札を下げる
         if self.unread && self.is_following() {
@@ -591,6 +795,7 @@ impl Render for Composer {
         let empty = self.conversation.messages().is_empty() && pending.is_none();
 
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -599,18 +804,53 @@ impl Render for Composer {
             .font_family("Menlo")
             .text_size(px(13.))
             .line_height(px(LINE_HEIGHT))
+            .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_send))
+            .on_action(cx.listener(Self::on_new_request))
+            .when(self.confirming, |root| {
+                root.on_action(cx.listener(Self::on_cancel_new_request))
+            })
             .child(
                 div()
                     .debug_selector(|| "header".into())
                     .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
                     .px_4()
-                    .py_2()
+                    .py_1()
                     .border_b_1()
                     .border_color(rgb(0x333333))
-                    .text_color(rgb(0xb0b0b0))
-                    .child("要望を条件書にする"),
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(rgb(0xb0b0b0))
+                            .child("要望を条件書にする"),
+                    )
+                    .child(
+                        div()
+                            .id("new-request")
+                            .debug_selector(|| "new-request".into())
+                            .flex_none()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .whitespace_nowrap()
+                            .px_2()
+                            .py(px(2.))
+                            .rounded_md()
+                            .bg(rgb(0x2e2e2e))
+                            .hover(|s| s.bg(rgb(0x3a3a3a)))
+                            .cursor_pointer()
+                            .child(div().text_color(rgb(0xe6e6e6)).child("新しい要望"))
+                            .child(div().text_xs().text_color(rgb(0x8a8a8a)).child("⌘N"))
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.new_request(cx)),
+                            ),
+                    ),
             )
             .child(self.render_log(empty, messages, waiting, unread))
             .children(
@@ -666,6 +906,7 @@ impl Render for Composer {
                             )),
                     ),
             )
+            .when(self.confirming, |root| root.child(self.render_confirm(cx)))
     }
 }
 

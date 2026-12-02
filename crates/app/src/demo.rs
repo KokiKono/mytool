@@ -99,6 +99,11 @@ const AI_4: &str = "了解です。今回の受け入れ基準をまとめ直し
 const USER_5: &str = "それでお願いします。";
 const AI_5: &str = "はい。下の「条件書にする」を押してください。";
 
+/// 「新しい要望」を押す前に、入力欄に書きかけておく文
+const TYPING: &str = "やっぱり話を変えて";
+/// 片付けた後に書き始める次の要望
+const NEXT_REQUEST: &str = "ランチャーで計算もしたい";
+
 /// 返答待ちの表示が動く様子を録れるだけの間
 const THINK: Duration = Duration::from_millis(2500);
 /// 返答を読んでから次を送るまでの間
@@ -150,6 +155,38 @@ pub fn scenario(name: &str) -> Option<(ScriptedAssistant, Vec<Step>)> {
                 steps,
             )
         }
+        // 「新しい要望」。条件書にしていない会話で押し、片付ける前に確かめる表示が出た状態
+        "new-request-confirm" => {
+            let mut steps = two_sends();
+            steps.push(Step::Type(TYPING.into()));
+            steps.push(Step::NewRequest);
+            (vec![Behavior::Reply(AI_1), Behavior::Reply(AI_2)], steps)
+        }
+        // 確かめる表示で「片付ける」を押した直後。会話・書きかけの文が消え、入力欄にフォーカスがある
+        "new-request-cleared" => {
+            let mut steps = two_sends();
+            steps.push(Step::Type(TYPING.into()));
+            steps.push(Step::NewRequest);
+            steps.push(Step::ConfirmNewRequest);
+            (vec![Behavior::Reply(AI_1), Behavior::Reply(AI_2)], steps)
+        }
+        // ⌘N から片付けるまでを録る台本。会話の途中で書きかけのまま ⌘N を押し、確かめてから片付ける
+        "new-request" => (
+            vec![Behavior::Reply(AI_1), Behavior::Reply(AI_2)],
+            vec![
+                Step::Send(USER_1.into()),
+                Step::Send(USER_2.into()),
+                // 録り始める前に起動を待つ分も、会話が出たままにしておく
+                Step::Wait(READ * 3),
+                Step::Type(TYPING.into()),
+                Step::Wait(READ),
+                Step::NewRequest,
+                Step::Wait(READ * 2),
+                Step::ConfirmNewRequest,
+                Step::Wait(READ),
+                Step::Type(NEXT_REQUEST.into()),
+            ],
+        ),
         // 会話が長くなって一覧がスクロールする様子を録る台本。
         // 途中で一覧を上へ戻し、そのあいだに届いた返答では位置が動かず札が出ることも見せる
         "long" => (
