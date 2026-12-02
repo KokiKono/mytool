@@ -356,6 +356,22 @@ impl LauncherView {
         row
     }
 
+    /// 行を描いたときの、左右の余白と間を含めた幅。`row_text` で切った行が窓に収まるかを確かめるのに使う
+    pub fn row_width(row: &RowText, window: &Window) -> f32 {
+        use row_metrics::*;
+        let small = window.rem_size() * SMALL_REM;
+        let (name, bold) = &row.name;
+        let mut width =
+            2. * (LIST_PADDING + ROW_PADDING) + text_width(window, name, bold, px(NAME_SIZE));
+        if let Some(folder) = &row.folder {
+            width += FOLDER_GAP + text_width(window, folder, &[], small);
+        }
+        if let Some((file, bold)) = &row.file_name {
+            width += FILE_NAME_GAP + text_width(window, file, bold, small);
+        }
+        width
+    }
+
     fn render_hit(&self, index: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let selected = self.state.selected_index() == Some(index);
         let emphasis = HighlightStyle {

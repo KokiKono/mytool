@@ -285,7 +285,13 @@ fn long_display_names_end_with_an_ellipsis_and_keep_the_file_name(cx: &mut TestA
 
     cx.simulate_input("resizer");
 
-    let row = view.update_in(cx, |v, window, _| v.row_text(0, window));
+    let (row, width, viewport) = view.update_in(cx, |v, window, _| {
+        let row = v.row_text(0, window);
+        let width = LauncherView::row_width(&row, window);
+        (row, width, f32::from(window.viewport_size().width))
+    });
+    // 切った後の行（表示名・添えたファイル名・フォルダと、余白・間）が窓の幅に収まる
+    assert!(width <= viewport, "{width} > {viewport}");
     let (name, highlights) = &row.name;
     assert!(name.ends_with('…'), "{name}");
     assert!(name.starts_with("画像をまとめて"), "{name}");

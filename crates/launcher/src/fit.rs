@@ -15,7 +15,7 @@ pub fn cut_point(
     ellipsis: f32,
     mut width_of: impl FnMut(usize) -> f32,
 ) -> Option<usize> {
-    if width_of(text.len()) <= max {
+    if text.is_empty() || width_of(text.len()) <= max {
         return None;
     }
     let ends: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
@@ -58,7 +58,8 @@ mod tests {
     #[test]
     fn leaves_text_that_fits() {
         assert_eq!(cut_point("Mail", 4.0, 1.0, width("Mail")), None);
-        assert_eq!(cut_point("", 0.0, 1.0, width("")), None);
+        // 空の名前は、使える幅が負でも切らない
+        assert_eq!(cut_point("", -5.0, 1.0, width("")), None);
     }
 
     #[test]
