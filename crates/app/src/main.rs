@@ -2,7 +2,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    App, Application, Bounds, WindowBounds, WindowKind, WindowOptions, prelude::*, px, size,
+    App, Application, Bounds, WindowBounds, WindowKind, WindowOptions, point, prelude::*, px, size,
 };
 use mytool::asker::{Asker, OnThread};
 use mytool::composer::Composer;
@@ -36,7 +36,12 @@ fn main() {
 
     Application::new().run(move |cx: &mut App| {
         text_area::bind_keys(cx);
-        let bounds = Bounds::centered(None, size(px(760.), px(640.)), cx);
+        let mut bounds = Bounds::centered(None, size(px(760.), px(640.)), cx);
+        // デモのパネルは他のアプリより上に浮くので、人の作業の上に出ないよう画面の外に置く。
+        // 全部を隠すと gpui が描画を止めて撮れなくなるが、macOS が画面の縁に端を残すので描かれ続ける
+        if !foreground {
+            bounds.origin = point(px(-100_000.), px(0.));
+        }
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
