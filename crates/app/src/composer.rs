@@ -396,7 +396,9 @@ impl Composer {
                     .debug_selector(|| "saved-dir".into())
                     .text_xs()
                     .text_color(rgb(0xb0c8b4))
-                    .whitespace_nowrap()
+                    // 幅は全角 2・半角 1 の見積もりで詰めている。画面のフォントでは見積もりとずれうるので、
+                    // 収まらなかった分は行の端で切り、右の操作に重ならないようにする
+                    .truncate()
                     .child(format!("場所: {}", place.dir)),
             )
             .when(!missing.is_empty(), |text| {

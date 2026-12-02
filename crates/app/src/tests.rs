@@ -549,9 +549,11 @@ fn saved_notice_shows_the_file_name_and_a_short_place(cx: &mut TestAppContext) {
     assert_eq!(place.dir, "~/Library/Application Support/mytool/requests");
     assert!(cx.debug_bounds("saved-file").is_some());
     assert!(cx.debug_bounds("saved-dir").is_some());
-    // 置き場所は 1 行に収まり、折り返さない
+    // 置き場所が右の操作に重ならないことは、テストの窓では文字の幅を測れない（NoopTextSystem）ので、
+    // 撮影（media/saved.png・saved-long.png）で確かめている。ここでは置き場所の行が操作より左にあることだけを見る
     let dir = cx.debug_bounds("saved-dir").unwrap();
-    assert!(f32::from(dir.size.height) < 19. * 1.5, "{dir:?}");
+    let reveal = cx.debug_bounds("reveal").unwrap();
+    assert!(dir.right() <= reveal.left(), "{dir:?} {reveal:?}");
 }
 
 #[gpui::test]
