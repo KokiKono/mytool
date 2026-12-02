@@ -1,9 +1,10 @@
 //! 機能要望を AI と練り込んで条件書にする画面のうち、GPUI に依存しない部分。
 //! 会話の状態遷移（[`Conversation`]）、`claude` CLI の呼び出しと出力のパース（[`claude`]）、
-//! 条件書の保存（[`store`]）を持つ。
+//! 条件書の保存（[`store`]）、会話の見せ方（[`display`]）を持つ。
 
 pub mod claude;
 mod conversation;
+pub mod display;
 pub mod prompt;
 pub mod store;
 
