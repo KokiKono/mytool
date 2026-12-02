@@ -1,10 +1,10 @@
-//! 会話の一覧の見せ方のうち、GPUI に依存しない部分。
+//! 要望入力画面の会話の一覧の見せ方のうち、GPUI に依存しない部分。
 //! AI の返答の箇条書きの解釈（[`lines`]）、返答待ちの文言（[`waiting_label`]）、
 //! 新しい発言で一覧を最後まで送るかの判定（[`is_following`]）を持つ。
 
 use std::time::Duration;
 
-use crate::Pending;
+use request::Pending;
 
 /// 返答の 1 行をどう並べるか。
 #[derive(Clone, Debug, PartialEq, Eq)]

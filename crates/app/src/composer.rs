@@ -4,12 +4,12 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use chat_view::Line;
 use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Focusable, IntoElement, Render,
     ScrollHandle, SharedString, Task, Window, div, linear_color_stop, linear_gradient, point,
     prelude::*, px, rgb, rgba,
 };
-use request::display::{self, Line};
 use request::{
     Ask, AskError, Conversation, Notice, Received, Reply, Role, restore_input, store::Store,
 };
@@ -89,7 +89,7 @@ impl Composer {
             .background_executor()
             .now()
             .saturating_duration_since(since);
-        Some(display::waiting_label(pending, elapsed))
+        Some(chat_view::waiting_label(pending, elapsed))
     }
 
     /// 一覧の上端をぼかすか。上へはみ出してスクロールした分があるときだけぼかす
@@ -107,7 +107,7 @@ impl Composer {
 
     /// 今、一覧の最後のあたりを見ているか。最後に描いたときの位置で判断する
     fn is_following(&self) -> bool {
-        display::is_following(
+        chat_view::is_following(
             -f32::from(self.log.offset().y),
             f32::from(self.log.max_offset().height),
         )
@@ -241,7 +241,7 @@ impl Composer {
         div()
             .flex()
             .flex_col()
-            .children(display::lines(text).into_iter().map(|line| {
+            .children(chat_view::lines(text).into_iter().map(|line| {
                 match line {
                     Line::Blank => div().h(px(LINE_HEIGHT)),
                     Line::Text(text) => div().child(text.to_string()),
