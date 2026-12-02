@@ -49,7 +49,8 @@ impl Trash for SystemTrash {
 }
 
 /// `trashed` を `original` へ名前を変えて戻す。`original` が既にあれば上書きしない。
-/// ゴミ箱と条件書の置き場は同じディスクにあるので、名前の変更で移せる
+/// macOS はファイルのある volume のゴミ箱へ移すので、戻す先も同じ volume になり、名前の変更で移せる。
+/// 置き場の volume を外した後などで volume をまたぐときは、`fs::rename` が失敗し、戻せなかったと知らせる
 fn restore_by_rename(trashed: &Path, original: &Path) -> io::Result<()> {
     if original.symlink_metadata().is_ok() {
         return Err(io::Error::new(

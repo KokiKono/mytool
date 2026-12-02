@@ -53,7 +53,7 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-n", SelectNext, Some(CONTEXT)),
         KeyBinding::new("enter", OpenSelected, Some(CONTEXT)),
         KeyBinding::new("cmd-enter", RevealSelected, Some(CONTEXT)),
-        // クリップボード履歴の行を消すキーとそろえる
+        // 一覧の行を消すキー。Finder の「ゴミ箱に入れる」と同じ ⌘⌫ にする
         KeyBinding::new("cmd-backspace", TrashSelected, Some(CONTEXT)),
         KeyBinding::new("cmd-z", UndoTrash, Some(CONTEXT)),
     ]);
