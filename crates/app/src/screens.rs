@@ -30,7 +30,7 @@ use crate::launcher_demo::{FakeApps, FakeOpener};
 use crate::resident::{Screens, Shell};
 use crate::resident_demo::ResidentDemo;
 use crate::root::Root;
-use crate::{clipboard_demo, demo, launcher, launcher_demo, resident};
+use crate::{clipboard_demo, demo, launcher, launcher_demo, resident, saved_list_demo};
 
 /// 画面が「用が済んだ」「閉じたい」を常駐の側へ知らせる。画面は自分のウィンドウを閉じず、どうするかは受け取った側が決める。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -293,6 +293,7 @@ fn demo_composer(name: &str, data_dir: &std::path::Path, cx: &mut App) -> gpui::
         let mut composer = Composer::new(Rc::new(assistant), store, cx);
         // 置き場所の表記も作り物のホームを基準にする
         composer.set_home(demo::home());
+        composer.set_library(saved_list_demo::library(name, data_dir, SystemTime::now()));
         composer.run_script(steps, cx);
         composer
     })
@@ -309,6 +310,8 @@ fn run_resident(screen: Option<&str>) {
     let data_dir = store::data_dir();
     let asker: Rc<dyn Asker> = Rc::new(OnThread(Arc::new(ClaudeCli::new(data_dir.join("claude")))));
     let store = Box::new(RequestStore::new(&data_dir));
+    // 「保存した条件書」の一覧は、条件書の保存先と同じ置き場を読む
+    let library = Rc::new(RequestStore::new(&data_dir));
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let apps: Rc<dyn AppSource> = Rc::new(DirSource::standard(home.as_deref()));
 
@@ -318,7 +321,11 @@ fn run_resident(screen: Option<&str>) {
         clipboard::bind_keys(cx);
         let now: Clock = Rc::new(SystemTime::now);
         let screens = Screens {
-            compose: cx.new(|cx| Composer::new(asker, store, cx)),
+            compose: cx.new(|cx| {
+                let mut composer = Composer::new(asker, store, cx);
+                composer.set_library(library);
+                composer
+            }),
             clipboard: cx.new(|cx| {
                 // ピン留めだけを mytool のデータの置き場の下に保存する。履歴は保存しない
                 let mut screen = ClipboardScreen::with_pins(

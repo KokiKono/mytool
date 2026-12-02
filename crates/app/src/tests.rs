@@ -490,9 +490,9 @@ fn waiting_shows_elapsed_seconds_at_the_end_of_the_log(cx: &mut TestAppContext) 
 
 /// 開く操作を覚えておく偽物。`fail` なら失敗を返す
 #[derive(Default)]
-struct FakeOpener {
-    calls: RefCell<Vec<(&'static str, PathBuf)>>,
-    fail: bool,
+pub(crate) struct FakeOpener {
+    pub(crate) calls: RefCell<Vec<(&'static str, PathBuf)>>,
+    pub(crate) fail: bool,
 }
 
 impl FileOpener for FakeOpener {
