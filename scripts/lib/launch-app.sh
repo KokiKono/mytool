@@ -1,8 +1,7 @@
 # shellcheck shell=bash
-# screenshot.sh と record.sh が source する。
 
-# mytool を起動して wait_sec 秒待ち、本体のウィンドウを探す。
-# window_id と window_rect（x,y,w,h）を決める。終了時に mytool を止める
+# 呼び出し元に pid・window_id・window_rect（x,y,w,h）を残す。mytool は呼び出し元の EXIT の trap で止めるので、
+# 呼び出し元で EXIT の trap を張ると上書きされて mytool が残る
 launch_app() { # <wait_sec>
   local repo
   repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"

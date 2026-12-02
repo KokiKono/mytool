@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 # HOOTL の 1 回分を、対話なしで起動する。終わるまで人は触らない。
-#   scripts/hootl.sh [条件書] [分岐元]           新しい回を始める
+#   scripts/hootl.sh [条件書] [分岐元]           新しい回を始める（省くと CONDITIONS.md と HEAD）
 #   scripts/hootl.sh resume <runs/の回> <指示>   終わった回に指示を渡して、同じ会話の続きで直させる
-# 条件書を省くと今の HEAD にある CONDITIONS.md を、分岐元を省くと HEAD を使う。
-# 回ごとの worktree（../<repo>.hootl-<日時>-<条件書の名前>、ブランチ hootl/<同じ>）を作ってそこで走らせる。
-# 記録は runs/<同じ>/ に残る（gitignore 済み。worktree を消しても残る）。会話のログは log.jsonl。
-# 条件書は回ごとの記録に写して渡すので、並べて走らせても互いの条件書がぶつからない。
+# 作業場所の worktree（../<repo>.hootl-<回>）は PR にしたら消してよい。判断の記録・撮ったもの・
+# 会話のログ（log.jsonl）は runs/<回>/ に残る（gitignore 済み）。
+# 条件書は runs/<回>/ に写して渡すので、並べて走らせても互いの条件書がぶつからない。
 #
 # 初回だけ、HOOTL 専用の claude の設定ディレクトリにログインしておく:
 #   CLAUDE_CONFIG_DIR=~/.config/mytool/claude claude auth login
@@ -30,9 +29,8 @@ if ! command -v cargo >/dev/null 2>&1; then
   done
 fi
 
-# claude を対話なしで走らせる。会話の ID を決めて渡し、resume で同じ会話の続きを始められるようにする
 # 対話なしなので、質問や権限の確認では止まらない（AskUserQuestion は設定で禁じ、auto モードは確認せず拒否する）
-# 回の状態（work・base・session_id・limit_sec・verify_per_round）は hootl.env だけに置き、ここで読む
+# resume は別のプロセスから起動するので、回の状態は起動時に書いた hootl.env から読む
 run_claude() { # <回の記録> <会話の扱い（--session-id か --resume）> <指示文>
   local run_dir="$1" work base session_id limit_sec verify_per_round done_runs
   # shellcheck source=/dev/null
@@ -56,11 +54,10 @@ run_claude() { # <回の記録> <会話の扱い（--session-id か --resume）>
     --strict-mcp-config \
     --settings "$run_dir/harness/hootl-settings.json" \
     --output-format stream-json --verbose >>"$run_dir/log.jsonl" || true
-  # 落ちた・利用上限に来たなど、Stop hook を通らずに終わったときも知らせる
+  # ふだんは Stop hook（stop-gate.sh）が知らせる。落ちた・利用上限に来たなど、hook を通らずに終わったときはここで知らせる
   if [[ ! -f "$run_dir/.notified" ]]; then
     osascript -e "display notification \"止まった（Stop hook を通らずに）: $(basename "$run_dir")\" with title \"mytool HOOTL\"" >/dev/null 2>&1 || true
   fi
-  # 起動した側（人や監督役のセッション）が結果をすぐ読めるよう、最後の返答と記録の場所を出す
   jq -r 'select(.type == "result") | .result' "$run_dir/log.jsonl" | tail -n 1
   for f in GIVEUP.md REPORT.md AUDIT.md; do
     [[ -f "$run_dir/$f" ]] && echo "hootl: $run_dir/$f"
@@ -71,7 +68,7 @@ run_claude() { # <回の記録> <会話の扱い（--session-id か --resume）>
 if [[ "${1:-}" == resume ]]; then
   run_dir="$(cd "${2:?runs/ の回を指定する}" && pwd)"
   note="${3:?渡す指示を書く}"
-  # 直した後にもう一度監査させる。前回の諦めの記録は残しておく
+  # Stop hook は AUDIT.md があれば監査済み、GIVEUP.md があれば諦めたとみなして終わらせるので、直す前に外す
   rm -f "$run_dir/AUDIT.md"
   [[ -f "$run_dir/GIVEUP.md" ]] && mv "$run_dir/GIVEUP.md" "$run_dir/GIVEUP-$(date +%H%M%S).md"
   run_claude "$run_dir" --resume "前の作業への指示が届いた。指示に沿って直し、REPORT.md を更新し、auditor をもう一度前面で起動してから終わること。
@@ -88,7 +85,7 @@ base="$(git rev-parse "${2:-HEAD}^{commit}")" || die "分岐元 ${2:-HEAD} が�
 for cmd in cargo gitleaks jq git claude caffeinate uuidgen; do
   command -v "$cmd" >/dev/null 2>&1 || die "$cmd が見つからない"
 done
-# HEAD から作るときだけ、手元の変更が worktree に入らずに消えないよう止める
+# HEAD から作ると、未コミットの変更は worktree に入らないまま始まる。分岐元を指定したときは HEAD と関係ないので見ない
 if [[ -z "${2:-}" ]]; then
   [[ -z "$(git status --porcelain)" ]] ||
     die "未コミットの変更がある。worktree は HEAD から作るので、コミットしてから起動する"
@@ -117,7 +114,6 @@ mkdir -p "$run_dir/harness"
 cp "$conditions" "$run_dir/CONDITIONS.md"
 # hook と設定は開始時点の写しを使う。作業場所や普段のチェックアウトを書き換えても終わり方は変わらない
 cp scripts/hooks/stop-gate.sh .claude/hootl-settings.json "$run_dir/harness/"
-# resume が同じ場所・同じ会話・同じ上限で続けられるように残す
 declare -p work base session_id limit_sec verify_per_round >"$run_dir/hootl.env"
 
 # 専用の設定ディレクトリでは初回の案内と信頼の確認が出て止まるので、済ませた扱いにしておく
