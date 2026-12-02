@@ -340,6 +340,39 @@ pub fn scenario(name: &str) -> Option<Vec<Step>> {
             Step::Wait(Duration::from_millis(500)),
             Step::Enter,
         ],
+        // アプリ 9 件とファイル 2 件が一致した状態。アプリは上位 5 件だけを出し、残り 4 件を「ほかのアプリ 4 件」の行にまとめる。
+        // ファイルが届くまで待ってから撮る
+        "files-folded" => vec![Step::Type("co"), Step::Wait(Duration::from_millis(1500))],
+        // 「files-folded」から ↓ で「ほかのアプリ」の行を選び、→ で開いた状態。アプリ 9 件が全部並び、まとめていた 1 件目を選んでいる
+        "files-expanded" => vec![
+            Step::Type("co"),
+            Step::Wait(Duration::from_millis(1500)),
+            Step::Down,
+            Step::Down,
+            Step::Down,
+            Step::Down,
+            Step::Down,
+            Step::Right,
+        ],
+        // 「ほかのアプリ」の行を選んで Enter で開く流れ（動画用）。録画は起動の 2 秒後に始まるので、最初に待つ
+        "files-expand" => vec![
+            Step::Wait(Duration::from_millis(3000)),
+            Step::Type("co"),
+            Step::Wait(Duration::from_millis(1500)),
+            Step::Down,
+            Step::Down,
+            Step::Down,
+            Step::Down,
+            Step::Down,
+            Step::Wait(Duration::from_millis(800)),
+            Step::Enter,
+            Step::Wait(Duration::from_millis(800)),
+            Step::Down,
+            Step::Down,
+            Step::Down,
+            Step::Down,
+            Step::Down,
+        ],
         // ファイルを選んで ⌘Enter で Finder に表示する流れ（動画用）
         "files-reveal" => vec![
             Step::Wait(Duration::from_millis(3000)),

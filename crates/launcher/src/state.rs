@@ -1,7 +1,10 @@
 //! 検索語・候補・選択位置の状態。
 //!
 //! 行は上から、計算式の答えの行（[`Launcher::calc`]。あれば 1 行）、アプリの候補（[`Launcher::hits`]）、
-//! ファイルの候補（[`Launcher::file_hits`]）の順に並ぶ。選択位置（[`Launcher::selected_index`]）はこの並び全体で数える
+//! ファイルの候補（[`Launcher::file_hits`]）の順に並ぶ。選択位置（[`Launcher::selected_index`]）はこの並び全体で数える。
+//!
+//! ファイルの候補があるときは、アプリの候補を上位 [`FOLDED_APPS_SHOWN`] 件だけ行にし、残りを「ほかのアプリ N 件」の 1 行
+//! （[`Selected::MoreApps`]）にまとめる。アプリが多くても、窓をスクロールせずにファイルの上位まで見えるようにするため
 
 use std::cmp::Reverse;
 use std::io;
@@ -17,6 +20,9 @@ use crate::usage::Usage;
 
 /// 何も打っていないときに「よく使う」として上に出す数の上限
 pub const FREQUENT_LIMIT: usize = 5;
+
+/// ファイルの候補があるときに、まとめずに出すアプリの候補の数
+pub const FOLDED_APPS_SHOWN: usize = 5;
 
 /// 打った文字が、アプリのどちらの名前に一致したか。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +49,8 @@ pub enum Selected<'a> {
     Calc(&'a CalcRow),
     App(&'a AppEntry),
     File(&'a FileHit),
+    /// アプリの候補の残りをまとめた「ほかのアプリ N 件」の行。中身はまとめたアプリの数
+    MoreApps(usize),
 }
 
 pub struct Launcher {
@@ -60,6 +68,11 @@ pub struct Launcher {
     now: SystemTime,
     /// ファイルも探すときだけ `Some`（[`Self::enable_files`]）
     files: Option<FileLookup>,
+    /// 「ほかのアプリ N 件」の行を開いて、アプリの候補を全部出している。打ち直すと閉じる
+    apps_expanded: bool,
+    /// ファイルが 0 件になっても、アプリをまとめたままにする。「ほかのアプリ」の行を選んでいる間に結果が届いたときに立てる。
+    /// 打ち直すと下ろす
+    keep_folded: bool,
 }
 
 impl Launcher {
@@ -81,6 +94,8 @@ impl Launcher {
             usage,
             now,
             files: None,
+            apps_expanded: false,
+            keep_folded: false,
         };
         this.refresh();
         this
@@ -152,11 +167,23 @@ impl Launcher {
             Some(Selected::File(f)) => Some(f.path.clone()),
             _ => None,
         };
+        let selected_hit = self.selected_hit();
+        let on_more_apps = matches!(self.selected_row(), Some(Selected::MoreApps(_)));
         let Some(files) = self.files.as_mut() else {
             return false;
         };
         if !files.deliver(query, result) {
             return false;
+        }
+        // 届いたファイルでアプリをまとめると、選んでいたアプリが「ほかのアプリ」の中に隠れることがある。
+        // アプリを順に見ている途中なので、まとめずに全部出したままにして、選んでいる行を見えるままにする
+        if selected_hit.is_some_and(|hit| hit >= self.shown_hit_count()) {
+            self.apps_expanded = true;
+        }
+        // 「ほかのアプリ」の行を選んでいる間にファイルが 0 件で届いても、まとめを解かない。解くと同じ位置にアプリが来て、
+        // 届いた瞬間の Enter で、選んでいなかったアプリを開いてしまう
+        if on_more_apps {
+            self.keep_folded = true;
         }
         if let Some(path) = selected_file {
             let first = self.row_of_file(0);
@@ -187,7 +214,55 @@ impl Launcher {
 
     /// ファイルの候補の `file` 番目が、行全体の何番目か
     pub fn row_of_file(&self, file: usize) -> usize {
-        usize::from(self.calc.is_some()) + self.hits.len() + file
+        usize::from(self.calc.is_some())
+            + self.shown_hit_count()
+            + usize::from(self.folded_count() > 0)
+            + file
+    }
+
+    /// アプリの候補のうち、1 件ずつ行にして出す数。[`Self::hits`] の先頭からこの数だけを出す
+    pub fn shown_hit_count(&self) -> usize {
+        if self.folds_apps() {
+            FOLDED_APPS_SHOWN
+        } else {
+            self.hits.len()
+        }
+    }
+
+    /// 「ほかのアプリ N 件」の行にまとめているアプリの数。まとめていなければ 0
+    pub fn folded_count(&self) -> usize {
+        self.hits.len() - self.shown_hit_count()
+    }
+
+    /// 「ほかのアプリ N 件」の行が、行全体の何番目か。まとめていなければ `None`
+    pub fn row_of_more_apps(&self) -> Option<usize> {
+        (self.folded_count() > 0).then(|| self.row_of_hit(self.shown_hit_count()))
+    }
+
+    /// 「ほかのアプリ N 件」の行を開き、アプリの候補を全部出す。まとめていなければ何もせず `false`。
+    /// 選択位置は動かさない。開いた後は、まとめていたアプリの 1 件目を選んでいることになる
+    pub fn expand_apps(&mut self) -> bool {
+        if self.folded_count() == 0 {
+            return false;
+        }
+        self.apps_expanded = true;
+        true
+    }
+
+    /// ファイルの候補が 1 件以上あり（[`Self::keep_folded`] のときは 0 件でも）、アプリの候補が [`FOLDED_APPS_SHOWN`] 件より多く、まだ開いていないとき、アプリをまとめる。
+    /// 1 件だけ余るときも同じ規則でまとめる（行の数は同じになるが、「上位 5 件」という見え方をいつも同じにする）
+    fn folds_apps(&self) -> bool {
+        !self.apps_expanded
+            && (self.keep_folded || !self.file_hits().is_empty())
+            && self.hits.len() > FOLDED_APPS_SHOWN
+    }
+
+    /// 選んでいるアプリの行が、アプリの候補の何番目か
+    fn selected_hit(&self) -> Option<usize> {
+        match self.selected_row()? {
+            Selected::App(_) => Some(self.selected - usize::from(self.calc.is_some())),
+            _ => None,
+        }
     }
 
     /// 上から並べたアプリの候補。
@@ -208,7 +283,7 @@ impl Launcher {
         self.calc_only
     }
 
-    /// 計算式の答えの行・アプリの候補・ファイルの候補を合わせた行の数
+    /// 計算式の答えの行・アプリの候補・「ほかのアプリ」の行・ファイルの候補を合わせた行の数
     pub fn row_count(&self) -> usize {
         self.row_of_file(self.file_hits().len())
     }
@@ -237,6 +312,9 @@ impl Launcher {
         if i >= first_file {
             return self.file_hits().get(i - first_file).map(Selected::File);
         }
+        if self.row_of_more_apps() == Some(i) {
+            return Some(Selected::MoreApps(self.folded_count()));
+        }
         Some(Selected::App(
             self.app(&self.hits[i - usize::from(self.calc.is_some())]),
         ))
@@ -246,7 +324,7 @@ impl Launcher {
     pub fn selected(&self) -> Option<&AppEntry> {
         match self.selected_row()? {
             Selected::App(app) => Some(app),
-            Selected::Calc(_) | Selected::File(_) => None,
+            Selected::Calc(_) | Selected::File(_) | Selected::MoreApps(_) => None,
         }
     }
 
@@ -286,6 +364,8 @@ impl Launcher {
 
     fn refresh(&mut self) {
         self.selected = 0;
+        self.apps_expanded = false;
+        self.keep_folded = false;
         let (calc, calc_only) = calc::row_for_query(&self.query);
         self.calc = calc;
         self.calc_only = calc_only;
@@ -921,5 +1001,161 @@ mod tests {
         l.set_query("x");
         assert!(l.open_selected(&opener).is_none());
         assert_eq!(opener.opened.borrow().len(), 1);
+    }
+
+    /// 「no」と打つと、名前の先頭で一致する 8 件。同じ段・同じ長さなので、名前の順（No1 … No8）に並ぶ
+    const EIGHT_APPS: [&str; 8] = ["No1", "No2", "No3", "No4", "No5", "No6", "No7", "No8"];
+
+    fn eight_apps() -> Launcher {
+        with_home(&EIGHT_APPS)
+    }
+
+    #[test]
+    fn folds_apps_beyond_five_when_files_are_found() {
+        // アプリ 8 件・ファイル 2 件。行は アプリ 5 件 →「ほかのアプリ 3 件」→ ファイル 2 件 の 8 行
+        let mut l = eight_apps();
+        type_and_deliver(
+            &mut l,
+            "no",
+            &["Documents/notes.txt", "Documents/novel.md"],
+            Instant::now(),
+        );
+        assert_eq!(l.hits().len(), 8, "まとめる前の件数はそのまま");
+        assert_eq!(l.shown_hit_count(), FOLDED_APPS_SHOWN);
+        assert_eq!(l.folded_count(), 3);
+        assert_eq!(l.row_of_more_apps(), Some(5));
+        assert_eq!(l.row_of_file(0), 6);
+        assert_eq!(l.row_count(), 8);
+
+        // ↓ を 5 回で「ほかのアプリ」の行。もう 1 回でファイルの先頭
+        for _ in 0..5 {
+            l.select_next();
+        }
+        assert_eq!(l.selected_row(), Some(Selected::MoreApps(3)));
+        assert_eq!(l.selected(), None);
+        assert_eq!(l.selected_file(), None);
+        l.select_next();
+        assert_eq!(l.selected_file().unwrap().name, file_names(&l)[0]);
+    }
+
+    #[test]
+    fn expanding_shows_every_app_and_keeps_the_cursor_on_the_first_folded_app() {
+        let mut l = eight_apps();
+        type_and_deliver(&mut l, "no", &["Documents/notes.txt"], Instant::now());
+        l.select(5);
+        assert!(l.expand_apps());
+        // 開くと 8 件全部が行になり、「ほかのアプリ」の行は無くなる。選んでいた位置には、まとめていた 1 件目（No6）が来る
+        assert_eq!(l.shown_hit_count(), 8);
+        assert_eq!(l.folded_count(), 0);
+        assert_eq!(l.row_of_more_apps(), None);
+        assert_eq!(l.selected().unwrap().name, "No6");
+        assert_eq!(l.row_of_file(0), 8);
+        assert_eq!(l.row_count(), 9);
+        // もう開いているので、2 回目は何もしない
+        assert!(!l.expand_apps());
+    }
+
+    #[test]
+    fn typing_again_folds_the_apps_again() {
+        let now = Instant::now();
+        let mut l = eight_apps();
+        type_and_deliver(&mut l, "no", &["Documents/notes.txt"], now);
+        assert!(l.expand_apps());
+        // 「no」→「no 」のように打ち直すと、まとめた行は閉じた状態に戻る（届くまでの間も、残したファイルの候補でまとめる）
+        l.set_query_at("No", now);
+        assert_eq!(l.folded_count(), 3);
+        assert_eq!(l.selected_index(), Some(0));
+    }
+
+    #[test]
+    fn does_not_fold_without_file_hits() {
+        let now = Instant::now();
+        let mut l = eight_apps();
+        // まだ引いていない（待ち時間の途中）
+        let due = l.set_query_at("no", now).unwrap();
+        assert!(l.file_hits().is_empty());
+        assert_eq!(l.folded_count(), 0);
+        assert_eq!(l.row_count(), 8);
+        // 引いたが 0 件
+        let asked = l.poll_files(due).unwrap();
+        assert!(l.deliver_files(&asked, Ok(vec![])));
+        assert_eq!(l.folded_count(), 0);
+        assert_eq!(l.row_count(), 8);
+        assert!(!l.expand_apps(), "まとめていなければ開くものも無い");
+        // ファイルを探さない（ファイルの検索を有効にしていない）
+        let mut plain = launcher(&EIGHT_APPS);
+        plain.set_query("no");
+        assert_eq!(plain.folded_count(), 0);
+    }
+
+    #[test]
+    fn does_not_fold_an_expression() {
+        // 「t1」に一致するアプリ 6 件とファイル 1 件でまとめた後、計算式「1+0」に打ち直す。
+        // 計算式ではファイルを引かず候補も消すので、答えの行の下にアプリ 6 件を全部出す
+        // 名前に「1+0」を含めて、計算式に打ち直してもアプリの候補に残るようにする
+        let names = ["T1+0", "T1+0a", "T1+0b", "T1+0c", "T1+0d", "T1+0e"];
+        let mut l = with_home(&names);
+        type_and_deliver(&mut l, "t1", &["Documents/t1.txt"], Instant::now());
+        assert_eq!(l.folded_count(), 1);
+        l.set_query("1+0");
+        assert!(l.calc().is_some());
+        assert!(l.file_hits().is_empty());
+        assert_eq!(l.hits().len(), 6);
+        assert_eq!(l.folded_count(), 0);
+        assert_eq!(l.row_count(), 1 + 6);
+    }
+
+    #[test]
+    fn five_apps_or_fewer_are_never_folded() {
+        let mut l = with_home(&["No1", "No2", "No3", "No4", "No5"]);
+        type_and_deliver(&mut l, "no", &["Documents/notes.txt"], Instant::now());
+        assert_eq!(l.folded_count(), 0);
+        assert_eq!(l.row_of_more_apps(), None);
+        assert_eq!(l.row_of_file(0), 5);
+    }
+
+    #[test]
+    fn keeps_a_selected_hidden_app_visible_when_files_arrive() {
+        // ファイルが届く前に 7 件目のアプリを選んでいた。届いてまとめると隠れるので、まとめずに全部出したままにする
+        let now = Instant::now();
+        let mut l = eight_apps();
+        let due = l.set_query_at("no", now).unwrap();
+        l.select(6);
+        let asked = l.poll_files(due).unwrap();
+        assert!(l.deliver_files(&asked, Ok(vec!["/h/Documents/notes.txt".into()])));
+        assert_eq!(l.folded_count(), 0);
+        assert_eq!(l.selected().unwrap().name, "No7");
+
+        // 上位 5 件の中を選んでいたときは、まとめても選んだアプリはそのまま見えている
+        let mut l = eight_apps();
+        let due = l.set_query_at("no", now).unwrap();
+        l.select(2);
+        let asked = l.poll_files(due).unwrap();
+        assert!(l.deliver_files(&asked, Ok(vec!["/h/Documents/notes.txt".into()])));
+        assert_eq!(l.folded_count(), 3);
+        assert_eq!(l.selected().unwrap().name, "No3");
+    }
+
+    #[test]
+    fn keeps_the_folded_row_when_no_files_arrive_while_it_is_selected() {
+        // 「no」でまとめた後「No」に打ち直す。届くまでは前のファイルが残るのでまとめたまま。「ほかのアプリ」の行を選んだところへ 0 件が届く
+        let now = Instant::now();
+        let mut l = eight_apps();
+        type_and_deliver(&mut l, "no", &["Documents/notes.txt"], now);
+        let due = l.set_query_at("No", now).unwrap();
+        l.select(5);
+        assert_eq!(l.selected_row(), Some(Selected::MoreApps(3)));
+        let asked = l.poll_files(due).unwrap();
+        assert!(l.deliver_files(&asked, Ok(vec![])));
+        // まとめを解かず、「ほかのアプリ」の行を選んだまま。届いた瞬間の Enter でアプリを開かない
+        assert!(l.file_hits().is_empty());
+        assert_eq!(l.selected_row(), Some(Selected::MoreApps(3)));
+        assert_eq!(l.selected(), None);
+        // 開けば全部出る
+        assert!(l.expand_apps());
+        assert_eq!(l.folded_count(), 0);
+        // 打ち直すと、ファイルが無いので全部出す（基準 2 のとおり）
+        l.set_query_at("no", now);
+        assert_eq!(l.folded_count(), 0);
     }
 }

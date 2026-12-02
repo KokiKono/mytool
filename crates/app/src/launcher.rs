@@ -23,7 +23,14 @@ use crate::text_area::{self, TextArea};
 
 actions!(
     launcher,
-    [SelectPrevious, SelectNext, Confirm, Reveal, Dismiss]
+    [
+        SelectPrevious,
+        SelectNext,
+        Confirm,
+        Reveal,
+        ExpandApps,
+        Dismiss
+    ]
 );
 
 const CONTEXT: &str = "Launcher";
@@ -40,6 +47,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-n", SelectNext, in_input),
         KeyBinding::new("enter", Confirm, in_input),
         KeyBinding::new("cmd-enter", Reveal, in_input),
+        // 「ほかのアプリ」の行を選んでいないときは、入力欄のカーソル移動に譲る（[`LauncherView::expand_apps`]）
+        KeyBinding::new("right", ExpandApps, in_input),
         KeyBinding::new("escape", Dismiss, Some(CONTEXT)),
     ]);
 }
@@ -69,6 +78,8 @@ pub enum Step {
     Enter,
     /// ⌘Enter
     CmdEnter,
+    /// →
+    Right,
 }
 
 /// 候補の行に出す文字と、強調するバイトの範囲。
@@ -387,6 +398,7 @@ impl LauncherView {
             Step::Up => self.select_previous(&SelectPrevious, window, cx),
             Step::Enter => self.confirm(&Confirm, window, cx),
             Step::CmdEnter => self.reveal(&Reveal, window, cx),
+            Step::Right => self.expand_apps(&ExpandApps, window, cx),
             Step::Wait(_) | Step::Type(_) => {}
         }
     }
@@ -430,6 +442,24 @@ impl LauncherView {
             return;
         }
         self.reveal_in_finder(cx);
+    }
+
+    /// → を押したとき。「ほかのアプリ」の行を選んでいれば開く。ほかの行では、入力欄のカーソルを右へ動かすのに譲る
+    fn expand_apps(&mut self, _: &ExpandApps, _: &mut Window, cx: &mut Context<Self>) {
+        if self.composing(cx) || !self.expand_selected_more(cx) {
+            cx.propagate();
+        }
+    }
+
+    /// 「ほかのアプリ」の行を選んでいれば、まとめていたアプリを全部出して `true` を返す。選んでいる位置は動かさないので、
+    /// まとめていたアプリの 1 件目を選んだ状態になる
+    pub fn expand_selected_more(&mut self, cx: &mut Context<Self>) -> bool {
+        if !matches!(self.state.selected_row(), Some(Selected::MoreApps(_))) {
+            return false;
+        }
+        self.state.expand_apps();
+        self.reveal_selected(cx);
+        true
     }
 
     /// 選んでいる行で ⌘Enter を押したときの動き。ファイルの行なら Finder で表示する。ほかの行では何もしない
@@ -477,6 +507,9 @@ impl LauncherView {
             Some(Selected::Calc(CalcRow::Problem(_))) | None => {}
             Some(Selected::App(_)) => self.open_selected(cx),
             Some(Selected::File(_)) => self.open_selected_file(cx),
+            Some(Selected::MoreApps(_)) => {
+                self.expand_selected_more(cx);
+            }
         }
     }
 
@@ -760,6 +793,59 @@ impl LauncherView {
             .into_any_element()
     }
 
+    /// アプリの候補の残りをまとめた「ほかのアプリ N 件」の行。選んでいなくても開き方が分かるよう、右に「Enter か → で全部出す」をいつも出す
+    fn render_more_apps(&self, folded: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let row_index = self.state.row_of_more_apps()?;
+        let selected = self.state.selected_index() == Some(row_index);
+        Some(
+            div()
+                .id("more-apps")
+                .debug_selector(|| "more-apps".into())
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .px_3()
+                .py_1p5()
+                .rounded_md()
+                .cursor_pointer()
+                .when(selected, |row| row.bg(rgb(0x2f4f86)))
+                .when(!selected, |row| row.hover(|s| s.bg(rgb(0x2a2a2a))))
+                // 押すと窓の側にフォーカスが移り、続けて打つことも ↑↓ もできなくなる。開いた後も続けて操作できるよう入力欄へ戻す
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.state.select(row_index);
+                    this.confirm_selected(cx);
+                    this.focus_input(window, cx);
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .text_color(if selected {
+                            rgb(0xffffff)
+                        } else {
+                            rgb(0xb0b0b0)
+                        })
+                        .child(format!("ほかのアプリ {folded} 件")),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "more-apps-hint".into())
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .text_color(if selected {
+                            rgb(0xc5d4ee)
+                        } else {
+                            rgb(0x8a8a8a)
+                        })
+                        .child("Enter か → で全部出す"),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// 何も打っていないときの、よく使うアプリと残りの見出し
     fn render_section(selector: &'static str, label: &'static str, gap_above: bool) -> AnyElement {
         Self::section(selector, label, gap_above).into_any_element()
@@ -800,6 +886,25 @@ impl LauncherView {
     pub fn shows_files_section(&self) -> bool {
         self.state.files_active()
             && (self.state.files_searching() || !self.state.file_hits().is_empty())
+    }
+
+    /// 画面の右下に出す件数。アプリは「ほかのアプリ」の行にまとめた分も数える
+    pub fn count_label(&self) -> String {
+        let count = self.state.hits().len();
+        // 「=」で始めたときはアプリを探していないので、件数の代わりにそのことを出す
+        if self.state.is_calc_only() {
+            "「=」で計算だけ".to_string()
+        } else if self.state.calc().is_some() {
+            // 答えの行は件数に入れない。何の件数かが分かるよう「アプリ」を付ける
+            format!("アプリ {count} 件")
+        } else if self.state.files_active() {
+            format!(
+                "アプリ {count} 件・ファイル {} 件",
+                self.state.file_hits().len()
+            )
+        } else {
+            format!("{count} 件")
+        }
     }
 
     /// 候補が 1 つも無いときに出す文と、その下に添えるヒント
@@ -886,32 +991,22 @@ impl LauncherView {
 
 impl Render for LauncherView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let count = self.state.hits().len();
         let calc = self.render_calc(window, cx);
         // 答えの出ない行では Enter が何もしないので、Enter の説明を出さない
         let keys = match self.state.selected_row() {
             Some(Selected::Calc(CalcRow::Answer(_))) => "↑↓ で選ぶ / Enter でコピー / Esc で閉じる",
             Some(Selected::Calc(CalcRow::Problem(_))) => "↑↓ で選ぶ / Esc で閉じる",
             Some(Selected::File(_)) => "Enter で開く / ⌘Enter で Finder に表示 / Esc で閉じる",
+            Some(Selected::MoreApps(_)) => {
+                "↑↓ で選ぶ / Enter か → で全部のアプリを出す / Esc で閉じる"
+            }
             _ => "↑↓ で選ぶ / Enter で開く / Esc で閉じる",
         };
-        // 「=」で始めたときはアプリを探していないので、件数の代わりにそのことを出す
-        let count_label = if self.state.is_calc_only() {
-            "「=」で計算だけ".to_string()
-        } else if self.state.calc().is_some() {
-            // 答えの行は件数に入れない。何の件数かが分かるよう「アプリ」を付ける
-            format!("アプリ {count} 件")
-        } else if self.state.files_active() {
-            format!(
-                "アプリ {count} 件・ファイル {} 件",
-                self.state.file_hits().len()
-            )
-        } else {
-            format!("{count} 件")
-        };
+        let count_label = self.count_label();
         let frequent = self.state.frequent_count();
-        // 見出しは行と同じ要素の中に入れる。一覧の子の数を候補の数とそろえ、scroll_to_item の番号をずらさない
-        let mut rows: Vec<AnyElement> = (0..count)
+        // 見出しは行と同じ要素の中に入れる。一覧の子の数を候補の数とそろえ、scroll_to_item の番号をずらさない。
+        // ファイルの候補があってアプリをまとめているときは、上位だけを行にし、残りは「ほかのアプリ」の 1 行にする
+        let mut rows: Vec<AnyElement> = (0..self.state.shown_hit_count())
             .map(|i| {
                 let row = self.render_hit(i, window, cx);
                 let header = match i {
@@ -930,6 +1025,7 @@ impl Render for LauncherView {
                 }
             })
             .collect();
+        rows.extend(self.render_more_apps(self.state.folded_count(), cx));
         // ファイルの見出しも、1 件目のファイルの行と同じ要素に入れる（理由は上と同じ）。まだ 1 件も無いときは見出しだけを置く
         if self.shows_files_section() {
             let gap_above = self.state.row_of_file(0) > 0;
@@ -956,6 +1052,7 @@ impl Render for LauncherView {
             .on_action(cx.listener(Self::select_next))
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::reveal))
+            .on_action(cx.listener(Self::expand_apps))
             .on_action(cx.listener(Self::dismiss))
             .size_full()
             .flex()
@@ -981,6 +1078,7 @@ impl Render for LauncherView {
             .child(
                 div()
                     .id("hits")
+                    .debug_selector(|| "hits".into())
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()

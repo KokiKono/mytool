@@ -351,3 +351,177 @@ fn without_files_enabled_there_is_no_file_section(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("section-files").is_none());
     assert!(!searching(&view, cx));
 }
+
+/// 本物の起動と同じ大きさの窓で「co」と打ち、ファイルが届くまで待つ。
+/// 「co」には作り物のアプリが 5 件より多く一致し、ファイルも 2 件（cooking-recipes.md・contract-draft.txt）一致する
+fn type_co_and_get_files(
+    cx: &mut TestAppContext,
+    opener: Rc<FakeOpener>,
+) -> (
+    Entity<LauncherView>,
+    &mut VisualTestContext,
+    Rc<ManualFiles>,
+) {
+    let index = Rc::new(ManualFiles::default());
+    let (view, cx) = open(cx, index.clone(), opener);
+    cx.simulate_resize(gpui::size(gpui::px(640.), gpui::px(440.)));
+    cx.simulate_input("co");
+    wait(cx, DEBOUNCE);
+    index.respond("co");
+    cx.run_until_parked();
+    (view, cx, index)
+}
+
+/// その要素が、候補の一覧のうちスクロールせずに見えている範囲に収まっているか
+fn in_view(cx: &mut VisualTestContext, selector: &'static str) -> bool {
+    let list = cx.debug_bounds("hits").expect("候補の一覧");
+    let Some(row) = cx.debug_bounds(selector) else {
+        return false;
+    };
+    list.top() <= row.top() && row.bottom() <= list.bottom()
+}
+
+fn selected_index(view: &Entity<LauncherView>, cx: &mut VisualTestContext) -> Option<usize> {
+    view.read_with(cx, |v, _| v.state().selected_index())
+}
+
+#[gpui::test]
+fn many_apps_are_folded_so_the_files_stay_in_view(cx: &mut TestAppContext) {
+    let (view, cx, _) = type_co_and_get_files(cx, Rc::default());
+    let (total, shown, folded) = view.read_with(cx, |v, _| {
+        let s = v.state();
+        (s.hits().len(), s.shown_hit_count(), s.folded_count())
+    });
+    assert!(total > 5, "「co」に一致するアプリが 5 件より多い: {total}");
+    assert_eq!(shown, 5);
+    assert_eq!(folded, total - 5);
+    assert_eq!(file_names(&view, cx).len(), 2);
+
+    // アプリの上位 5 件・「ほかのアプリ」の行・ファイルの見出しと 2 件が、スクロールせずに見えている
+    for selector in ["hit-4", "more-apps", "section-files", "file-0", "file-1"] {
+        assert!(in_view(cx, selector), "{selector} が見えていない");
+    }
+    // 件数は、まとめる前の数を出す
+    assert_eq!(
+        view.read_with(cx, |v, _| v.count_label()),
+        format!("アプリ {total} 件・ファイル 2 件")
+    );
+}
+
+#[gpui::test]
+fn enter_on_the_folded_row_shows_every_app(cx: &mut TestAppContext) {
+    let opener = Rc::new(FakeOpener::default());
+    let (view, cx, _) = type_co_and_get_files(cx, opener.clone());
+    let events = events(&view, cx);
+    // ↓ 5 回で「ほかのアプリ」の行（まとめた行も 1 行として数える）
+    cx.simulate_keystrokes("down down down down down");
+    assert_eq!(selected_index(&view, cx), Some(5));
+    assert!(view.read_with(cx, |v, _| matches!(
+        v.state().selected_row(),
+        Some(::launcher::Selected::MoreApps(_))
+    )));
+
+    cx.simulate_keystrokes("enter");
+    let total = app_names(&view, cx).len();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state().shown_hit_count(), total);
+        assert_eq!(v.state().row_of_more_apps(), None);
+    });
+    // 開いただけで、アプリは開かず画面も閉じない。選んでいる位置には、まとめていた 1 件目が来る
+    assert!(opener.opened().is_empty());
+    assert!(events.borrow().is_empty());
+    assert_eq!(selected_index(&view, cx), Some(5));
+    assert!(in_view(cx, "hit-5"));
+
+    // 一番下のファイルまで ↓ で進んでも、選んでいる行は見えたまま（一覧がついてスクロールする）
+    let last = view.read_with(cx, |v, _| v.state().row_count() - 1);
+    for _ in 5..last {
+        cx.simulate_keystrokes("down");
+    }
+    assert_eq!(selected_index(&view, cx), Some(last));
+    assert!(in_view(cx, "file-1"));
+}
+
+#[gpui::test]
+fn right_arrow_opens_the_folded_row_and_otherwise_moves_the_cursor(cx: &mut TestAppContext) {
+    let (view, cx, index) = type_co_and_get_files(cx, Rc::default());
+    let text = |view: &Entity<LauncherView>, cx: &mut VisualTestContext| {
+        view.read_with(cx, |v, cx| v.input().read(cx).text().to_string())
+    };
+
+    // アプリの行を選んでいるときの → は、入力欄のカーソルを右へ動かす（「co」の o の前から後ろへ動き、x は末尾に入る）
+    cx.simulate_keystrokes("left right");
+    cx.simulate_input("x");
+    assert_eq!(text(&view, cx), "cox");
+    cx.simulate_keystrokes("backspace");
+    wait(cx, DEBOUNCE);
+    index.respond("co");
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |v, _| v.state().folded_count()) > 0);
+
+    // 「ほかのアプリ」の行を選んでいるときの → は、その行を開く。入力欄のカーソルは動かさない
+    cx.simulate_keystrokes("down down down down down left right");
+    let (shown, total) = view.read_with(cx, |v, _| {
+        (v.state().shown_hit_count(), v.state().hits().len())
+    });
+    assert_eq!(shown, total);
+    // ← で c と o の間に置いたカーソルが → で動いていなければ、x はその位置に入る
+    cx.simulate_input("x");
+    assert_eq!(text(&view, cx), "cxo");
+}
+
+#[gpui::test]
+fn clicking_the_folded_row_opens_it_and_typing_again_folds_it_again(cx: &mut TestAppContext) {
+    let (view, cx, index) = type_co_and_get_files(cx, Rc::default());
+    let total = app_names(&view, cx).len();
+    let more = cx.debug_bounds("more-apps").unwrap();
+    cx.simulate_click(more.center(), gpui::Modifiers::none());
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state().shown_hit_count()),
+        total
+    );
+
+    // 押した後も入力欄で打ち続けられる。「co」→「c」→「co」と打ち直すと、まとめた行は閉じた状態に戻る
+    cx.simulate_keystrokes("backspace");
+    cx.simulate_input("o");
+    wait(cx, DEBOUNCE);
+    index.respond("co");
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |v, cx| v.input().read(cx).text().to_string()),
+        "co"
+    );
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state().shown_hit_count(), 5);
+        assert_eq!(v.state().folded_count(), total - 5);
+        assert_eq!(v.state().selected_index(), Some(0));
+    });
+}
+
+#[gpui::test]
+fn demo_scenarios_fold_and_expand_the_apps(cx: &mut TestAppContext) {
+    // 撮影に使う台本が、まとめた状態と開いた状態に届く
+    for (name, folded, selected) in [
+        ("files-folded", 4, 0),
+        ("files-expanded", 0, 5),
+        ("files-expand", 0, 10),
+    ] {
+        let index = Rc::new(FakeFiles::new(Duration::ZERO));
+        let (view, vcx) = open(cx, index, Rc::default());
+        vcx.simulate_resize(gpui::size(gpui::px(640.), gpui::px(440.)));
+        let steps = launcher_demo::scenario(name).unwrap();
+        view.update_in(vcx, |v, window, cx| v.run_script(steps, window, cx));
+        wait(vcx, Duration::from_secs(20));
+        view.read_with(vcx, |v, _| {
+            let s = v.state();
+            assert_eq!(s.query(), "co", "{name}");
+            assert_eq!(s.hits().len(), 9, "{name}");
+            assert_eq!(s.file_hits().len(), 2, "{name}");
+            assert_eq!(s.folded_count(), folded, "{name}");
+            assert_eq!(s.selected_index(), Some(selected), "{name}");
+        });
+        if name == "files-folded" {
+            assert!(in_view(vcx, "file-1"), "{name}");
+        }
+    }
+}
