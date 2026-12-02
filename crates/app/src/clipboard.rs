@@ -7,8 +7,8 @@ use clipboard_history::{
     History, NEWLINE_MARK, Observed, PREVIEW_CHARS, Pasteboard, preview, relative_time,
 };
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, HighlightStyle, IntoElement, KeyBinding, Pixels, Render, ScrollHandle, SharedString,
+    AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    HighlightStyle, IntoElement, KeyBinding, Pixels, Render, ScrollHandle, SharedString,
     StyledText, Subscription, Task, Window, actions, div, prelude::*, px, rgb,
 };
 
@@ -434,76 +434,6 @@ impl Focusable for ClipboardScreen {
         self.focus_handle.clone()
     }
 }
-
-/// デモのウィンドウが、キー入力を受けるウィンドウ（key window）にならないようにする。
-///
-/// gpui のデモのウィンドウ（`WindowKind::PopUp`）は NSPanel で、`canBecomeKeyWindow` が常に YES を返す。
-/// そのため、アプリが前面に出ていなくても、OS がこのパネルを key window にすることがある。
-/// そうなると、人がほかのアプリで打った文字が画面の外の見えないウィンドウへ吸い込まれて失われる。
-/// そこで、このウィンドウだけを、`canBecomeKeyWindow` と `canBecomeMainWindow` が NO を返す子クラスに差し替える
-#[cfg(target_os = "macos")]
-pub fn never_become_key(window: &Window) {
-    use objc2::msg_send;
-    use objc2::runtime::AnyObject;
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return;
-    };
-    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-        return;
-    };
-    // SAFETY: ns_view は gpui が持つ生きた NSView。差し替え先は今のクラスの子クラスに限り（下で確かめる）、
-    // 子クラスは ivar を足さず、メソッドを 2 つ上書きするだけなので、gpui のパネルとしての中身（ivar・dealloc）はそのまま使える
-    unsafe {
-        let view: &AnyObject = handle.ns_view.cast::<AnyObject>().as_ref();
-        let ns_window: *mut AnyObject = msg_send![view, window];
-        let Some(ns_window) = ns_window.as_ref() else {
-            return;
-        };
-        // 子クラスの親は最初に呼んだときのクラスで決まる。別のクラスのウィンドウ（GPUIWindow など）で呼ばれたら、
-        // 親子関係の無いクラスへ差し替えることになるので、差し替えない
-        let current = ns_window.class();
-        let never_key = never_key_class(current);
-        if never_key.superclass() == Some(current) {
-            AnyObject::set_class(ns_window, never_key);
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn never_key_class(
-    superclass: &'static objc2::runtime::AnyClass,
-) -> &'static objc2::runtime::AnyClass {
-    use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
-    use objc2::sel;
-    use std::sync::OnceLock;
-
-    extern "C-unwind" fn no(_: *mut AnyObject, _: Sel) -> Bool {
-        Bool::NO
-    }
-
-    static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
-    CLASS.get_or_init(|| {
-        let mut builder = ClassBuilder::new(c"MytoolNeverKeyPanel", superclass)
-            .expect("同じ名前のクラスがすでにある");
-        // SAFETY: どちらも引数なしで BOOL を返す NSWindow のメソッドで、型が合っている
-        unsafe {
-            builder.add_method(
-                sel!(canBecomeKeyWindow),
-                no as extern "C-unwind" fn(*mut AnyObject, Sel) -> Bool,
-            );
-            builder.add_method(
-                sel!(canBecomeMainWindow),
-                no as extern "C-unwind" fn(*mut AnyObject, Sel) -> Bool,
-            );
-        }
-        builder.register()
-    })
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn never_become_key(_: &Window) {}
 
 #[cfg(target_os = "macos")]
 pub fn system_pasteboard() -> Rc<dyn Pasteboard> {
