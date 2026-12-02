@@ -45,6 +45,8 @@ pub struct Launcher {
     apps: Vec<AppEntry>,
     query: String,
     calc: Option<CalcRow>,
+    /// 「=」で始めて、計算式としてだけ扱っている
+    calc_only: bool,
     hits: Vec<Hit>,
     /// 何も打っていないとき、[`Self::hits`] の先頭の何件が「よく使う」アプリか
     frequent: usize,
@@ -66,6 +68,7 @@ impl Launcher {
             apps,
             query: String::new(),
             calc: None,
+            calc_only: false,
             hits: vec![],
             frequent: 0,
             selected: 0,
@@ -122,6 +125,11 @@ impl Launcher {
     /// 一番上に出す、計算式の答えの行。検索語が計算式でなければ `None`
     pub fn calc(&self) -> Option<&CalcRow> {
         self.calc.as_ref()
+    }
+
+    /// 「=」で始めて、計算式としてだけ扱っている（アプリを探していない）か
+    pub fn is_calc_only(&self) -> bool {
+        self.calc_only
     }
 
     /// 計算式の答えの行とアプリの候補を合わせた行の数
@@ -192,6 +200,7 @@ impl Launcher {
         self.selected = 0;
         let (calc, calc_only) = calc::row_for_query(&self.query);
         self.calc = calc;
+        self.calc_only = calc_only;
         if calc_only {
             self.hits.clear();
             self.frequent = 0;
@@ -614,6 +623,7 @@ mod tests {
         assert_eq!(calc_text(&l).as_deref(), Some("= 2"));
         assert!(l.hits().is_empty());
         assert_eq!(l.row_count(), 1);
+        assert!(l.is_calc_only());
 
         l.set_query("=ma");
         assert_eq!(

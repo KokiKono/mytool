@@ -444,7 +444,7 @@ impl LauncherView {
                 "Enter でコピー",
                 rgb(0xffffff),
             ),
-            CalcRow::Problem(problem) => (problem.to_string(), "計算式", rgb(0xf2b8a0)),
+            CalcRow::Problem(problem) => (problem.to_string(), "計算できない式", rgb(0xf2b8a0)),
         };
         div()
             .id("calc")
@@ -646,9 +646,20 @@ impl Render for LauncherView {
             .calc()
             .cloned()
             .map(|row| self.render_calc(&row, cx));
-        let enter = match self.state.selected_row() {
-            Some(Selected::Calc(_)) => "Enter でコピー",
-            _ => "Enter で開く",
+        // 答えの出ない行では Enter が何もしないので、Enter の説明を出さない
+        let keys = match self.state.selected_row() {
+            Some(Selected::Calc(CalcRow::Answer(_))) => "↑↓ で選ぶ / Enter でコピー / Esc で閉じる",
+            Some(Selected::Calc(CalcRow::Problem(_))) => "↑↓ で選ぶ / Esc で閉じる",
+            _ => "↑↓ で選ぶ / Enter で開く / Esc で閉じる",
+        };
+        // 「=」で始めたときはアプリを探していないので、件数の代わりにそのことを出す
+        let count_label = if self.state.is_calc_only() {
+            "「=」で計算だけ".to_string()
+        } else if self.state.calc().is_some() {
+            // 答えの行は件数に入れない。何の件数かが分かるよう「アプリ」を付ける
+            format!("アプリ {count} 件")
+        } else {
+            format!("{count} 件")
         };
         let frequent = self.state.frequent_count();
         // 見出しは行と同じ要素の中に入れる。一覧の子の数を候補の数とそろえ、scroll_to_item の番号をずらさない
@@ -730,9 +741,10 @@ impl Render for LauncherView {
                     .child(
                         div()
                             .flex_1()
-                            .child(format!("↑↓ で選ぶ / {enter} / Esc で閉じる")),
+                            .debug_selector(|| "launcher-keys".into())
+                            .child(keys),
                     )
-                    .child(format!("{count} 件")),
+                    .child(count_label),
             )
     }
 }

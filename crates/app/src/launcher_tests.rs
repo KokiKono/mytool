@@ -402,7 +402,7 @@ fn demo_scenarios_reach_their_screens(cx: &mut TestAppContext) {
         ("frequent", "", FakeApps.apps().len(), None),
         ("frequent-filtered", "co", 0, None),
         ("calc", "(1200+34.5)*3", 0, None),
-        ("calc-apps", "10/2", 1, None),
+        ("calc-apps", "10-2", 1, None),
         ("calc-full-width", "（１２＋３）×４", 0, None),
         ("equals", "=2/3", 0, None),
         ("equals-error", "=12**3", 0, None),
@@ -624,12 +624,12 @@ fn calc_text(view: &Entity<LauncherView>, cx: &mut VisualTestContext) -> Option<
 fn an_expression_shows_the_answer_above_the_apps(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, Rc::default());
 
-    cx.simulate_input("10/2");
+    cx.simulate_input("10-2");
 
-    assert_eq!(calc_text(&view, cx).as_deref(), Some("= 5"));
+    assert_eq!(calc_text(&view, cx).as_deref(), Some("= 8"));
     assert!(shows(cx, "calc"));
     // アプリの候補は答えの行の下に今までどおり並ぶ
-    assert_eq!(shown(&view, cx), ["Interval Timer 10/2"]);
+    assert_eq!(shown(&view, cx), ["Interval Timer 10-2"]);
     let (calc, app) = (
         cx.debug_bounds("calc").unwrap(),
         cx.debug_bounds("hit-0").unwrap(),
@@ -642,7 +642,7 @@ fn an_expression_shows_the_answer_above_the_apps(cx: &mut TestAppContext) {
     );
     assert_eq!(selected(&view, cx), None);
     cx.simulate_keystrokes("down");
-    assert_eq!(selected(&view, cx).as_deref(), Some("Interval Timer 10/2"));
+    assert_eq!(selected(&view, cx).as_deref(), Some("Interval Timer 10-2"));
 }
 
 #[gpui::test]
@@ -688,7 +688,7 @@ fn equals_prefix_hides_the_apps_and_says_what_cannot_be_read(cx: &mut TestAppCon
 
     cx.simulate_input("=10");
     assert_eq!(calc_text(&view, cx).as_deref(), Some("= 10"));
-    // 「10」はアプリ「Interval Timer 10/2」にも一致するが、「=」で始めたのでアプリは出さない
+    // 「10」はアプリ「Interval Timer 10-2」にも一致するが、「=」で始めたのでアプリは出さない
     assert!(shown(&view, cx).is_empty());
     assert!(!shows(cx, "no-hits"));
 
