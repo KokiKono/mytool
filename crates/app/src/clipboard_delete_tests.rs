@@ -104,7 +104,7 @@ fn selected(screen: &Entity<ClipboardScreen>, cx: &mut VisualTestContext) -> Str
 
 /// 消した直後の案内を出しているか。描いたものでは確かめない。gpui 0.2.2 はフレームを使い回すときに
 /// debug_bounds を消さないので、一度描いた案内は消えたあとも debug_bounds に残る。描いた位置は
-/// [`the_notice_says_how_to_undo_without_showing_the_deleted_text`] で、消した直後に 1 回だけ確かめる
+/// [`the_notice_text_is_fixed_and_drawn_above_the_key_help`] で、消した直後に 1 回だけ確かめる
 fn notice_shown(screen: &Entity<ClipboardScreen>, cx: &mut VisualTestContext) -> bool {
     screen.read_with(cx, |s, _| s.showing_deleted_notice())
 }
@@ -176,7 +176,9 @@ fn the_notice_appears_and_cmd_z_puts_the_row_back_in_place(cx: &mut TestAppConte
 }
 
 #[gpui::test]
-fn the_notice_says_how_to_undo_without_showing_the_deleted_text(cx: &mut TestAppContext) {
+/// 案内の文言と、描いた位置を確かめる。描いた文字そのものは gpui のテストから読めないので、消した中身を
+/// 出さないことは、案内が中身を受け取らない定数（[`DELETED_NOTICE`]）であることで担保している
+fn the_notice_text_is_fixed_and_drawn_above_the_key_help(cx: &mut TestAppContext) {
     assert_eq!(DELETED_NOTICE, "消しました  ⌘Z で戻す");
     let clock = TestClock::at(100);
     let h = history(&[(0, "作り物のパスワード")]);
