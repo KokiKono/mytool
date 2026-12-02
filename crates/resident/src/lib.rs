@@ -1,6 +1,6 @@
-//! メニューバーに常駐し、メニューとショートカットで要望入力画面を出す・隠す部分のうち、GPUI に依存しないもの。
+//! メニューバーに常駐し、メニューとショートカットで各画面を出す・隠す部分のうち、GPUI に依存しないもの。
 //!
-//! - 「出す・隠す」の状態遷移（[`Resident`]）
+//! - 画面ごとの「出す・隠す」の状態遷移（[`Resident`]）
 //! - メニューバーのメニューとグローバルショートカットの登録（[`StatusMenu`] と [`GlobalHotkey`] の向こう）
 //! - アプリを Dock から外す・前面に出す・隠す（[`Presence`] の向こう）
 //!
@@ -11,81 +11,245 @@ pub mod macos;
 
 use std::sync::Arc;
 
+/// 常駐アプリが出し入れする画面。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Screen {
+    /// 要望を AI と練って条件書にする画面
+    Compose,
+    /// クリップボード履歴
+    Clipboard,
+    /// アプリを名前で探して開くランチャー
+    Launcher,
+}
+
+impl Screen {
+    /// メニューに並べる順。
+    pub const ALL: [Screen; 3] = [Screen::Compose, Screen::Clipboard, Screen::Launcher];
+
+    /// メニューの行の名前。
+    pub fn label(self) -> &'static str {
+        match self {
+            Screen::Compose => "要望を書く",
+            Screen::Clipboard => "クリップボード履歴",
+            Screen::Launcher => "アプリを開く",
+        }
+    }
+
+    /// 既定のショートカット。クリップボード履歴は ⌥⌘V が Finder の「項目をここに移動」と重なるので ⌃⌘V にする
+    pub fn shortcut(self) -> Shortcut {
+        match self {
+            Screen::Compose => Shortcut::new(&[Modifier::Option, Modifier::Command], Key::Space),
+            Screen::Clipboard => Shortcut::new(&[Modifier::Control, Modifier::Command], Key::V),
+            Screen::Launcher => Shortcut::new(&[Modifier::Option, Modifier::Command], Key::O),
+        }
+    }
+
+    /// `MYTOOL_SCREEN` に書く名前から引く。要望入力画面は名前を書かない起動なので、ここでは引かない
+    pub fn from_env_name(name: &str) -> Option<Self> {
+        match name {
+            "clipboard" => Some(Screen::Clipboard),
+            "launcher" => Some(Screen::Launcher),
+            _ => None,
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
 /// 画面の外から届く出来事。メニュー・ショートカット・ウィンドウの操作を、この 1 つの型にそろえて状態遷移に渡す。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
-    /// メニューの「要望を書く」を選んだ
-    Compose,
-    /// グローバルショートカットを押した
-    Toggle,
-    /// ウィンドウの閉じるボタンを押した。アプリは終わらせず、隠すだけにする
-    CloseRequested,
-    /// ウィンドウが前面（キー入力を受ける状態）になった・外れた
-    Activated(bool),
+    /// メニューでその画面の行を選んだ
+    Open(Screen),
+    /// その画面のグローバルショートカットを押した
+    Toggle(Screen),
+    /// ウィンドウの閉じるボタンや Esc で閉じようとした。アプリは終わらせず、その画面を隠すだけにする
+    Close(Screen),
+    /// その画面で用が済んだ（ランチャーでアプリを開いた、クリップボード履歴で戻した）
+    Done(Screen),
+    /// その画面のウィンドウが前面（キー入力を受ける状態）になった・外れた
+    Activated(Screen, bool),
     /// メニューの「終了」を選んだ
     Quit,
+}
+
+/// 画面を隠した後、キー入力をどこへ渡すか。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Focus {
+    /// 隠した画面は前面に無かった。今の前面をそのままにする
+    Keep,
+    /// 隠した画面を出す前に使っていた mytool の画面へ戻す
+    Screen(Screen),
+    /// mytool の外の、直前に使っていたアプリへ戻す。ほかの画面は見えたまま残す
+    OtherApp,
+    /// もう見えている画面が無いので、アプリごと隠して直前に使っていたアプリへ戻す
+    HideApp,
 }
 
 /// 状態遷移の結果、画面の側で行うこと。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
-    /// 要望入力画面を前面に出し、入力欄にフォーカスを入れる
-    Show,
-    /// 要望入力画面を隠し、直前に使っていたアプリへ戻す
-    Hide,
+    /// その画面を前面に出し、入力欄にフォーカスを入れる。隠れていた画面なら `fresh` で、検索語などを空に戻す
+    Show {
+        screen: Screen,
+        fresh: bool,
+    },
+    /// その画面だけを隠し、`focus` へキー入力を渡す
+    Hide {
+        screen: Screen,
+        focus: Focus,
+    },
     Quit,
     Nothing,
 }
 
-/// 要望入力画面がいま見えているか。
+/// 1 つの画面がいま見えているか。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Visibility {
     Hidden,
     /// `active` はウィンドウが前面にあってキー入力を受けているか。
-    /// 他のアプリをクリックすると、見えたまま `false` になる
+    /// 他のアプリや別の画面をクリックすると、見えたまま `false` になる
     Shown {
         active: bool,
     },
 }
 
-/// 「出す・隠す」の状態遷移。
+#[derive(Clone, Copy, Debug)]
+struct Slot {
+    visibility: Visibility,
+    /// この画面を出したときに前面にあった mytool の画面。隠すときにそこへ戻す
+    came_from: Option<Screen>,
+}
+
+/// 画面ごとの「出す・隠す」の状態遷移。ある画面の出し入れで、ほかの画面の見え方は変えない。
 ///
-/// ショートカットは、画面が前面にあるときだけ隠す。他のアプリの後ろにあるときに押したら、隠さずに前面へ出す。
-/// 他のアプリで作業中に押す人は書きたくて押しているので、後ろにある画面を隠すと 2 回押させることになるため。
+/// ショートカットは、その画面が前面にあるときだけ隠す。他のアプリの後ろにあるときに押したら、隠さずに前面へ出す。
+/// 他のアプリで作業中に押す人はその画面を使いたくて押しているので、後ろにある画面を隠すと 2 回押させることになるため。
+///
+/// 前面の画面を隠したら、その画面を出す前にいた場所へキー入力を戻す。クリップボード履歴で戻した直後に
+/// 貼り付けられるよう、元のアプリ（または元の mytool の画面）へ返す。
 #[derive(Debug)]
 pub struct Resident {
-    visibility: Visibility,
+    slots: [Slot; 3],
 }
 
 impl Resident {
-    pub fn new(visibility: Visibility) -> Self {
-        Self { visibility }
+    /// どの画面も隠れた状態から始める。
+    pub fn new() -> Self {
+        Self {
+            slots: [Slot {
+                visibility: Visibility::Hidden,
+                came_from: None,
+            }; 3],
+        }
     }
 
-    pub fn visibility(&self) -> Visibility {
-        self.visibility
+    pub fn visibility(&self, screen: Screen) -> Visibility {
+        self.slots[screen.index()].visibility
+    }
+
+    /// 前面にある画面。
+    pub fn active(&self) -> Option<Screen> {
+        Screen::ALL
+            .into_iter()
+            .find(|s| self.visibility(*s) == Visibility::Shown { active: true })
     }
 
     pub fn handle(&mut self, event: Event) -> Action {
         use Visibility::*;
-        let (next, action) = match (self.visibility, event) {
-            (_, Event::Quit) => (self.visibility, Action::Quit),
-            (Shown { active: true }, Event::Toggle) => (Hidden, Action::Hide),
-            (_, Event::Toggle | Event::Compose) => (Shown { active: true }, Action::Show),
-            (_, Event::CloseRequested) => (Hidden, Action::Hide),
-            // 隠した後にウィンドウが前面から外れた知らせが遅れて届いても、隠したままにする
-            (Hidden, Event::Activated(false)) => (Hidden, Action::Nothing),
-            (_, Event::Activated(active)) => (Shown { active }, Action::Nothing),
+        match event {
+            Event::Quit => Action::Quit,
+            Event::Toggle(screen) if self.visibility(screen) == (Shown { active: true }) => {
+                self.hide(screen)
+            }
+            Event::Toggle(screen) | Event::Open(screen) => self.show(screen),
+            Event::Close(screen) | Event::Done(screen) => match self.visibility(screen) {
+                Hidden => Action::Nothing,
+                Shown { .. } => self.hide(screen),
+            },
+            Event::Activated(screen, active) => {
+                // 隠した後にウィンドウが前面から外れた知らせが遅れて届いても、隠したままにする
+                if self.visibility(screen) == Hidden {
+                    return Action::Nothing;
+                }
+                // 後ろにあった画面をクリックして前に戻したときは、戻る先をクリックする前にいた場所にする。
+                // 他のアプリからクリックしたなら他のアプリ（mytool の外）、別の画面からなら、その画面
+                if active && self.visibility(screen) != (Shown { active: true }) {
+                    let from = self.active().filter(|s| *s != screen);
+                    for s in Screen::ALL {
+                        if s != screen && self.visibility(s) != Hidden {
+                            self.set(s, Shown { active: false });
+                        }
+                    }
+                    self.slots[screen.index()].came_from = from;
+                }
+                self.set(screen, Shown { active });
+                Action::Nothing
+            }
+        }
+    }
+
+    fn set(&mut self, screen: Screen, visibility: Visibility) {
+        self.slots[screen.index()].visibility = visibility;
+    }
+
+    fn show(&mut self, screen: Screen) -> Action {
+        let fresh = self.visibility(screen) == Visibility::Hidden;
+        let from = self.active().filter(|s| *s != screen);
+        for s in Screen::ALL {
+            if s != screen && self.visibility(s) != Visibility::Hidden {
+                self.set(s, Visibility::Shown { active: false });
+            }
+        }
+        // 後ろにあった画面を他のアプリから前へ出し直したときは、戻る先もその他のアプリ（mytool の外）にする
+        self.slots[screen.index()].came_from = from;
+        self.set(screen, Visibility::Shown { active: true });
+        Action::Show { screen, fresh }
+    }
+
+    fn hide(&mut self, screen: Screen) -> Action {
+        let was_active = self.visibility(screen) == Visibility::Shown { active: true };
+        let came_from = self.slots[screen.index()].came_from.take();
+        self.set(screen, Visibility::Hidden);
+        let focus = if !was_active {
+            Focus::Keep
+        } else if let Some(back) = came_from.filter(|s| self.visibility(*s) != Visibility::Hidden) {
+            self.set(back, Visibility::Shown { active: true });
+            Focus::Screen(back)
+        } else if Screen::ALL
+            .iter()
+            .any(|s| self.visibility(*s) != Visibility::Hidden)
+        {
+            Focus::OtherApp
+        } else {
+            Focus::HideApp
         };
-        self.visibility = next;
-        action
+        Action::Hide { screen, focus }
     }
 }
 
-/// グローバルショートカットのキー。今は既定の ⌥⌘Space だけを使う（変える設定画面は作らない）。
+impl Default for Resident {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// グローバルショートカットのキー（変える設定画面は作らないので、既定で使うものだけ）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
     Space,
+    V,
+    O,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Modifier {
+    Control,
+    Option,
+    Shift,
+    Command,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,14 +262,26 @@ pub struct Shortcut {
 }
 
 impl Shortcut {
-    /// 既定のショートカット ⌥⌘Space。
-    pub const DEFAULT: Self = Self {
-        control: false,
-        option: true,
-        shift: false,
-        command: true,
-        key: Key::Space,
-    };
+    pub const fn new(modifiers: &[Modifier], key: Key) -> Self {
+        let mut s = Self {
+            control: false,
+            option: false,
+            shift: false,
+            command: false,
+            key,
+        };
+        let mut i = 0;
+        while i < modifiers.len() {
+            match modifiers[i] {
+                Modifier::Control => s.control = true,
+                Modifier::Option => s.option = true,
+                Modifier::Shift => s.shift = true,
+                Modifier::Command => s.command = true,
+            }
+            i += 1;
+        }
+        s
+    }
 
     /// メニューや案内に出す表記。macOS のメニューと同じ ⌃⌥⇧⌘ の順に並べる。
     pub fn label(&self) -> String {
@@ -122,6 +298,8 @@ impl Shortcut {
         }
         s.push_str(match self.key {
             Key::Space => "Space",
+            Key::V => "V",
+            Key::O => "O",
         });
         s
     }
@@ -151,9 +329,10 @@ pub trait StatusMenu {
     fn install(&mut self, entries: &[MenuEntry], emit: Emit) -> Result<(), String>;
 }
 
-/// 他のアプリが前面でも効くショートカットを登録する。押すたびに [`Event::Toggle`] を届ける。
+/// 他のアプリが前面でも効くショートカットを登録する。押すたびに、組にした出来事を届ける。
 pub trait GlobalHotkey {
-    fn register(&mut self, shortcut: Shortcut, emit: Emit) -> Result<(), String>;
+    /// 登録の結果を `bindings` と同じ順に返す。1 つが登録できなくても、残りは登録する
+    fn register(&mut self, bindings: &[(Shortcut, Event)], emit: Emit) -> Vec<Result<(), String>>;
 }
 
 /// アプリ全体の見え方を変える。
@@ -164,45 +343,67 @@ pub trait Presence {
     fn bring_to_front(&self);
     /// アプリのウィンドウを隠し、直前に使っていたアプリへ戻す
     fn hide(&self);
+    /// ウィンドウは見えたまま、キー入力を直前に使っていたアプリへ返す
+    fn yield_focus(&self);
 }
 
-/// 登録の結果。メニューを出せたかどうかと、ショートカットを登録できなかった理由。
+/// 登録の結果。メニューを出せたかどうかと、画面ごとのショートカットを登録できなかった理由。
 #[derive(Debug, PartialEq, Eq)]
 pub struct Installed {
     pub menu: Result<(), String>,
-    pub hotkey: Result<(), String>,
+    pub hotkeys: Vec<(Screen, Result<(), String>)>,
 }
 
-/// ショートカットを登録し、その結果を反映したメニューを出す。
+/// 各画面のショートカットを登録し、その結果を反映したメニューを出す。
 ///
-/// ショートカットが他のアプリと重なって登録できなくても止めない。メニューの「要望を書く」からは使えるので、
+/// ショートカットが他のアプリと重なって登録できなくても止めない。メニューの行からは使えるので、
 /// 登録できなかったことをメニューの中に書いて知らせる。
 pub fn install(
     menu: &mut dyn StatusMenu,
     hotkey: &mut dyn GlobalHotkey,
-    shortcut: Shortcut,
+    screens: &[(Screen, Shortcut)],
     emit: Emit,
 ) -> Installed {
-    let registered = hotkey.register(shortcut, emit.clone());
-    let entries = menu_entries(shortcut, registered.is_ok());
+    let bindings: Vec<_> = screens
+        .iter()
+        .map(|(screen, shortcut)| (*shortcut, Event::Toggle(*screen)))
+        .collect();
+    let mut results = hotkey.register(&bindings, emit.clone());
+    // 偽物や本物が数を間違えても、足りない分は登録できなかったことにする
+    results.resize_with(screens.len(), || Err("登録の結果が返らなかった".into()));
+    let hotkeys: Vec<_> = screens.iter().map(|(s, _)| *s).zip(results).collect();
+    let rows: Vec<_> = screens
+        .iter()
+        .zip(&hotkeys)
+        .map(|((screen, shortcut), (_, result))| (*screen, *shortcut, result.is_ok()))
+        .collect();
     Installed {
-        menu: menu.install(&entries, emit),
-        hotkey: registered,
+        menu: menu.install(&menu_entries(&rows), emit),
+        hotkeys,
     }
 }
 
-/// メニューの中身。ショートカットを登録できたときだけ、「要望を書く」の右にその表記を出す。
-pub fn menu_entries(shortcut: Shortcut, hotkey_registered: bool) -> Vec<MenuEntry> {
-    let mut entries = vec![MenuEntry::Item {
-        label: "要望を書く".into(),
-        shortcut: hotkey_registered.then_some(shortcut),
-        event: Event::Compose,
-    }];
-    if !hotkey_registered {
-        entries.push(MenuEntry::Note(format!(
-            "{} は他のアプリが使っていて登録できなかった",
-            shortcut.label()
-        )));
+/// 既定のショートカットの組。
+pub fn default_shortcuts() -> Vec<(Screen, Shortcut)> {
+    Screen::ALL.iter().map(|s| (*s, s.shortcut())).collect()
+}
+
+/// メニューの中身。ショートカットを登録できた画面だけ、行の右にその表記を出す。
+/// `rows` は (画面, ショートカット, 登録できたか)
+pub fn menu_entries(rows: &[(Screen, Shortcut, bool)]) -> Vec<MenuEntry> {
+    let mut entries = Vec::new();
+    for (screen, shortcut, registered) in rows {
+        entries.push(MenuEntry::Item {
+            label: screen.label().into(),
+            shortcut: registered.then_some(*shortcut),
+            event: Event::Open(*screen),
+        });
+        if !registered {
+            entries.push(MenuEntry::Note(format!(
+                "{} は他のアプリが使っていて登録できなかった",
+                shortcut.label()
+            )));
+        }
     }
     entries.push(MenuEntry::Separator);
     entries.push(MenuEntry::Item {

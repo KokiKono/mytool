@@ -74,22 +74,38 @@ pub struct Hotkey {
 }
 
 impl GlobalHotkey for Hotkey {
-    fn register(&mut self, shortcut: Shortcut, emit: Emit) -> Result<(), String> {
-        let manager =
-            GlobalHotKeyManager::new().map_err(|e| format!("ショートカットを扱えなかった: {e}"))?;
-        let hotkey = HotKey::new(Some(hotkey_modifiers(shortcut)), hotkey_code(shortcut.key));
-        manager
-            .register(hotkey)
-            .map_err(|e| format!("{} を登録できなかった: {e}", shortcut.label()))?;
-        let id = hotkey.id();
+    fn register(&mut self, bindings: &[(Shortcut, Event)], emit: Emit) -> Vec<Result<(), String>> {
+        let manager = match GlobalHotKeyManager::new() {
+            Ok(m) => m,
+            Err(e) => {
+                let e = format!("ショートカットを扱えなかった: {e}");
+                return bindings.iter().map(|_| Err(e.clone())).collect();
+            }
+        };
+        let mut events = HashMap::new();
+        let results = bindings
+            .iter()
+            .map(|(shortcut, event)| {
+                let hotkey =
+                    HotKey::new(Some(hotkey_modifiers(*shortcut)), hotkey_code(shortcut.key));
+                manager
+                    .register(hotkey)
+                    .map_err(|e| format!("{} を登録できなかった: {e}", shortcut.label()))?;
+                events.insert(hotkey.id(), *event);
+                Ok(())
+            })
+            .collect();
+        // 知らせの受け口はアプリに 1 つだけなので、全部のショートカットを 1 つの受け口で振り分ける。
         // 押したときと離したときの両方が届く。押したときだけ切り替える
         GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
-            if e.id == id && e.state == HotKeyState::Pressed {
-                emit(Event::Toggle);
+            if e.state == HotKeyState::Pressed
+                && let Some(event) = events.get(&e.id)
+            {
+                emit(*event);
             }
         }));
         self.manager = Some(manager);
-        Ok(())
+        results
     }
 }
 
@@ -105,6 +121,8 @@ fn hotkey_modifiers(s: Shortcut) -> Modifiers {
 fn hotkey_code(key: Key) -> Code {
     match key {
         Key::Space => Code::Space,
+        Key::V => Code::KeyV,
+        Key::O => Code::KeyO,
     }
 }
 
@@ -121,6 +139,8 @@ fn menu_modifiers(s: Shortcut) -> menu::accelerator::Modifiers {
 fn menu_code(key: Key) -> menu::accelerator::Code {
     match key {
         Key::Space => menu::accelerator::Code::Space,
+        Key::V => menu::accelerator::Code::KeyV,
+        Key::O => menu::accelerator::Code::KeyO,
     }
 }
 
@@ -158,5 +178,10 @@ impl Presence for App {
 
     fn hide(&self) {
         self.app().hide(None);
+    }
+
+    fn yield_focus(&self) {
+        // 前面から降りると、macOS はその前に前面だったアプリを前面に戻す。ウィンドウは見えたまま残る
+        self.app().deactivate();
     }
 }

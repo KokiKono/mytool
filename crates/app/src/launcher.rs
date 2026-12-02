@@ -6,15 +6,14 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, Application, Bounds, ClickEvent, Context, Entity, FocusHandle, Focusable,
-    FontWeight, HighlightStyle, Hsla, IntoElement, KeyBinding, Pixels, Render, ScrollHandle,
-    SharedString, StyledText, Subscription, Task, TextRun, Window, WindowBounds, WindowKind,
-    WindowOptions, actions, div, font, point, prelude::*, px, rgb, size,
+    AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
+    HighlightStyle, Hsla, IntoElement, KeyBinding, Pixels, Render, ScrollHandle, SharedString,
+    StyledText, Subscription, Task, TextRun, Window, actions, div, font, prelude::*, px, rgb,
 };
 use launcher::fit::{self, ELLIPSIS};
-use launcher::{AppEntry, AppSource, DirSource, Hit, Launcher, MatchedName, OpenCommand, Opener};
+use launcher::{AppEntry, Hit, Launcher, MatchedName, Opener};
 
-use crate::launcher_demo::{self, FakeApps, FakeOpener};
+use crate::screens::ScreenEvent;
 use crate::text_area::{self, TextArea};
 
 actions!(launcher, [SelectPrevious, SelectNext, Confirm, Dismiss]);
@@ -39,7 +38,7 @@ pub fn bind_keys(cx: &mut App) {
 /// 画面の下に出す知らせ。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Notice {
-    /// 開いた。ウィンドウを閉じない起動（デモ）でだけ目に入る
+    /// 開いた。常駐の起動では開いたらすぐ画面を隠すので、画面を隠さないデモでだけ目に入る
     Opened(String),
     Failed(String),
 }
@@ -160,8 +159,6 @@ pub struct LauncherView {
     notice: Option<Notice>,
     /// フォルダを `~` で書くためのホーム。デモでは作り物のホーム
     home: Option<PathBuf>,
-    /// 開いたあとにウィンドウを閉じるか。デモでは開いた知らせを撮るために閉じない
-    close_after_open: bool,
     _observe: Subscription,
     _script: Option<Task<()>>,
 }
@@ -187,7 +184,6 @@ impl LauncherView {
             focus_handle: cx.focus_handle(),
             notice: None,
             home: None,
-            close_after_open: true,
             _observe: observe,
             _script: None,
         }
@@ -209,8 +205,14 @@ impl LauncherView {
         self.home = home;
     }
 
-    pub fn keep_open_after_opening(&mut self) {
-        self.close_after_open = false;
+    /// 隠していた画面を出し直すときに、前の検索語と知らせを消し、アプリの一覧を読み直す。
+    pub fn reset(&mut self, apps: Vec<AppEntry>, cx: &mut Context<Self>) {
+        self.state = Launcher::new(apps);
+        self.notice = None;
+        self.input
+            .update(cx, |input, cx| input.set_text(String::new(), cx));
+        self.list.scroll_to_item(0);
+        cx.notify();
     }
 
     pub fn focus_input(&self, window: &mut Window, cx: &mut App) {
@@ -288,23 +290,21 @@ impl LauncherView {
         cx.notify();
     }
 
-    fn confirm(&mut self, _: &Confirm, window: &mut Window, cx: &mut Context<Self>) {
+    fn confirm(&mut self, _: &Confirm, _: &mut Window, cx: &mut Context<Self>) {
         if self.composing(cx) {
             return;
         }
-        self.open_selected(window, cx);
+        self.open_selected(cx);
     }
 
-    fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_selected(&mut self, cx: &mut Context<Self>) {
         let Some((app, result)) = self.state.open_selected(&*self.opener) else {
             return;
         };
         match result {
             Ok(()) => {
                 self.notice = Some(Notice::Opened(app.name));
-                if self.close_after_open {
-                    window.remove_window();
-                }
+                cx.emit(ScreenEvent::Done);
             }
             Err(e) => {
                 self.notice = Some(Notice::Failed(format!(
@@ -316,12 +316,12 @@ impl LauncherView {
         cx.notify();
     }
 
-    fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
+    fn dismiss(&mut self, _: &Dismiss, _: &mut Window, cx: &mut Context<Self>) {
         // IME の変換中の Esc は変換の取り消しなので、閉じない
         if self.composing(cx) {
             return;
         }
-        window.remove_window();
+        cx.emit(ScreenEvent::Dismissed);
     }
 
     /// 候補の行に出す文字。表示名が行の幅に収まらないときは、末尾を「…」にして切る。
@@ -424,9 +424,9 @@ impl LauncherView {
             .cursor_pointer()
             .when(selected, |row| row.bg(rgb(0x2f4f86)))
             .when(!selected, |row| row.hover(|s| s.bg(rgb(0x2a2a2a))))
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.state.select(index);
-                this.open_selected(window, cx);
+                this.open_selected(cx);
             }))
             .child(
                 div()
@@ -568,77 +568,10 @@ impl Render for LauncherView {
     }
 }
 
+impl EventEmitter<ScreenEvent> for LauncherView {}
+
 impl Focusable for LauncherView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
     }
-}
-
-fn real_home() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
-}
-
-/// `MYTOOL_SCREEN=launcher` で起動したときの入口。
-/// `demo` があれば作り物のアプリ一覧と開いたふりをする偽物で動かし、台本の操作を流す（スクリーンショット用）。
-pub fn run(demo: Option<String>) {
-    let (apps, opener, steps): (Vec<AppEntry>, Rc<dyn Opener>, Vec<Step>) = match &demo {
-        Some(name) => {
-            let steps = launcher_demo::scenario(name)
-                .unwrap_or_else(|| panic!("MYTOOL_DEMO={name} はランチャーの台本に無い"));
-            (FakeApps.apps(), Rc::new(FakeOpener::default()), steps)
-        }
-        None => {
-            let apps = DirSource::standard(real_home().as_deref()).apps();
-            (apps, Rc::new(OpenCommand), vec![])
-        }
-    };
-    let home = match &demo {
-        Some(_) => Some(PathBuf::from(launcher_demo::HOME)),
-        None => real_home(),
-    };
-    // 窓の置き方は要望入力画面（main.rs）と同じ。デモは前面に出ないパネルにし、人の作業の上に出ないよう画面の外に置く
-    let foreground = demo.is_none();
-
-    Application::new().run(move |cx: &mut App| {
-        bind_keys(cx);
-        let mut bounds = Bounds::centered(None, size(px(640.), px(440.)), cx);
-        if !foreground {
-            bounds.origin = point(px(-100_000.), px(0.));
-        }
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                focus: foreground,
-                kind: if foreground {
-                    WindowKind::Normal
-                } else {
-                    WindowKind::PopUp
-                },
-                ..Default::default()
-            },
-            |window, cx| {
-                cx.new(|cx| {
-                    let mut view = LauncherView::new(apps, opener, cx);
-                    view.set_home(home);
-                    if !foreground {
-                        view.keep_open_after_opening();
-                    }
-                    view.focus_input(window, cx);
-                    view.run_script(steps, window, cx);
-                    view
-                })
-            },
-        )
-        .expect("ウィンドウを開けなかった");
-        // 今はランチャーだけを開く起動なので、閉じたら（Esc・アプリを開いた後）アプリごと終える
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
-        if foreground {
-            cx.activate(true);
-        }
-    });
 }

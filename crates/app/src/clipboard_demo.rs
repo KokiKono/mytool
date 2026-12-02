@@ -46,7 +46,8 @@ const FAKE_COPIES: &[(u64, &str)] = &[
     ),
 ];
 
-fn fake_history(now: SystemTime) -> (History, Rc<FakeClipboard>) {
+/// 作り物の履歴と、最後のコピーが残っている偽のクリップボード。常駐のデモ（`resident_demo`）でも使う
+pub fn fake_history(now: SystemTime) -> (History, Rc<FakeClipboard>) {
     let mut history = History::default();
     // 古い順にコピーしたことにする。最後に見た中身がクリップボードに残っている状態から始める
     for (ago, text) in FAKE_COPIES.iter().rev() {

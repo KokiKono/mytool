@@ -1,10 +1,12 @@
+use std::cell::RefCell;
 use std::rc::Rc;
 
-use ::launcher::AppSource;
+use ::launcher::{AppEntry, AppSource};
 use gpui::{Entity, EntityInputHandler, TestAppContext, VisualTestContext};
 
 use crate::launcher::{self, LauncherView, Notice, RowText};
 use crate::launcher_demo::{self, FakeApps, FakeOpener};
+use crate::screens::ScreenEvent;
 
 fn open(
     cx: &mut TestAppContext,
@@ -18,6 +20,22 @@ fn open(
     });
     cx.run_until_parked();
     (view, cx)
+}
+
+/// 画面が常駐の側へ送った知らせ（用が済んだ・閉じたい）を覚える。画面は自分ではウィンドウを閉じない
+fn events(
+    view: &Entity<LauncherView>,
+    cx: &mut VisualTestContext,
+) -> Rc<RefCell<Vec<ScreenEvent>>> {
+    let got = Rc::new(RefCell::new(Vec::new()));
+    let sink = got.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(view, move |_, e: &ScreenEvent, _| {
+            sink.borrow_mut().push(*e)
+        })
+        .detach()
+    });
+    got
 }
 
 /// その要素を描いたことがあるか。gpui は描くたびに記録を消さないので、一度出たものが消えたことはこれでは確かめられない
@@ -68,6 +86,7 @@ fn typing_narrows_the_list_and_marks_the_matched_letters(cx: &mut TestAppContext
 fn arrows_move_the_selection_and_enter_opens_it(cx: &mut TestAppContext) {
     let opener = Rc::new(FakeOpener::default());
     let (view, cx) = open(cx, opener.clone());
+    let events = events(&view, cx);
 
     cx.simulate_input("so");
     assert_eq!(
@@ -82,8 +101,9 @@ fn arrows_move_the_selection_and_enter_opens_it(cx: &mut TestAppContext) {
     assert_eq!(opener.opened(), ["ストップウォッチ"]);
     // Enter は入力欄に改行を入れない
     assert_eq!(input_text(&view, cx), "so");
-    // 開いたら閉じる
-    assert!(cx.windows().is_empty());
+    // 開いたら、用が済んだことを知らせる（常駐の側がランチャーの画面だけを隠す）
+    assert_eq!(*events.borrow(), [ScreenEvent::Done]);
+    assert_eq!(cx.windows().len(), 1, "画面は自分ではウィンドウを閉じない");
 }
 
 #[gpui::test]
@@ -97,13 +117,14 @@ fn up_and_down_stop_at_the_ends(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn escape_closes_the_window_without_opening_anything(cx: &mut TestAppContext) {
+fn escape_asks_to_close_without_opening_anything(cx: &mut TestAppContext) {
     let opener = Rc::new(FakeOpener::default());
-    let (_, cx) = open(cx, opener.clone());
+    let (view, cx) = open(cx, opener.clone());
+    let events = events(&view, cx);
 
     cx.simulate_keystrokes("escape");
 
-    assert!(cx.windows().is_empty());
+    assert_eq!(*events.borrow(), [ScreenEvent::Dismissed]);
     assert!(opener.opened().is_empty());
 }
 
@@ -111,6 +132,7 @@ fn escape_closes_the_window_without_opening_anything(cx: &mut TestAppContext) {
 fn shows_that_nothing_matches(cx: &mut TestAppContext) {
     let opener = Rc::new(FakeOpener::default());
     let (view, cx) = open(cx, opener.clone());
+    let events = events(&view, cx);
 
     cx.simulate_input("xyz");
 
@@ -119,7 +141,7 @@ fn shows_that_nothing_matches(cx: &mut TestAppContext) {
     // 候補が無いときの Enter は何もしない
     cx.simulate_keystrokes("enter");
     assert!(opener.opened().is_empty());
-    assert_eq!(cx.windows().len(), 1);
+    assert!(events.borrow().is_empty());
 
     // 消して打ち直せば、また候補が出る
     cx.simulate_keystrokes("backspace backspace backspace");
@@ -131,6 +153,7 @@ fn keys_used_by_the_ime_are_left_to_it_while_composing(cx: &mut TestAppContext) 
     let opener = Rc::new(FakeOpener::default());
     let (view, cx) = open(cx, opener.clone());
     let input = view.read_with(cx, |v, _| v.input().clone());
+    let events = events(&view, cx);
 
     // IME が変換中の文字を置いた状態
     cx.update(|window, cx| {
@@ -141,7 +164,7 @@ fn keys_used_by_the_ime_are_left_to_it_while_composing(cx: &mut TestAppContext) 
     cx.simulate_keystrokes("down enter escape");
 
     assert!(opener.opened().is_empty());
-    assert_eq!(cx.windows().len(), 1);
+    assert!(events.borrow().is_empty());
 
     // 確定した後の Enter で開く
     cx.update(|window, cx| {
@@ -157,11 +180,12 @@ fn keys_used_by_the_ime_are_left_to_it_while_composing(cx: &mut TestAppContext) 
 #[gpui::test]
 fn failing_to_open_keeps_the_window_and_says_why(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, Rc::new(FakeOpener::failing()));
+    let events = events(&view, cx);
 
     cx.simulate_input("mail");
     cx.simulate_keystrokes("enter");
 
-    assert_eq!(cx.windows().len(), 1);
+    assert!(events.borrow().is_empty(), "開けなかったら画面を隠さない");
     view.read_with(cx, |v, _| {
         assert!(
             matches!(v.notice(), Some(Notice::Failed(m)) if m.contains("「メール」を開けなかった"))
@@ -347,10 +371,7 @@ fn demo_scenarios_reach_their_screens(cx: &mut TestAppContext) {
         let opener = Rc::new(FakeOpener::default());
         let steps = launcher_demo::scenario(name).unwrap();
         let (view, vcx) = open(cx, opener.clone());
-        view.update_in(vcx, |v, window, cx| {
-            v.keep_open_after_opening();
-            v.run_script(steps, window, cx)
-        });
+        view.update_in(vcx, |v, window, cx| v.run_script(steps, window, cx));
         vcx.executor()
             .advance_clock(std::time::Duration::from_secs(10));
         vcx.run_until_parked();
@@ -400,4 +421,26 @@ fn demo_scenarios_reach_their_screens(cx: &mut TestAppContext) {
         }
     }
     assert!(launcher_demo::scenario("unknown").is_none());
+}
+
+#[gpui::test]
+fn reset_clears_the_query_and_notice_and_reloads_the_apps(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, Rc::new(FakeOpener::failing()));
+    cx.simulate_input("mail");
+    cx.simulate_keystrokes("enter");
+    assert!(view.read_with(cx, |v, _| v.notice().is_some()));
+
+    // 常駐中に新しいアプリを入れた
+    let mut apps = FakeApps.apps();
+    apps.push(AppEntry::new(
+        "Zebra Notes",
+        "/Applications/Zebra Notes.app",
+    ));
+    view.update(cx, |v, cx| v.reset(apps, cx));
+
+    assert_eq!(input_text(&view, cx), "");
+    assert_eq!(view.read_with(cx, |v, _| v.notice().cloned()), None);
+    assert_eq!(selected(&view, cx).as_deref(), Some("Clock Face"));
+    cx.simulate_input("zebra");
+    assert_eq!(shown(&view, cx), ["Zebra Notes"]);
 }

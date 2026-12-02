@@ -6,14 +6,23 @@ use std::time::{Duration, SystemTime};
 
 use clipboard_history::{History, NEWLINE_MARK, PREVIEW_CHARS, preview, relative_time};
 use gpui::{
-    AnyElement, App, Application, Bounds, ClickEvent, ClipboardItem, Context, Entity, FocusHandle,
-    Focusable, HighlightStyle, IntoElement, Pixels, Render, ScrollHandle, SharedString, StyledText,
-    Subscription, Task, Window, WindowBounds, WindowKind, WindowOptions, div, point, prelude::*,
-    px, rgb, size,
+    AnyElement, App, ClickEvent, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, HighlightStyle, IntoElement, KeyBinding, Pixels, Render, ScrollHandle, SharedString,
+    StyledText, Subscription, Task, Window, actions, div, prelude::*, px, rgb,
 };
 
-use crate::clipboard_demo;
+use crate::screens::ScreenEvent;
 use crate::text_area::{self, TextArea};
+
+actions!(clipboard_history, [Dismiss]);
+
+const CONTEXT: &str = "ClipboardHistory";
+
+/// Esc で画面を隠す。入力欄（TextArea）のキーは `text_area::bind_keys` で別に割り当てる。
+/// ここで割り当て直すと、後から足したほうが勝つ gpui の決まりで、ランチャーが上書きした ↑↓ を戻してしまうため
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new("escape", Dismiss, Some(CONTEXT))]);
+}
 
 /// クリップボードを読む・書く口。本物は OS のクリップボード、テストとデモでは [`FakeClipboard`]。
 pub trait Clipboard {
@@ -148,6 +157,19 @@ impl ClipboardScreen {
         window.focus(&self.search.focus_handle(cx));
     }
 
+    /// 隠していた画面を出し直すときに、前の検索語と知らせを消し、一番新しい履歴を選ぶ。
+    /// 履歴そのものは隠している間もコピーを覚え続けているので、そのまま残す
+    pub fn reset(&mut self, cx: &mut Context<Self>) {
+        self.restored = None;
+        self.search
+            .update(cx, |search, cx| search.set_text(String::new(), cx));
+        self.query.clear();
+        self.refresh_matches();
+        self.selected = 0;
+        self.list.scroll_to_item(0);
+        cx.notify();
+    }
+
     /// 一定の間隔でクリップボードを見に行き、新しくコピーされた文字列を履歴に入れる。
     pub fn start_polling(&mut self, cx: &mut Context<Self>) {
         self.poll(cx);
@@ -233,6 +255,7 @@ impl ClipboardScreen {
         // 戻した文字列は検索に合ったまま一番新しくなるので、絞った一覧でも先頭に来る
         self.selected = 0;
         self.list.scroll_to_item(0);
+        cx.emit(ScreenEvent::Done);
         cx.notify();
     }
 
@@ -251,6 +274,14 @@ impl ClipboardScreen {
 
     fn on_enter(&mut self, _: &text_area::Newline, _: &mut Window, cx: &mut Context<Self>) {
         self.restore_selected(cx);
+    }
+
+    fn on_dismiss(&mut self, _: &Dismiss, _: &mut Window, cx: &mut Context<Self>) {
+        // IME の変換中の Esc は変換の取り消しなので、隠さない
+        if self.search.read(cx).is_composing() {
+            return;
+        }
+        cx.emit(ScreenEvent::Dismissed);
     }
 
     /// 改行の記号を本文より薄くして、文字と見分けやすくする。
@@ -363,7 +394,9 @@ impl Render for ClipboardScreen {
             .font_family("Menlo")
             .text_size(px(13.))
             .line_height(px(19.))
+            .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_dismiss))
             .on_action(cx.listener(Self::on_up))
             .on_action(cx.listener(Self::on_down))
             .on_action(cx.listener(Self::on_enter))
@@ -426,61 +459,15 @@ impl Render for ClipboardScreen {
                     .py_2()
                     .text_xs()
                     .text_color(rgb(0x8a8a8a))
-                    .child("文字で絞り込む / ↑↓ で選ぶ / Enter でクリップボードに戻す"),
+                    .child("文字で絞り込む / ↑↓ で選ぶ / Enter で戻して閉じる / Esc で閉じる"),
             )
     }
 }
+
+impl EventEmitter<ScreenEvent> for ClipboardScreen {}
 
 impl Focusable for ClipboardScreen {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
     }
-}
-
-/// `MYTOOL_SCREEN=clipboard` で起動したときの入口。`demo` があれば作り物の履歴で動かす。
-pub fn run(demo: Option<String>) {
-    let now: Clock = Rc::new(SystemTime::now);
-    let (history, clipboard, steps): (_, Rc<dyn Clipboard>, _) = match &demo {
-        Some(name) => {
-            let (history, clipboard, steps) = clipboard_demo::scenario(name, SystemTime::now())
-                .unwrap_or_else(|| panic!("MYTOOL_DEMO={name} は知らない値"));
-            (history, clipboard, steps)
-        }
-        None => (History::default(), Rc::new(SystemClipboard), vec![]),
-    };
-    // 要望入力画面（main.rs）と同じく、デモは前面に出さず画面の外に置く
-    let foreground = demo.is_none();
-
-    Application::new().run(move |cx: &mut App| {
-        text_area::bind_keys(cx);
-        let mut bounds = Bounds::centered(None, size(px(640.), px(560.)), cx);
-        if !foreground {
-            bounds.origin = point(px(-100_000.), px(0.));
-        }
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                focus: foreground,
-                kind: if foreground {
-                    WindowKind::Normal
-                } else {
-                    WindowKind::PopUp
-                },
-                ..Default::default()
-            },
-            |window, cx| {
-                cx.new(|cx| {
-                    let mut screen = ClipboardScreen::new(history, clipboard, now, cx);
-                    screen.focus_search(window, cx);
-                    screen.start_polling(cx);
-                    screen.run_script(steps, cx);
-                    screen
-                })
-            },
-        )
-        .expect("ウィンドウを開けなかった");
-        if foreground {
-            cx.activate(true);
-        }
-    });
 }
