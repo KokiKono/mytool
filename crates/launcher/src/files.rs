@@ -208,10 +208,6 @@ impl FileLookup {
     pub fn hits(&self) -> &[FileHit] {
         &self.hits
     }
-
-    pub fn home(&self) -> Option<&Path> {
-        self.home.as_deref()
-    }
 }
 
 /// macOS の Spotlight の索引を、`mdfind -onlyin <ホーム> -name <検索語>` で引く。
@@ -245,12 +241,19 @@ impl FileIndex for Spotlight {
     }
 }
 
+/// `mdfind` に渡す引数。ホームの下だけを、名前で探す。検索語はシェルを通さず 1 つの引数として渡す
+fn mdfind_args(home: &Path, query: &str) -> Vec<std::ffi::OsString> {
+    vec![
+        "-onlyin".into(),
+        home.as_os_str().to_owned(),
+        "-name".into(),
+        query.into(),
+    ]
+}
+
 fn run_mdfind(home: &Path, query: &str) -> io::Result<Vec<PathBuf>> {
     let mut child = Command::new("mdfind")
-        .arg("-onlyin")
-        .arg(home)
-        .arg("-name")
-        .arg(query)
+        .args(mdfind_args(home, query))
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
@@ -404,6 +407,15 @@ mod tests {
         assert_eq!(
             hit("/Volumes/Share/team/2026/q4/a.pdf").location_label(home),
             "/…/2026/q4"
+        );
+    }
+
+    #[test]
+    fn mdfind_searches_names_under_the_home_only() {
+        let args = mdfind_args(Path::new(HOME), "見積 'a b'; rm");
+        assert_eq!(
+            args,
+            ["-onlyin", HOME, "-name", "見積 'a b'; rm"].map(std::ffi::OsString::from)
         );
     }
 

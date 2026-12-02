@@ -185,11 +185,6 @@ impl Launcher {
         self.files.as_ref().is_some_and(|f| f.is_searching())
     }
 
-    /// ファイルの置き場所を `~` から書くためのホーム
-    pub fn home(&self) -> Option<&std::path::Path> {
-        self.files.as_ref()?.home()
-    }
-
     /// ファイルの候補の `file` 番目が、行全体の何番目か
     pub fn row_of_file(&self, file: usize) -> usize {
         usize::from(self.calc.is_some()) + self.hits.len() + file
