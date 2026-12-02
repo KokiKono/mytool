@@ -7,6 +7,9 @@
 //!
 //! 画面ごとの最後の位置と大きさは、動かす・大きさを変える・隠すたびに覚えて保存し、次に開くウィンドウをそこに置く。
 //! 開き直すたびに新しいウィンドウになるので、覚えておかないと毎回真ん中に戻ってしまう。
+//!
+//! 設定画面でショートカットを変えたら、保存してすぐ登録し直し、メニューの表記も出し直す。
+//! 設定画面がキーを待っているあいだは、押した組み合わせを横取りしないよう、グローバルショートカットを全部外す。
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -20,14 +23,17 @@ use gpui::{
 };
 use launcher::AppSource;
 use resident::place::{self, Display, PlaceStore, Places, Rect, Saved};
+use resident::shortcuts::ShortcutStore;
 use resident::{
-    Action, Emit, Event, Focus, GlobalHotkey, Installed, Presence, Resident, Screen, StatusMenu,
+    Action, Emit, Event, Focus, GlobalHotkey, Installed, Presence, Resident, Screen, Shortcuts,
+    StatusMenu,
 };
 
 use crate::clipboard::ClipboardScreen;
 use crate::composer::Composer;
 use crate::launcher::LauncherView;
 use crate::screens::{ScreenEvent, resident_window, window_size};
+use crate::settings::{OpenSettings, SettingsEvent, SettingsView};
 
 /// OS に触る部分。本物は `resident::macos`、テストでは偽物を渡す。
 pub struct Shell {
@@ -36,6 +42,8 @@ pub struct Shell {
     pub presence: Rc<dyn Presence>,
     /// 画面ごとの最後の位置と大きさの保存先
     pub places: Rc<dyn PlaceStore>,
+    /// 設定画面で変えたショートカットの保存先。起動したときの割り当ては、設定画面を作る側が読んで渡す
+    pub shortcuts: Rc<dyn ShortcutStore>,
 }
 
 /// 常駐アプリが出し入れする画面。どれも起動したときに 1 回だけ作り、アプリが終わるまで持ち続ける。
@@ -43,6 +51,8 @@ pub struct Screens {
     pub compose: Entity<Composer>,
     pub clipboard: Entity<ClipboardScreen>,
     pub launcher: Entity<LauncherView>,
+    /// ショートカットを変える設定画面。今の割り当てはこの画面が持つ
+    pub settings: Entity<SettingsView>,
     /// ランチャーを出し直すたびにアプリの一覧を読み直す。常駐中に入れたアプリも探せるようにするため
     pub apps: Rc<dyn AppSource>,
 }
@@ -50,7 +60,7 @@ pub struct Screens {
 /// 今開いているウィンドウ。隠している画面は `None`。
 #[derive(Default)]
 pub struct Windows {
-    open: [Option<(AnyWindowHandle, [Subscription; 2])>; 3],
+    open: [Option<(AnyWindowHandle, [Subscription; 2])>; 4],
 }
 
 impl Windows {
@@ -65,6 +75,7 @@ fn index(screen: Screen) -> usize {
 
 /// 起動の結果。テストはここから出来事を起こし、開いているウィンドウを調べる。
 pub struct Running {
+    /// 起動したときの登録の結果
     pub installed: Installed,
     pub emit: Emit,
     pub windows: Rc<RefCell<Windows>>,
@@ -76,10 +87,11 @@ pub struct Running {
 /// 起動しても何も出ないと動いているのか分からないため。
 pub fn start(cx: &mut App, shell: Shell, screens: Screens, first: Screen) -> Running {
     let Shell {
-        mut menu,
-        mut hotkey,
+        menu,
+        hotkey,
         presence,
         places: place_store,
+        shortcuts: shortcut_store,
     } = shell;
     presence.hide_from_dock();
 
@@ -91,21 +103,41 @@ pub fn start(cx: &mut App, shell: Shell, screens: Screens, first: Screen) -> Run
     // 画面からの「用が済んだ」「閉じたい」を、その画面の出来事にして流す
     subscribe(cx, &screens.clipboard, Screen::Clipboard, emit.clone());
     subscribe(cx, &screens.launcher, Screen::Launcher, emit.clone());
+    subscribe(cx, &screens.settings, Screen::Settings, emit.clone());
 
-    let installed = resident::install(
-        &mut *menu,
-        &mut *hotkey,
-        &resident::default_shortcuts(),
-        emit.clone(),
-    );
-    if let Err(e) = &installed.menu {
-        eprintln!("mytool: {e}");
-    }
-    for (_, result) in &installed.hotkeys {
-        if let Err(e) = result {
-            eprintln!("mytool: {e}");
-        }
-    }
+    // ⌘, は mytool のどの画面が前面にあっても設定画面を開く
+    let open_settings = emit.clone();
+    cx.on_action(move |_: &OpenSettings, _| open_settings(Event::Open(Screen::Settings)));
+
+    let registrar = Rc::new(RefCell::new(Registrar {
+        menu,
+        hotkey,
+        store: shortcut_store,
+        emit: emit.clone(),
+    }));
+    let shortcuts = *screens.settings.read(cx).editor().shortcuts();
+    let installed = registrar.borrow_mut().install(&shortcuts);
+    screens
+        .settings
+        .update(cx, |s, cx| s.registered(&installed.hotkeys, cx));
+    let changes = registrar.clone();
+    cx.subscribe(
+        &screens.settings,
+        move |settings, event: &SettingsEvent, cx| {
+            let mut registrar = changes.borrow_mut();
+            match *event {
+                SettingsEvent::Suspend => registrar.suspend(),
+                SettingsEvent::Apply { shortcuts, save } => {
+                    if save && let Err(e) = registrar.store.save(&shortcuts) {
+                        eprintln!("mytool: ショートカットを保存できなかった: {e}");
+                    }
+                    let installed = registrar.install(&shortcuts);
+                    settings.update(cx, |s, cx| s.registered(&installed.hotkeys, cx));
+                }
+            }
+        },
+    )
+    .detach();
 
     let windows = Rc::new(RefCell::new(Windows::default()));
     let mut wiring = Wiring {
@@ -122,8 +154,19 @@ pub fn start(cx: &mut App, shell: Shell, screens: Screens, first: Screen) -> Run
     emit(Event::Open(first));
     cx.spawn(async move |cx| {
         // メニューとショートカットは捨てると外れるので、知らせを受け続けるこの間は持っておく
-        let _keep = (menu, hotkey);
+        let _keep = registrar;
         while let Some(event) = rx.next().await {
+            // 設定画面がキーを待ったまま他のアプリへ移ったら、待つのをやめてショートカットを登録し直す。
+            // 待ったままだと、外したショートカットが戻らない
+            if event == Event::Activated(Screen::Settings, false) {
+                let settings = wiring.screens.settings.clone();
+                if cx
+                    .update(|cx| settings.update(cx, |s, cx| s.cancel(cx)))
+                    .is_err()
+                {
+                    break;
+                }
+            }
             let action = wiring.state.handle(event);
             if cx.update(|cx| wiring.apply(action, cx)).is_err() {
                 break;
@@ -152,6 +195,40 @@ fn subscribe<V: gpui::EventEmitter<ScreenEvent>>(
         })
     })
     .detach();
+}
+
+/// メニューとグローバルショートカットの登録口と、ショートカットの保存先。設定を変えるたびに使う
+struct Registrar {
+    menu: Box<dyn StatusMenu>,
+    hotkey: Box<dyn GlobalHotkey>,
+    store: Rc<dyn ShortcutStore>,
+    emit: Emit,
+}
+
+impl Registrar {
+    /// ショートカットを登録し直し、結果に合わせてメニューを出し直す
+    fn install(&mut self, shortcuts: &Shortcuts) -> Installed {
+        let installed = resident::install(
+            &mut *self.menu,
+            &mut *self.hotkey,
+            shortcuts,
+            self.emit.clone(),
+        );
+        if let Err(e) = &installed.menu {
+            eprintln!("mytool: {e}");
+        }
+        for (_, result) in &installed.hotkeys {
+            if let Err(e) = result {
+                eprintln!("mytool: {e}");
+            }
+        }
+        installed
+    }
+
+    /// グローバルショートカットを全部外す。メニューはそのまま
+    fn suspend(&mut self) {
+        self.hotkey.register(&[], self.emit.clone());
+    }
 }
 
 struct Wiring {
@@ -267,6 +344,9 @@ impl Wiring {
                 }
             }
             Action::Hide { screen, focus } => {
+                if screen == Screen::Settings {
+                    self.screens.settings.update(cx, |s, cx| s.cancel(cx));
+                }
                 let closed = self.windows.borrow_mut().open[index(screen)].take();
                 if let Some((window, _subscriptions)) = closed {
                     let _ = window.update(cx, |_, window, cx| {
@@ -310,6 +390,7 @@ impl Wiring {
                 let apps = self.screens.apps.apps();
                 self.screens.launcher.update(cx, |s, cx| s.reset(apps, cx));
             }
+            Screen::Settings => self.screens.settings.update(cx, |s, cx| s.cancel(cx)),
         }
     }
 
@@ -334,6 +415,7 @@ impl Wiring {
                 .screens
                 .launcher
                 .update(cx, |s, cx| s.focus_input(window, cx)),
+            Screen::Settings => self.screens.settings.read(cx).focus(window),
         }
     }
 
@@ -342,6 +424,7 @@ impl Wiring {
             Screen::Compose => self.open_with(screen, self.screens.compose.clone(), cx),
             Screen::Clipboard => self.open_with(screen, self.screens.clipboard.clone(), cx),
             Screen::Launcher => self.open_with(screen, self.screens.launcher.clone(), cx),
+            Screen::Settings => self.open_with(screen, self.screens.settings.clone(), cx),
         };
         match opened {
             Ok(open) => self.windows.borrow_mut().open[index(screen)] = Some(open),

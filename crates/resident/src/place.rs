@@ -96,7 +96,8 @@ pub fn initial(screen: Screen, size: (f32, f32), primary: &Display) -> Placement
     let h = size.1.min(primary.h);
     let x = (primary.w - w) / 2.0;
     let y = match screen {
-        Screen::Compose => (primary.h - h) / 2.0,
+        // 設定画面も、じっくり見る画面なので真ん中に出す
+        Screen::Compose | Screen::Settings => (primary.h - h) / 2.0,
         Screen::Clipboard | Screen::Launcher => (primary.h - h) / 4.0,
     };
     Placement {
@@ -197,7 +198,7 @@ impl Places {
             if let Some(s) = self.saved.get(&screen) {
                 out.push_str(&format!(
                     "{}\t{}\t{}\t{}\t{}\t{}\n",
-                    file_name(screen),
+                    screen.file_name(),
                     s.display,
                     s.rect.x,
                     s.rect.y,
@@ -221,20 +222,12 @@ impl Places {
     }
 }
 
-fn file_name(screen: Screen) -> &'static str {
-    match screen {
-        Screen::Compose => "compose",
-        Screen::Clipboard => "clipboard",
-        Screen::Launcher => "launcher",
-    }
-}
-
 fn parse_line(line: &str) -> Option<(Screen, Saved)> {
     let cols: Vec<&str> = line.split('\t').collect();
     let [name, display, x, y, w, h] = cols.as_slice() else {
         return None;
     };
-    let screen = Screen::ALL.into_iter().find(|s| file_name(*s) == *name)?;
+    let screen = Screen::ALL.into_iter().find(|s| s.file_name() == *name)?;
     if display.is_empty() {
         return None;
     }

@@ -45,6 +45,7 @@ fn demo_size(screen: Screen) -> (f32, f32) {
         Screen::Compose => (600., 540.),
         Screen::Clipboard => (580., 480.),
         Screen::Launcher => (540., 380.),
+        Screen::Settings => (520., 360.),
     }
 }
 
@@ -456,7 +457,7 @@ impl ResidentDemo {
             }
             TourStep::Restart => {
                 // 終了するときに見えている窓の位置を覚え、起動し直したら保存先から読み直す
-                for screen in Screen::ALL {
+                for screen in Screen::WITH_SHORTCUT {
                     self.remember(screen);
                 }
                 self.state = Resident::new();
@@ -507,6 +508,8 @@ impl ResidentDemo {
                         Screen::Launcher => self
                             .launcher
                             .update(cx, |v, cx| v.reset(FakeApps.apps(), cx)),
+                        // このデモの台本は設定画面を出さない
+                        Screen::Settings => {}
                     }
                 }
                 if fresh {
@@ -622,8 +625,15 @@ impl ResidentDemo {
             .border_color(rgb(0x555555))
             .bg(rgb(0x303030))
             .text_size(px(13.))
-            .children(Screen::ALL.map(|s| item(s.label(), Some(key_label(s)), s == selected)))
+            .children(
+                Screen::WITH_SHORTCUT.map(|s| item(s.label(), Some(key_label(s)), s == selected)),
+            )
             .child(div().mx_3().my_1().h(px(1.)).bg(rgb(0x5a5a5a)))
+            .child(item(
+                "設定…",
+                Some(resident::SETTINGS_SHORTCUT.label()),
+                false,
+            ))
             .child(item("終了", None, false))
             .into_any_element()
     }
@@ -661,7 +671,7 @@ impl ResidentDemo {
                     .flex()
                     .flex_row()
                     .gap_6()
-                    .children(Screen::ALL.map(chip)),
+                    .children(Screen::WITH_SHORTCUT.map(chip)),
             )
             .child(self.render_saved())
             .child(div().text_color(rgb(0xe6e6e6)).child(self.caption.clone()))
@@ -698,7 +708,7 @@ impl ResidentDemo {
             .flex_row()
             .gap_6()
             .child(div().text_color(rgb(0x8a8a8a)).child("覚えた位置"))
-            .children(Screen::ALL.map(item))
+            .children(Screen::WITH_SHORTCUT.map(item))
             .into_any_element()
     }
 
@@ -715,6 +725,7 @@ impl ResidentDemo {
                     Screen::Compose => self.composer.clone().into_any_element(),
                     Screen::Clipboard => self.clipboard.clone().into_any_element(),
                     Screen::Launcher => self.launcher.clone().into_any_element(),
+                    Screen::Settings => return None,
                 };
                 let name = format!("mytool — {}（{}）", title(screen), key_label(screen));
                 (x, y, w, h, name, body)
@@ -791,8 +802,12 @@ impl ResidentDemo {
     }
 }
 
+/// 窓の位置の並びの番号。このデモはショートカットのある 3 画面だけを出す
 fn index(screen: Screen) -> usize {
-    Screen::ALL.iter().position(|s| *s == screen).unwrap()
+    Screen::WITH_SHORTCUT
+        .iter()
+        .position(|s| *s == screen)
+        .expect("常駐のデモは設定画面を出さない")
 }
 
 /// 本物と同じ規則で、デスクトップの上に出す場所を決める。
@@ -811,7 +826,7 @@ fn placed(screen: Screen, places: &Places) -> place::Placement {
 fn describe(screen: Screen, saved: Option<&Saved>, rect: &Rect) -> String {
     match saved {
         None => match screen {
-            Screen::Compose => "初めてなので真ん中に出した".into(),
+            Screen::Compose | Screen::Settings => "初めてなので真ん中に出した".into(),
             Screen::Clipboard | Screen::Launcher => "初めてなので上寄りの真ん中に出した".into(),
         },
         Some(s) if s.rect == *rect => "覚えた位置と大きさで出した".into(),
@@ -831,12 +846,16 @@ fn title(screen: Screen) -> &'static str {
         Screen::Compose => "要望入力",
         Screen::Clipboard => "クリップボード履歴",
         Screen::Launcher => "ランチャー",
+        Screen::Settings => "設定",
     }
 }
 
 /// 本物のメニューと同じ表記。
 fn key_label(screen: Screen) -> String {
-    screen.shortcut().label()
+    screen
+        .default_shortcut()
+        .map(|s| s.label())
+        .unwrap_or_default()
 }
 
 /// 説明の行に収まるよう、長い文字列を切る。
