@@ -296,10 +296,10 @@ impl Composer {
         let Ok(browser) = saved.browser.as_mut() else {
             return;
         };
-        saved._forget = None;
         match browser.undo_remove(&*trash) {
             Ok(false) => return,
             Ok(true) => {
+                saved._forget = None;
                 saved.open_error = None;
                 self.show_selected();
             }
