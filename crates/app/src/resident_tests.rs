@@ -160,7 +160,9 @@ fn start_with_places(cx: &mut TestAppContext, places: Rc<MemoryPlaceStore>) -> S
                 s.start_polling(cx);
                 s
             }),
-            launcher: cx.new(|cx| LauncherView::new(FakeApps.apps(), opener.clone(), cx)),
+            launcher: cx.new(|cx| {
+                LauncherView::new(FakeApps.apps(), opener.clone(), fake_clipboard.clone(), cx)
+            }),
             apps: Rc::new(FakeApps),
         };
         let (compose, clipboard, launcher) = (
@@ -454,6 +456,36 @@ fn opening_an_app_hides_only_the_launcher(cx: &mut TestAppContext) {
     assert_eq!(s.open_screens(), [Compose], "要望入力画面は見えたまま残す");
     // 他のアプリから呼んだので、要望入力画面を前に出さず、他のアプリへフォーカスを返す
     assert_eq!(s.presence.take(), ["bring_to_front", "yield_focus"]);
+}
+
+#[gpui::test]
+fn copying_an_answer_hides_only_the_launcher_and_the_history_records_it(cx: &mut TestAppContext) {
+    let mut s = start_with_fakes(cx);
+    s.click_other_app(Compose);
+    s.presence.take();
+
+    s.send(Event::Open(Launcher));
+    s.cx.update(|cx| {
+        s.launcher.update(cx, |v, cx| {
+            v.input()
+                .update(cx, |input, cx| input.set_text("1,000*1.5".into(), cx))
+        })
+    });
+    s.cx.run_until_parked();
+    s.cx.update(|cx| s.launcher.update(cx, |v, cx| v.confirm_selected(cx)));
+    s.cx.executor().advance_clock(POLL_INTERVAL);
+    s.cx.run_until_parked();
+
+    assert_eq!(s.fake_clipboard.content().as_deref(), Some("1500"));
+    assert!(s.opener.opened().is_empty());
+    assert_eq!(s.open_screens(), [Compose], "要望入力画面は見えたまま残す");
+    // 他のアプリから呼んだので、他のアプリへフォーカスを返す（すぐ ⌘V で貼れる）
+    assert_eq!(s.presence.take(), ["bring_to_front", "yield_focus"]);
+    // クリップボード履歴は、ランチャーが入れた答えも覚える
+    let latest = s.clipboard.read_with(s.cx, |c, _| {
+        c.history().entries().first().map(|e| e.text.clone())
+    });
+    assert_eq!(latest.as_deref(), Some("1500"));
 }
 
 #[gpui::test]

@@ -188,6 +188,8 @@ pub fn open_demo(
                     let mut view = LauncherView::with_usage(
                         FakeApps.apps(),
                         Rc::new(FakeOpener::default()),
+                        // 答えを入れる先も偽物にする。デモで本物のクリップボードを書き換えない
+                        Rc::new(clipboard_history::FakePasteboard::default()),
                         Rc::new(MemoryUsageStore::new(usage)),
                         cx,
                     );
@@ -320,6 +322,7 @@ fn run_resident(screen: Option<&str>) {
         launcher::bind_keys(cx);
         clipboard::bind_keys(cx);
         let now: Clock = Rc::new(SystemTime::now);
+        let pasteboard = clipboard::system_pasteboard();
         let screens = Screens {
             compose: cx.new(|cx| {
                 let mut composer = Composer::new(asker, store, cx);
@@ -331,7 +334,7 @@ fn run_resident(screen: Option<&str>) {
                 let mut screen = ClipboardScreen::with_pins(
                     History::default(),
                     Rc::new(FilePinStore::new(&store::data_dir())),
-                    clipboard::system_pasteboard(),
+                    pasteboard.clone(),
                     now,
                     cx,
                 );
@@ -342,8 +345,13 @@ fn run_resident(screen: Option<&str>) {
             launcher: cx.new(|cx| {
                 // 置き場は要望入力画面の条件書と同じ mytool のデータの置き場の下
                 let usage_store = Rc::new(FileUsageStore::new(&store::data_dir()));
-                let mut view =
-                    LauncherView::with_usage(apps.apps(), Rc::new(OpenCommand), usage_store, cx);
+                let mut view = LauncherView::with_usage(
+                    apps.apps(),
+                    Rc::new(OpenCommand),
+                    pasteboard,
+                    usage_store,
+                    cx,
+                );
                 view.set_home(home);
                 view
             }),

@@ -17,6 +17,8 @@ pub const HOME: &str = "/home-demo";
 /// - 日本語の表示名を持つもの（Finder で日本語の名前が出るアプリ）と、表示名がファイル名と同じものを混ぜる
 /// - 置き場所は `/Applications`・`/System/Applications` の直下（行にフォルダを出さない）と、それ以外（出す）を混ぜる。`~` は [`HOME`]
 /// - 「画像をまとめて…」は、表示名が長く行に収まらないときの見え方を撮るためのもの
+/// - 「Interval Timer 10-2」は、計算式（`10-2`）を打ったときに、答えの行の下にアプリの候補も並ぶ様子を撮るためのもの。
+///   名前に「/」を入れるとファイルのパスが区切られてしまうので、「-」にしている
 const APPS: &[(&str, &str, &str)] = &[
     (
         "画像をまとめて縮小して書き出す変換ツール・プロフェッショナル版",
@@ -50,6 +52,11 @@ const APPS: &[(&str, &str, &str)] = &[
     ("Sound Mixer", "Sound Mixer", "/Applications"),
     ("ストップウォッチ", "Stopwatch", "/System/Applications"),
     ("システム設定", "System Settings", "/System/Applications"),
+    (
+        "Interval Timer 10-2",
+        "Interval Timer 10-2",
+        "/Applications",
+    ),
     ("Tea Timer", "Tea Timer", "/Applications"),
     ("ターミナル", "Terminal", "/System/Applications/Utilities"),
     ("テキストエディット", "Text Editor", "/Applications"),
@@ -177,6 +184,31 @@ pub fn scenario(name: &str) -> Option<Vec<Step>> {
         "frequent" => vec![],
         // 開いた記録がある状態で「co」と打った。段（名前の先頭 → 単語の先頭 → 途中）の中で、よく開くものが上に来る
         "frequent-filtered" => vec![Step::Type("co")],
+        // 計算式を打った状態。一番上に、3 桁ごとに「,」を付けた答えの行が出る（(1200 + 34.5) × 3 = 3,703.5）
+        "calc" => vec![Step::Type("(1200+34.5)*3")],
+        // 計算式がアプリの名前にも一致する状態。答えの行の下に、アプリの候補が今までどおり並ぶ
+        "calc-apps" => vec![Step::Type("10-2")],
+        // 全角で打った計算式（（１２＋３）×４ = 60）
+        "calc-full-width" => vec![Step::Type("（１２＋３）×４")],
+        // 「=」で始めて、計算式としてだけ扱った状態。アプリの候補を出さない（2 / 3 を小数 10 桁へ丸める）
+        "equals" => vec![Step::Type("=2/3")],
+        // 「=」で始めた読めない式。どこが読めないかを出す
+        "equals-error" => vec![Step::Type("=12**3")],
+        // 「=」で始めた読めない式の知らせが長く、行に収まらないので末尾を「…」で切った状態
+        "equals-long" => vec![Step::Type(
+            "=1.2.3.4.5.6.7.8.9.10.11.12.13.14.15.16.17.18.19.20",
+        )],
+        // 計算式を打っている途中（括弧が閉じていない）。アプリが無いことではなく、続きを打てば答えが出ることを伝える
+        "calc-typing" => vec![Step::Type("(1200+34")],
+        // 0 で割った状態
+        "divide-zero" => vec![Step::Type("100/(5-5)")],
+        // 計算式を打ち、Enter で答えをクリップボードに入れる流れ（動画用）。録画は起動の 2 秒後に始まるので、最初に待つ
+        "copy" => vec![
+            Step::Wait(Duration::from_millis(3000)),
+            Step::Type("(1200+34.5)*3"),
+            Step::Wait(Duration::from_millis(1200)),
+            Step::Enter,
+        ],
         _ => return None,
     };
     Some(steps)

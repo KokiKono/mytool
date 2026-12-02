@@ -1,18 +1,20 @@
-//! アプリを名前で探して開くランチャーの画面。絞り込みと並べ方は `launcher` crate に任せ、ここは描くこととキーの受け取りだけにする。
+//! アプリを名前で探して開くランチャーの画面。絞り込みと並べ方、計算式の答えは `launcher` crate に任せ、ここは描くこととキーの受け取りだけにする。
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
+use clipboard_history::Pasteboard;
 use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
     HighlightStyle, Hsla, IntoElement, KeyBinding, Pixels, Render, ScrollHandle, SharedString,
     StyledText, Subscription, Task, TextRun, Window, actions, div, font, prelude::*, px, rgb,
 };
+use launcher::calc::CalcRow;
 use launcher::fit::{self, ELLIPSIS};
 use launcher::usage::{self, MemoryUsageStore, UsageStore};
-use launcher::{AppEntry, Hit, Launcher, MatchedName, Opener};
+use launcher::{AppEntry, Hit, Launcher, MatchedName, Opener, Selected};
 
 use crate::screens::ScreenEvent;
 use crate::text_area::{self, TextArea};
@@ -42,6 +44,8 @@ pub enum Notice {
     /// 開いた。常駐の起動では開いたらすぐ画面を隠すので、画面を隠さないデモでだけ目に入る
     Opened(String),
     Failed(String),
+    /// 計算式の答えをクリップボードに入れた。中身は入れた文字列。常駐の起動ではすぐ画面を隠すので、デモでだけ目に入る
+    Copied(String),
 }
 
 /// デモで流す操作。
@@ -156,6 +160,8 @@ pub struct LauncherView {
     opener: Rc<dyn Opener>,
     /// 開いたアプリの記録の置き場。開くたびに書き込む
     usage_store: Rc<dyn UsageStore>,
+    /// 計算式の答えを入れる先
+    clipboard: Rc<dyn Pasteboard>,
     input: Entity<TextArea>,
     list: ScrollHandle,
     focus_handle: FocusHandle,
@@ -168,8 +174,19 @@ pub struct LauncherView {
 
 impl LauncherView {
     /// 開いた記録をメモリにだけ置いて作る
-    pub fn new(apps: Vec<AppEntry>, opener: Rc<dyn Opener>, cx: &mut Context<Self>) -> Self {
-        Self::with_usage(apps, opener, Rc::new(MemoryUsageStore::default()), cx)
+    pub fn new(
+        apps: Vec<AppEntry>,
+        opener: Rc<dyn Opener>,
+        clipboard: Rc<dyn Pasteboard>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::with_usage(
+            apps,
+            opener,
+            clipboard,
+            Rc::new(MemoryUsageStore::default()),
+            cx,
+        )
     }
 
     /// 開いた記録を `usage_store` から読み、よく使うアプリを上に出す。
@@ -177,13 +194,14 @@ impl LauncherView {
     pub fn with_usage(
         apps: Vec<AppEntry>,
         opener: Rc<dyn Opener>,
+        clipboard: Rc<dyn Pasteboard>,
         usage_store: Rc<dyn UsageStore>,
         cx: &mut Context<Self>,
     ) -> Self {
         let usage = usage::load_or_fresh(&*usage_store, |e| {
             eprintln!("ランチャーの記録を読めなかったので、空の記録から始める: {e}");
         });
-        let input = cx.new(|cx| TextArea::new("アプリの名前を入力", cx));
+        let input = cx.new(|cx| TextArea::new("アプリの名前か計算式（例: 12*3）を入力", cx));
         let observe = cx.observe(&input, |this, input, cx| {
             // 貼り付けで改行が入っても、1 行の検索語として扱う
             let query = input.read(cx).text().replace('\n', " ");
@@ -198,6 +216,7 @@ impl LauncherView {
             state: Launcher::with_usage(apps, usage, SystemTime::now()),
             opener,
             usage_store,
+            clipboard,
             input,
             list: ScrollHandle::new(),
             focus_handle: cx.focus_handle(),
@@ -317,7 +336,23 @@ impl LauncherView {
         if self.composing(cx) {
             return;
         }
-        self.open_selected(cx);
+        self.confirm_selected(cx);
+    }
+
+    /// 選んでいる行で Enter を押したときの動き。答えの行ならクリップボードに入れ、アプリの行なら開く
+    pub fn confirm_selected(&mut self, cx: &mut Context<Self>) {
+        match self.state.selected_row() {
+            Some(Selected::Calc(CalcRow::Answer(answer))) => {
+                let text = answer.copied.clone();
+                self.clipboard.write_text(&text);
+                self.notice = Some(Notice::Copied(text));
+                cx.emit(ScreenEvent::Done);
+                cx.notify();
+            }
+            // 答えの出ない式は、入れるものが無い。理由は行に出ている
+            Some(Selected::Calc(CalcRow::Problem(_))) | None => {}
+            Some(Selected::App(_)) => self.open_selected(cx),
+        }
     }
 
     pub fn open_selected(&mut self, cx: &mut Context<Self>) {
@@ -400,8 +435,98 @@ impl LauncherView {
         width
     }
 
+    /// 答えの行に出す文字と、右端に添える説明。長い知らせが行に収まらないときは、末尾を「…」にして切る（理由は `row_text` と同じ）
+    pub fn calc_line(&self, window: &Window) -> Option<(String, &'static str)> {
+        use row_metrics::*;
+        let (mut text, hint) = match self.state.calc()? {
+            CalcRow::Answer(answer) => (format!("= {}", answer.shown), "Enter でコピー"),
+            CalcRow::Problem(problem) => (problem.to_string(), "計算できない式"),
+        };
+        let name_size = px(NAME_SIZE);
+        let small = window.rem_size() * SMALL_REM;
+        let available = f32::from(window.viewport_size().width)
+            - 2. * (LIST_PADDING + ROW_PADDING)
+            - FOLDER_GAP
+            - text_width(window, hint, &[], small)
+            - SLACK;
+        // 答えの行の文字は全部太字なので、太字で測る
+        let ellipsis = text_width(
+            window,
+            ELLIPSIS,
+            std::slice::from_ref(&(0..ELLIPSIS.len())),
+            name_size,
+        );
+        let cut = fit::cut_point(&text, available, ellipsis, |end| {
+            text_width(
+                window,
+                &text[..end],
+                std::slice::from_ref(&(0..end)),
+                name_size,
+            )
+        });
+        if let Some(cut) = cut {
+            text.truncate(cut);
+            text.push_str(ELLIPSIS);
+        }
+        Some((text, hint))
+    }
+
+    /// 計算式の答えか、答えを出せない理由の行。アプリの候補より上に置く
+    fn render_calc(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (text, hint) = self.calc_line(window)?;
+        let selected = self.state.selected_index() == Some(0);
+        let color = match self.state.calc()? {
+            CalcRow::Answer(_) => rgb(0xffffff),
+            CalcRow::Problem(_) => rgb(0xf2b8a0),
+        };
+        Some(
+            div()
+                .id("calc")
+                .debug_selector(|| "calc".into())
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .px_3()
+                .py_1p5()
+                .rounded_md()
+                .cursor_pointer()
+                .when(selected, |row| row.bg(rgb(0x2f4f86)))
+                .when(!selected, |row| row.hover(|s| s.bg(rgb(0x2a2a2a))))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.state.select(0);
+                    this.confirm_selected(cx);
+                }))
+                .child(
+                    div()
+                        .debug_selector(|| "calc-text".into())
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_color(color)
+                        .font_weight(FontWeight::BOLD)
+                        .child(text),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .text_color(if selected {
+                            rgb(0xc5d4ee)
+                        } else {
+                            rgb(0x8a8a8a)
+                        })
+                        .child(hint),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_hit(&self, index: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let selected = self.state.selected_index() == Some(index);
+        let row_index = self.state.row_of_hit(index);
+        let selected = self.state.selected_index() == Some(row_index);
         let emphasis = HighlightStyle {
             color: Some(rgb(0xffd166).into()),
             font_weight: Some(FontWeight::BOLD),
@@ -453,7 +578,7 @@ impl LauncherView {
             .when(selected, |row| row.bg(rgb(0x2f4f86)))
             .when(!selected, |row| row.hover(|s| s.bg(rgb(0x2a2a2a))))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.state.select(index);
+                this.state.select(row_index);
                 this.open_selected(cx);
             }))
             .child(
@@ -494,16 +619,34 @@ impl LauncherView {
             .into_any_element()
     }
 
-    fn render_empty(&self) -> AnyElement {
-        let text: SharedString = if self.state.apps().is_empty() {
-            "アプリが見つかりませんでした".into()
-        } else {
-            format!(
-                "「{}」に一致するアプリはありません",
-                self.state.query().trim()
+    /// 候補が 1 つも無いときに出す文と、その下に添えるヒント
+    pub fn empty_text(&self) -> (SharedString, &'static str) {
+        // 打ちかけの計算式（`(1200+34`）には、アプリが無いことではなく、続きを打てば答えが出ることを伝える
+        let expression = launcher::calc::looks_like_expression(self.state.query());
+        if expression {
+            (
+                "計算式の続きを打つと、ここに答えが出ます".into(),
+                "「=」で始めると、式の読めない所を出します",
             )
-            .into()
-        };
+        } else if self.state.apps().is_empty() {
+            (
+                "アプリが見つかりませんでした".into(),
+                "表示名・ファイル名の一部や、単語の頭文字（例: vsc）でも探せます",
+            )
+        } else {
+            (
+                format!(
+                    "「{}」に一致するアプリはありません",
+                    self.state.query().trim()
+                )
+                .into(),
+                "表示名・ファイル名の一部や、単語の頭文字（例: vsc）でも探せます",
+            )
+        }
+    }
+
+    fn render_empty(&self) -> AnyElement {
+        let (text, hint) = self.empty_text();
         div()
             .id("no-hits")
             .debug_selector(|| "no-hits".into())
@@ -513,12 +656,7 @@ impl LauncherView {
             .gap_1()
             .pt_8()
             .child(div().text_color(rgb(0xb0b0b0)).child(text))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(0x7a7a7a))
-                    .child("表示名・ファイル名の一部や、単語の頭文字（例: vsc）でも探せます"),
-            )
+            .child(div().text_xs().text_color(rgb(0x7a7a7a)).child(hint))
             .into_any_element()
     }
 
@@ -526,6 +664,11 @@ impl LauncherView {
         let (bg, border, text) = match notice {
             Notice::Opened(name) => (rgb(0x1f3324), rgb(0x4c9a5c), format!("「{name}」を開いた")),
             Notice::Failed(message) => (rgb(0x3a1f1f), rgb(0xa34848), message.clone()),
+            Notice::Copied(text) => (
+                rgb(0x1f3324),
+                rgb(0x4c9a5c),
+                format!("答え「{text}」をクリップボードに入れた"),
+            ),
         };
         div()
             .id("launcher-notice")
@@ -546,6 +689,22 @@ impl LauncherView {
 impl Render for LauncherView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.state.hits().len();
+        let calc = self.render_calc(window, cx);
+        // 答えの出ない行では Enter が何もしないので、Enter の説明を出さない
+        let keys = match self.state.selected_row() {
+            Some(Selected::Calc(CalcRow::Answer(_))) => "↑↓ で選ぶ / Enter でコピー / Esc で閉じる",
+            Some(Selected::Calc(CalcRow::Problem(_))) => "↑↓ で選ぶ / Esc で閉じる",
+            _ => "↑↓ で選ぶ / Enter で開く / Esc で閉じる",
+        };
+        // 「=」で始めたときはアプリを探していないので、件数の代わりにそのことを出す
+        let count_label = if self.state.is_calc_only() {
+            "「=」で計算だけ".to_string()
+        } else if self.state.calc().is_some() {
+            // 答えの行は件数に入れない。何の件数かが分かるよう「アプリ」を付ける
+            format!("アプリ {count} 件")
+        } else {
+            format!("{count} 件")
+        };
         let frequent = self.state.frequent_count();
         // 見出しは行と同じ要素の中に入れる。一覧の子の数を候補の数とそろえ、scroll_to_item の番号をずらさない
         let rows: Vec<AnyElement> = (0..count)
@@ -606,7 +765,10 @@ impl Render for LauncherView {
                     .p_2()
                     .flex()
                     .flex_col()
-                    .when(count == 0, |list| list.child(self.render_empty()))
+                    .when(self.state.row_count() == 0, |list| {
+                        list.child(self.render_empty())
+                    })
+                    .children(calc)
                     .children(rows),
             )
             .children(self.notice.as_ref().map(Self::render_notice))
@@ -623,9 +785,10 @@ impl Render for LauncherView {
                     .child(
                         div()
                             .flex_1()
-                            .child("↑↓ で選ぶ / Enter で開く / Esc で閉じる"),
+                            .debug_selector(|| "launcher-keys".into())
+                            .child(keys),
                     )
-                    .child(format!("{count} 件")),
+                    .child(count_label),
             )
     }
 }
