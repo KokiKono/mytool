@@ -216,7 +216,12 @@ impl ResidentDemo {
             screen
         });
         let launcher = cx.new(|cx| {
-            let mut view = LauncherView::new(FakeApps.apps(), Rc::new(FakeOpener::default()), cx);
+            let mut view = LauncherView::new(
+                FakeApps.apps(),
+                Rc::new(FakeOpener::default()),
+                fake_clipboard.clone(),
+                cx,
+            );
             view.set_home(Some(launcher_demo::HOME.into()));
             view
         });
@@ -235,6 +240,9 @@ impl ResidentDemo {
             let what = match (event, view.read(cx).notice()) {
                 (ScreenEvent::Done, Some(Notice::Opened(name))) => {
                     format!("Enter で「{name}」を開いた")
+                }
+                (ScreenEvent::Done, Some(Notice::Copied(text))) => {
+                    format!("Enter で答え「{text}」をクリップボードに入れた")
                 }
                 _ => "Esc を押した".into(),
             };

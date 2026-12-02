@@ -1,9 +1,13 @@
 //! 検索語・候補・選択位置の状態。
+//!
+//! 行は上から、計算式の答えの行（[`Launcher::calc`]。あれば 1 行）、アプリの候補（[`Launcher::hits`]）の順に並ぶ。
+//! 選択位置（[`Launcher::selected_index`]）はこの並び全体で数える
 
 use std::cmp::Reverse;
 use std::ops::Range;
 use std::time::SystemTime;
 
+use crate::calc::{self, CalcRow};
 use crate::matcher::{self, Match};
 use crate::source::{AppEntry, AppSource, Opener};
 use crate::usage::Usage;
@@ -30,9 +34,17 @@ pub struct Hit {
     pub highlights: Vec<Range<usize>>,
 }
 
+/// 選んでいる行。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Selected<'a> {
+    Calc(&'a CalcRow),
+    App(&'a AppEntry),
+}
+
 pub struct Launcher {
     apps: Vec<AppEntry>,
     query: String,
+    calc: Option<CalcRow>,
     hits: Vec<Hit>,
     /// 何も打っていないとき、[`Self::hits`] の先頭の何件が「よく使う」アプリか
     frequent: usize,
@@ -53,6 +65,7 @@ impl Launcher {
         let mut this = Self {
             apps,
             query: String::new(),
+            calc: None,
             hits: vec![],
             frequent: 0,
             selected: 0,
@@ -98,29 +111,60 @@ impl Launcher {
         self.refresh();
     }
 
-    /// 上から並べた候補。
+    /// 上から並べたアプリの候補。
     /// - 検索語が空なら、よく使うアプリ（[`Self::frequent_count`] 件）をよく使う順に並べ、残りを名前の順に並べる
     /// - 打っているときは、一致の段（名前の先頭 → 単語の先頭 → 途中）ごとに、よく使うものを上にする
+    /// - 「=」で始めたときは空
     pub fn hits(&self) -> &[Hit] {
         &self.hits
+    }
+
+    /// 一番上に出す、計算式の答えの行。検索語が計算式でなければ `None`
+    pub fn calc(&self) -> Option<&CalcRow> {
+        self.calc.as_ref()
+    }
+
+    /// 計算式の答えの行とアプリの候補を合わせた行の数
+    pub fn row_count(&self) -> usize {
+        usize::from(self.calc.is_some()) + self.hits.len()
+    }
+
+    /// アプリの候補の `hit` 番目が、行全体の何番目か
+    pub fn row_of_hit(&self, hit: usize) -> usize {
+        usize::from(self.calc.is_some()) + hit
     }
 
     pub fn app(&self, hit: &Hit) -> &AppEntry {
         &self.apps[hit.app]
     }
 
-    /// 選んでいる候補が上から何番目か。候補が無ければ `None`
+    /// 選んでいる行が上から何番目か（計算式の答えの行も数える）。行が無ければ `None`
     pub fn selected_index(&self) -> Option<usize> {
-        (!self.hits.is_empty()).then_some(self.selected)
+        (self.row_count() > 0).then_some(self.selected)
     }
 
+    /// 選んでいる行
+    pub fn selected_row(&self) -> Option<Selected<'_>> {
+        let i = self.selected_index()?;
+        match (&self.calc, i) {
+            (Some(row), 0) => Some(Selected::Calc(row)),
+            _ => Some(Selected::App(
+                self.app(&self.hits[i - usize::from(self.calc.is_some())]),
+            )),
+        }
+    }
+
+    /// 選んでいるアプリ。計算式の答えの行を選んでいるときは `None`
     pub fn selected(&self) -> Option<&AppEntry> {
-        self.selected_index().map(|i| self.app(&self.hits[i]))
+        match self.selected_row()? {
+            Selected::App(app) => Some(app),
+            Selected::Calc(_) => None,
+        }
     }
 
     /// 1 つ下を選ぶ。一番下では止まる
     pub fn select_next(&mut self) {
-        if self.selected + 1 < self.hits.len() {
+        if self.selected + 1 < self.row_count() {
             self.selected += 1;
         }
     }
@@ -130,13 +174,14 @@ impl Launcher {
         self.selected = self.selected.saturating_sub(1);
     }
 
+    /// 行全体の `index` 番目を選ぶ
     pub fn select(&mut self, index: usize) {
-        if index < self.hits.len() {
+        if index < self.row_count() {
             self.selected = index;
         }
     }
 
-    /// 選んでいるアプリを開く。開いたアプリを返す。候補が無ければ何もせず `None`
+    /// 選んでいるアプリを開く。開いたアプリを返す。アプリを選んでいなければ何もせず `None`
     pub fn open_selected(&self, opener: &dyn Opener) -> Option<(AppEntry, std::io::Result<()>)> {
         let app = self.selected()?.clone();
         let result = opener.open(&app);
@@ -144,6 +189,14 @@ impl Launcher {
     }
 
     fn refresh(&mut self) {
+        self.selected = 0;
+        let (calc, calc_only) = calc::row_for_query(&self.query);
+        self.calc = calc;
+        if calc_only {
+            self.hits.clear();
+            self.frequent = 0;
+            return;
+        }
         let query = &self.query;
         let mut found: Vec<(usize, MatchedName, Match)> = self
             .apps
@@ -195,7 +248,6 @@ impl Launcher {
                 highlights: matcher::byte_ranges(name_of(&self.apps[i], matched), &m.positions),
             })
             .collect();
-        self.selected = 0;
     }
 }
 
@@ -511,6 +563,94 @@ mod tests {
         l.record_open(&bee, day(0));
         assert_eq!(l.usage().get(&bee.path).unwrap().count, 1);
         assert_eq!(shown(&l), ["Ant", "Bee"]);
+    }
+
+    fn calc_text(l: &Launcher) -> Option<String> {
+        l.calc().map(|row| match row {
+            CalcRow::Answer(a) => format!("= {}", a.shown),
+            CalcRow::Problem(e) => e.to_string(),
+        })
+    }
+
+    #[test]
+    fn puts_the_answer_above_the_apps_and_selects_it() {
+        let mut l = launcher(&["Timer 1", "Mail"]);
+        l.set_query("1+1");
+        assert_eq!(calc_text(&l).as_deref(), Some("= 2"));
+        assert_eq!(l.row_count(), 1 + l.hits().len());
+        assert_eq!(l.selected_index(), Some(0));
+        assert!(matches!(l.selected_row(), Some(Selected::Calc(_))));
+        assert_eq!(l.selected(), None);
+
+        l.set_query("1");
+        assert_eq!(calc_text(&l), None);
+        assert_eq!(shown(&l), ["Timer 1"]);
+        assert_eq!(l.row_of_hit(0), 0);
+    }
+
+    #[test]
+    fn moves_between_the_answer_and_the_apps() {
+        let mut l = launcher(&["Timer (1)"]);
+        l.set_query("(1)");
+        assert_eq!(calc_text(&l).as_deref(), Some("= 1"));
+        assert_eq!(shown(&l), ["Timer (1)"]);
+        assert_eq!(l.row_of_hit(0), 1);
+
+        l.select_next();
+        assert_eq!(l.selected().unwrap().name, "Timer (1)");
+        // 一番下で止まる
+        l.select_next();
+        assert_eq!(l.selected_index(), Some(1));
+        l.select_previous();
+        assert!(matches!(l.selected_row(), Some(Selected::Calc(_))));
+        l.select(1);
+        assert_eq!(l.selected().unwrap().name, "Timer (1)");
+    }
+
+    #[test]
+    fn equals_prefix_shows_only_the_expression_row() {
+        let mut l = launcher(&["Timer 2", "Mail"]);
+        l.set_query("=2");
+        assert_eq!(calc_text(&l).as_deref(), Some("= 2"));
+        assert!(l.hits().is_empty());
+        assert_eq!(l.row_count(), 1);
+
+        l.set_query("=ma");
+        assert_eq!(
+            calc_text(&l).as_deref(),
+            Some("2 文字目の「m」は計算に使えません")
+        );
+        assert!(l.hits().is_empty());
+    }
+
+    #[test]
+    fn equals_prefix_drops_the_frequent_section_too() {
+        // 何も打っていないときは Mail が「よく使う」。「=」で始めると計算の行だけになり、「よく使う」の件数も 0 に戻る
+        let mut l = with_opens(&["Mail", "Notes"], &[("Mail", 1, 28)]);
+        assert_eq!(l.frequent_count(), 1);
+        l.set_query("=1+1");
+        assert_eq!(calc_text(&l).as_deref(), Some("= 2"));
+        assert!(l.hits().is_empty());
+        assert_eq!(l.frequent_count(), 0);
+    }
+
+    #[test]
+    fn typed_expression_keeps_the_answer_above_the_tiered_apps() {
+        // 「10/2」は計算式でもあり、2 つのアプリの名前にも同じ段で一致する。答えの行が一番上、その下はよく開く Timer 10/2 が先
+        let mut l = with_opens(&["Alarm 10/2", "Timer 10/2"], &[("Timer 10/2", 2, 28)]);
+        l.set_query("10/2");
+        assert_eq!(calc_text(&l).as_deref(), Some("= 5"));
+        assert_eq!(shown(&l), ["Timer 10/2", "Alarm 10/2"]);
+        assert_eq!(l.row_of_hit(0), 1);
+    }
+
+    #[test]
+    fn does_not_open_an_app_while_the_answer_is_selected() {
+        let opener = FakeOpener::default();
+        let mut l = launcher(&["Timer 1"]);
+        l.set_query("1*1");
+        assert!(l.open_selected(&opener).is_none());
+        assert!(opener.opened.borrow().is_empty());
     }
 
     #[derive(Default)]

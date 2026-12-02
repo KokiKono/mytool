@@ -3,6 +3,7 @@ use std::rc::Rc;
 
 use ::launcher::usage::{FileUsageStore, MemoryUsageStore, UsageStore};
 use ::launcher::{AppEntry, AppSource};
+use clipboard_history::FakePasteboard;
 use gpui::{Entity, EntityInputHandler, TestAppContext, VisualTestContext};
 
 use crate::launcher::{self, LauncherView, Notice, RowText};
@@ -13,7 +14,12 @@ fn open(
     cx: &mut TestAppContext,
     opener: Rc<FakeOpener>,
 ) -> (Entity<LauncherView>, &mut VisualTestContext) {
-    open_with_store(cx, opener, Rc::new(MemoryUsageStore::default()))
+    open_with(
+        cx,
+        opener,
+        Rc::default(),
+        Rc::new(MemoryUsageStore::default()),
+    )
 }
 
 fn open_with_store(
@@ -21,9 +27,26 @@ fn open_with_store(
     opener: Rc<FakeOpener>,
     store: Rc<dyn UsageStore>,
 ) -> (Entity<LauncherView>, &mut VisualTestContext) {
+    open_with(cx, opener, Rc::default(), store)
+}
+
+fn open_with_clipboard(
+    cx: &mut TestAppContext,
+    opener: Rc<FakeOpener>,
+    clipboard: Rc<FakePasteboard>,
+) -> (Entity<LauncherView>, &mut VisualTestContext) {
+    open_with(cx, opener, clipboard, Rc::new(MemoryUsageStore::default()))
+}
+
+fn open_with(
+    cx: &mut TestAppContext,
+    opener: Rc<FakeOpener>,
+    clipboard: Rc<FakePasteboard>,
+    store: Rc<dyn UsageStore>,
+) -> (Entity<LauncherView>, &mut VisualTestContext) {
     cx.update(launcher::bind_keys);
     let (view, cx) = cx.add_window_view(|window, cx| {
-        let view = LauncherView::with_usage(FakeApps.apps(), opener, store, cx);
+        let view = LauncherView::with_usage(FakeApps.apps(), opener, clipboard, store, cx);
         view.focus_input(window, cx);
         view
     });
@@ -378,6 +401,13 @@ fn demo_scenarios_reach_their_screens(cx: &mut TestAppContext) {
         ("long-name", "resizer", 1, None),
         ("frequent", "", FakeApps.apps().len(), None),
         ("frequent-filtered", "co", 0, None),
+        ("calc", "(1200+34.5)*3", 0, None),
+        ("calc-apps", "10/2", 1, None),
+        ("calc-full-width", "（１２＋３）×４", 0, None),
+        ("equals", "=2/3", 0, None),
+        ("equals-error", "=12**3", 0, None),
+        ("divide-zero", "100/(5-5)", 0, None),
+        ("copy", "(1200+34.5)*3", 0, None),
     ] {
         let opener = Rc::new(FakeOpener::default());
         let steps = launcher_demo::scenario(name).unwrap();
@@ -577,4 +607,123 @@ fn reset_reloads_the_records_so_the_last_opened_app_comes_first(cx: &mut TestApp
 
     assert_eq!(selected(&view, cx).as_deref(), Some("Sound Mixer"));
     assert!(shows(cx, "section-frequent"));
+}
+
+/// 一番上の、計算式の答えの行に出している文字
+fn calc_text(view: &Entity<LauncherView>, cx: &mut VisualTestContext) -> Option<String> {
+    use ::launcher::calc::CalcRow;
+    view.read_with(cx, |v, _| {
+        v.state().calc().map(|row| match row {
+            CalcRow::Answer(a) => format!("= {}", a.shown),
+            CalcRow::Problem(e) => e.to_string(),
+        })
+    })
+}
+
+#[gpui::test]
+fn an_expression_shows_the_answer_above_the_apps(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, Rc::default());
+
+    cx.simulate_input("10/2");
+
+    assert_eq!(calc_text(&view, cx).as_deref(), Some("= 5"));
+    assert!(shows(cx, "calc"));
+    // アプリの候補は答えの行の下に今までどおり並ぶ
+    assert_eq!(shown(&view, cx), ["Interval Timer 10/2"]);
+    let (calc, app) = (
+        cx.debug_bounds("calc").unwrap(),
+        cx.debug_bounds("hit-0").unwrap(),
+    );
+    assert!(calc.bottom() <= app.top(), "答えの行がアプリの候補より上");
+    // 答えの行を選んでいる。↓ でアプリへ移れる
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state().selected_index()),
+        Some(0)
+    );
+    assert_eq!(selected(&view, cx), None);
+    cx.simulate_keystrokes("down");
+    assert_eq!(selected(&view, cx).as_deref(), Some("Interval Timer 10/2"));
+}
+
+#[gpui::test]
+fn enter_on_the_answer_copies_it_and_says_so(cx: &mut TestAppContext) {
+    let opener = Rc::new(FakeOpener::default());
+    let clipboard = Rc::new(FakePasteboard::default());
+    let (view, cx) = open_with_clipboard(cx, opener.clone(), clipboard.clone());
+    let events = events(&view, cx);
+
+    cx.simulate_input("(1200+34.5)*3");
+    assert_eq!(calc_text(&view, cx).as_deref(), Some("= 3,703.5"));
+    cx.simulate_keystrokes("enter");
+
+    // 貼り付けた先で数として読めるよう、「,」を付けずに入れる
+    assert_eq!(clipboard.content().as_deref(), Some("3703.5"));
+    assert!(opener.opened().is_empty());
+    assert_eq!(
+        view.read_with(cx, |v, _| v.notice().cloned()),
+        Some(Notice::Copied("3703.5".into()))
+    );
+    assert!(shows(cx, "launcher-notice"));
+    // 常駐の側が画面を隠せるよう、用が済んだことを知らせる
+    assert_eq!(*events.borrow(), [ScreenEvent::Done]);
+}
+
+#[gpui::test]
+fn clicking_the_answer_copies_it(cx: &mut TestAppContext) {
+    let clipboard = Rc::new(FakePasteboard::default());
+    let (_view, cx) = open_with_clipboard(cx, Rc::default(), clipboard.clone());
+
+    cx.simulate_input("２＊（３＋４）");
+    let row = cx.debug_bounds("calc").unwrap();
+    cx.simulate_click(row.center(), gpui::Modifiers::none());
+
+    assert_eq!(clipboard.content().as_deref(), Some("14"));
+}
+
+#[gpui::test]
+fn equals_prefix_hides_the_apps_and_says_what_cannot_be_read(cx: &mut TestAppContext) {
+    let clipboard = Rc::new(FakePasteboard::default());
+    let (view, cx) = open_with_clipboard(cx, Rc::default(), clipboard.clone());
+    let events = events(&view, cx);
+
+    cx.simulate_input("=10");
+    assert_eq!(calc_text(&view, cx).as_deref(), Some("= 10"));
+    // 「10」はアプリ「Interval Timer 10/2」にも一致するが、「=」で始めたのでアプリは出さない
+    assert!(shown(&view, cx).is_empty());
+    assert!(!shows(cx, "no-hits"));
+
+    cx.simulate_input("**3");
+    assert_eq!(
+        calc_text(&view, cx).as_deref(),
+        Some("5 文字目の「*」の前に数がありません")
+    );
+    // 答えが無いので、Enter では何も入れず、画面も隠さない
+    cx.simulate_keystrokes("enter");
+    assert_eq!(clipboard.content(), None);
+    assert!(events.borrow().is_empty());
+}
+
+#[gpui::test]
+fn dividing_by_zero_says_so_instead_of_an_answer(cx: &mut TestAppContext) {
+    let clipboard = Rc::new(FakePasteboard::default());
+    let (view, cx) = open_with_clipboard(cx, Rc::default(), clipboard.clone());
+
+    cx.simulate_input("100/(5-5)");
+
+    assert_eq!(calc_text(&view, cx).as_deref(), Some("0 では割れません"));
+    cx.simulate_keystrokes("enter");
+    assert_eq!(clipboard.content(), None);
+}
+
+#[gpui::test]
+fn app_names_and_half_typed_expressions_show_no_answer_row(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, Rc::default());
+
+    cx.simulate_input("1+");
+    assert_eq!(calc_text(&view, cx), None);
+    // 消してアプリの名前を打つ
+    cx.simulate_keystrokes("backspace backspace");
+    cx.simulate_input("mail");
+    assert_eq!(calc_text(&view, cx), None);
+    assert_eq!(selected(&view, cx).as_deref(), Some("メール"));
 }
