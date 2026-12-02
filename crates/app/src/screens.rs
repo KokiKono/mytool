@@ -14,7 +14,7 @@ use ::launcher::usage::{FileUsageStore, MemoryUsageStore};
 use ::launcher::{AppSource, DirSource, OpenCommand};
 use ::resident::Screen;
 use ::resident::place::{FilePlaceStore, Saved};
-use clipboard_history::History;
+use clipboard_history::{FilePinStore, History, MemoryPinStore};
 use gpui::{
     AnyView, App, AppContext, Application, Bounds, Pixels, Size, Window, WindowBounds,
     WindowHandle, WindowKind, WindowOptions, point, px, size,
@@ -164,8 +164,14 @@ pub fn open_demo(
                     .unwrap_or_else(|| panic!("MYTOOL_DEMO={name} は知らない値"));
                 let now: Clock = Rc::new(SystemTime::now);
                 cx.new(|cx| {
-                    let mut screen =
-                        ClipboardScreen::new(demo.history, demo.clipboard.clone(), now, cx);
+                    // デモのピン留めは作り物で、メモリにだけ置く。利用者のピン留めを読まず、書き込みもしない
+                    let mut screen = ClipboardScreen::with_pins(
+                        demo.history,
+                        Rc::new(MemoryPinStore::new(demo.pins)),
+                        demo.clipboard.clone(),
+                        now,
+                        cx,
+                    );
                     screen.ignore_os_input(cx);
                     screen.start_polling(cx);
                     screen.run_script(demo.steps, demo.clipboard, cx);
@@ -314,8 +320,10 @@ fn run_resident(screen: Option<&str>) {
         let screens = Screens {
             compose: cx.new(|cx| Composer::new(asker, store, cx)),
             clipboard: cx.new(|cx| {
-                let mut screen = ClipboardScreen::new(
+                // ピン留めだけを mytool のデータの置き場の下に保存する。履歴は保存しない
+                let mut screen = ClipboardScreen::with_pins(
                     History::default(),
+                    Rc::new(FilePinStore::new(&store::data_dir())),
                     clipboard::system_pasteboard(),
                     now,
                     cx,

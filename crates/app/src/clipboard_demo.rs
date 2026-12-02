@@ -1,10 +1,10 @@
 //! クリップボード履歴の画面を、作り物の履歴と決めておいた操作で動かす（スクリーンショットと動画用）。
-//! 本物のクリップボードは読みも書きもしない。
+//! 本物のクリップボードは読みも書きもしない。ピン留めはメモリにだけ置き、利用者のピン留めのファイルは読みも書きもしない。
 
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
-use clipboard_history::{FakePasteboard, History};
+use clipboard_history::{FakePasteboard, History, Pin};
 use gpui::Context;
 
 use crate::clipboard::ClipboardScreen;
@@ -18,6 +18,10 @@ pub enum Step {
     Up,
     Down,
     Enter,
+    /// ⌘P。選んでいる行をピン留めする（ピン留めの行なら外す）
+    TogglePin,
+    /// 検索欄を空にする
+    ClearSearch,
     /// ほかのアプリが文字列をコピーしたことにする。`types` は文字列のほかに載せる型（「履歴に残さないで」の印など）
     Copy {
         text: String,
@@ -28,6 +32,8 @@ pub enum Step {
 /// デモ 1 本分。
 pub struct Demo {
     pub history: History,
+    /// 最初からピン留めしてある作り物の文字列（ピン留めした順）
+    pub pins: Vec<Pin>,
     /// 画面が読む偽のクリップボード。台本の [`Step::Copy`] もここへ書く
     pub clipboard: Rc<FakePasteboard>,
     pub steps: Vec<Step>,
@@ -58,6 +64,31 @@ const FAKE_COPIES: &[(u64, &str)] = &[
         "長い文章の例: 一覧の 1 行に収まらない長さの文字列は、右端で切って末尾に省略の記号を付けます。時刻の列には重なりません。",
     ),
 ];
+
+/// 作り物のピン留め。左はピン留めしてから経った秒数（ピン留めした順に並べる）
+const FAKE_PINS: &[(u64, &str)] = &[
+    (
+        9 * 86_400,
+        "いつもお世話になっております。\n以下の件、ご確認をお願いいたします。",
+    ),
+    (6 * 86_400, "https://example.com/meeting/weekly"),
+    (2 * 86_400, "SELECT * FROM members WHERE id = ?;"),
+];
+
+/// 作り物のピン留め。最後にコピーした時刻はピン留めした時刻と同じにする
+pub fn fake_pins(now: SystemTime) -> Vec<Pin> {
+    FAKE_PINS
+        .iter()
+        .map(|(ago, text)| {
+            let at = now - Duration::from_secs(*ago);
+            Pin {
+                text: (*text).into(),
+                pinned_at: at,
+                copied_at: at,
+            }
+        })
+        .collect()
+}
 
 /// 作り物の履歴と、最後のコピーが残っている偽のクリップボード。常駐のデモ（`resident_demo`）でも使う
 pub fn fake_history(now: SystemTime) -> (History, Rc<FakePasteboard>) {
@@ -107,15 +138,53 @@ pub const FAKE_CONCEALED: &[(&str, &str)] = &[
 pub fn scenario(name: &str, now: SystemTime) -> Option<Demo> {
     let ms = Duration::from_millis;
     let (history, clipboard) = fake_history(now);
+    let mut pins = Vec::new();
     let steps = match name {
         "list" => vec![],
         "search" => vec![Step::Type("select".into())],
         "empty" => {
             return Some(Demo {
                 history: History::default(),
+                pins,
                 clipboard: Rc::new(FakePasteboard::default()),
                 steps: vec![],
             });
+        }
+        // ピン留めが 3 件ある一覧
+        "pins" => {
+            pins = fake_pins(now);
+            vec![]
+        }
+        // ピン留めと履歴の両方を「select」で絞り込んだところ
+        "pins-search" => {
+            pins = fake_pins(now);
+            vec![Step::Type("select".into())]
+        }
+        // 起動し直した直後。ピン留めだけが残り、履歴は空
+        "pins-only" => {
+            return Some(Demo {
+                history: History::default(),
+                pins: fake_pins(now),
+                clipboard: Rc::new(FakePasteboard::default()),
+                steps: vec![],
+            });
+        }
+        // 履歴の行を ⌘P でピン留めし、検索で両方から絞り込み、最後にピン留めを 1 つ外す
+        "pin" => {
+            pins = fake_pins(now)[..2].to_vec();
+            let pause = ms(900);
+            // record.sh は起動から 2 秒待って録り始めるので、最初の状態が映るよう間を置く
+            let mut steps = vec![Step::Wait(ms(2_500))];
+            // ピン留め 2 行の下の、履歴の 2 行目（SQL の文）まで降りる
+            for _ in 0..3 {
+                steps.extend([Step::Down, Step::Wait(ms(450))]);
+            }
+            steps.extend([Step::Wait(pause), Step::TogglePin, Step::Wait(ms(1_800))]);
+            steps.extend(typing("select", ms(200)));
+            steps.extend([Step::Wait(ms(1_800)), Step::ClearSearch, Step::Wait(pause)]);
+            // 一番上のピン留めを外すと、最後にコピーした時刻の位置で履歴に戻る
+            steps.extend([Step::TogglePin, Step::Wait(ms(2_000))]);
+            steps
         }
         "restore" => {
             // record.sh は起動から 2 秒待って録り始めるので、最初の状態が映るよう間を置く
@@ -146,6 +215,7 @@ pub fn scenario(name: &str, now: SystemTime) -> Option<Demo> {
     };
     Some(Demo {
         history,
+        pins,
         clipboard,
         steps,
     })
@@ -190,6 +260,10 @@ impl ClipboardScreen {
             Step::Up => self.select_previous(cx),
             Step::Down => self.select_next(cx),
             Step::Enter => self.restore_selected(cx),
+            Step::TogglePin => self.toggle_pin_selected(cx),
+            Step::ClearSearch => self
+                .search()
+                .update(cx, |search, cx| search.set_text(String::new(), cx)),
         }
     }
 }
