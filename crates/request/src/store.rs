@@ -41,6 +41,11 @@ impl RequestStore {
         }
     }
 
+    /// 条件書を置くフォルダ
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// 条件書を新しいファイルに書き、そのパスを返す。既存のファイルは上書きしない。
     pub fn save_at(&self, markdown: &str, now: SystemTime) -> io::Result<PathBuf> {
         fs::create_dir_all(&self.dir)?;
@@ -76,7 +81,7 @@ impl Store for RequestStore {
 }
 
 /// `conditions-20261106-074500Z` の形（UTC）。日付の crate を足さずに済ませるため UTC にしている。
-fn file_stem(now: SystemTime) -> String {
+pub fn file_stem(now: SystemTime) -> String {
     let secs = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let (days, rem) = (secs / 86_400, secs % 86_400);
     let (y, m, d) = civil_from_days(days as i64);
@@ -89,7 +94,7 @@ fn file_stem(now: SystemTime) -> String {
 }
 
 /// 1970-01-01 からの日数を年月日にする（Howard Hinnant の civil_from_days）。
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
+pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);

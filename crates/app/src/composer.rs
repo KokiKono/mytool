@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use chat_view::Line;
 use gpui::{
@@ -12,12 +12,18 @@ use gpui::{
     Window, actions, div, linear_color_stop, linear_gradient, point, prelude::*, px, rgb, rgba,
 };
 use request::place::{FileOpener, OpenCommand, Place};
+use request::saved::Library;
 use request::{
     Ask, AskError, Conversation, Notice, Received, Reply, Role, Ticket, restore_input, store::Store,
 };
 
 use crate::asker::Asker;
 use crate::text_area::{self, TextArea};
+
+mod saved_list;
+
+use saved_list::SavedList;
+pub use saved_list::{NoLibrary, SavedRow};
 
 actions!(composer, [NewRequest, CancelNewRequest]);
 
@@ -30,6 +36,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-n", NewRequest, Some(CONTEXT)),
         KeyBinding::new("escape", CancelNewRequest, Some(CONTEXT)),
     ]);
+    saved_list::bind_keys(cx);
 }
 
 /// 起動時に自動で流す操作。スクリーンショット用の画面の状態を作るために使う。
@@ -49,6 +56,12 @@ pub enum Step {
     NewRequest,
     /// 確かめる表示で「片付ける」を押す
     ConfirmNewRequest,
+    /// 見出しの「保存した条件書」を押す（⌘O と同じ）
+    OpenSavedList,
+    /// 一覧の行を選ぶ（上から 0 番目）
+    SelectSaved(usize),
+    /// 一覧を閉じて会話に戻る（Esc と同じ）
+    CloseSavedList,
 }
 
 /// 会話の背景色。一覧の上端のぼかしもこの色から透明へ変える
@@ -84,6 +97,14 @@ pub struct Composer {
     confirming: bool,
     /// 次に描くときにフォーカスを入れ直す。台本やクリックの処理にはウィンドウが無いので、描くときに移す
     refocus: bool,
+    /// 保存した条件書の置き場
+    library: Rc<dyn Library>,
+    /// 保存した条件書の一覧を開いているあいだの状態
+    saved: Option<SavedList>,
+    /// 一覧を開いているあいだのフォーカスの置き場。↑↓・Enter を入力欄でなく一覧で受ける
+    saved_focus: FocusHandle,
+    /// 一覧の日時の表記で「今日」を決める時計
+    now: Rc<dyn Fn() -> SystemTime>,
 }
 
 impl Composer {
@@ -106,6 +127,10 @@ impl Composer {
             _pause: None,
             confirming: false,
             refocus: false,
+            library: Rc::new(NoLibrary),
+            saved: None,
+            saved_focus: cx.focus_handle(),
+            now: Rc::new(SystemTime::now),
         }
     }
 
@@ -119,6 +144,8 @@ impl Composer {
         if self.confirming {
             return;
         }
+        // 一覧を開いたまま押されたら、一覧を閉じてから会話を片付ける
+        self.close_saved_list(cx);
         if self.conversation.needs_confirm_to_clear() {
             self.confirming = true;
             self.refocus = true;
@@ -266,10 +293,13 @@ impl Composer {
     }
 
     /// 入力欄にフォーカスを入れる。片付ける前に確かめる表示を出しているあいだは、
-    /// 打った文字が覆いの裏の入力欄に入って会話が進まないよう、画面そのものに置く
+    /// 打った文字が覆いの裏の入力欄に入って会話が進まないよう、画面そのものに置く。
+    /// 保存した条件書の一覧を開いているあいだは、↑↓・Enter を一覧で受けるよう一覧に置く
     pub fn focus_input(&self, window: &mut Window, cx: &mut App) {
         if self.confirming {
             window.focus(&self.focus_handle);
+        } else if self.saved.is_some() {
+            window.focus(&self.saved_focus);
         } else {
             window.focus(&self.input.focus_handle(cx));
         }
@@ -318,6 +348,9 @@ impl Composer {
             Some(Step::JumpToLatest) => self.jump_to_latest(cx),
             Some(Step::NewRequest) => self.new_request(cx),
             Some(Step::ConfirmNewRequest) => self.confirm_new_request(cx),
+            Some(Step::OpenSavedList) => self.open_saved_list(cx),
+            Some(Step::SelectSaved(ix)) => self.select_saved(ix, cx),
+            Some(Step::CloseSavedList) => self.close_saved_list(cx),
             None => return,
         }
         self.next_step(cx);
@@ -828,6 +861,7 @@ impl Render for Composer {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_send))
             .on_action(cx.listener(Self::on_new_request))
+            .on_action(cx.listener(Self::on_toggle_saved_list))
             .when(self.confirming, |root| {
                 root.on_action(cx.listener(Self::on_cancel_new_request))
             })
@@ -849,6 +883,7 @@ impl Render for Composer {
                             .text_color(rgb(0xb0b0b0))
                             .child("要望を条件書にする"),
                     )
+                    .child(self.render_saved_list_button(cx))
                     .child(
                         div()
                             .id("new-request")
@@ -872,59 +907,69 @@ impl Render for Composer {
                             ),
                     ),
             )
-            .child(self.render_log(empty, messages, waiting, unread))
-            .children(
-                self.conversation
-                    .notice()
-                    .cloned()
-                    .map(|notice| self.render_notice(&notice, cx)),
-            )
             .child(
+                // 会話・知らせ・入力欄。保存した条件書の一覧はこの上に重ね、見出しは残す
                 div()
-                    .p_4()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .h(px(19. * 5. + 16.))
-                            .p_2()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(rgb(0x4a4a4a))
-                            .bg(rgb(0x161616))
-                            .child(self.input.clone()),
+                    .child(self.render_log(empty, messages, waiting, unread))
+                    .children(
+                        self.conversation
+                            .notice()
+                            .cloned()
+                            .map(|notice| self.render_notice(&notice, cx)),
                     )
                     .child(
                         div()
+                            .p_4()
                             .flex()
-                            .flex_row()
-                            .items_center()
+                            .flex_col()
                             .gap_2()
                             .child(
                                 div()
-                                    .flex_1()
-                                    .text_xs()
-                                    .text_color(rgb(0x7a7a7a))
-                                    .child("Enter で改行 / ⌘Enter で送信"),
+                                    .h(px(19. * 5. + 16.))
+                                    .p_2()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgb(0x4a4a4a))
+                                    .bg(rgb(0x161616))
+                                    .child(self.input.clone()),
                             )
-                            .child(Self::button(
-                                "draft",
-                                "条件書にする",
-                                self.conversation.can_draft(),
-                                false,
-                                cx,
-                                Self::draft,
-                            ))
-                            .child(Self::button(
-                                "send",
-                                "送信",
-                                pending.is_none(),
-                                true,
-                                cx,
-                                Self::send,
-                            )),
-                    ),
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_xs()
+                                            .text_color(rgb(0x7a7a7a))
+                                            .child("Enter で改行 / ⌘Enter で送信"),
+                                    )
+                                    .child(Self::button(
+                                        "draft",
+                                        "条件書にする",
+                                        self.conversation.can_draft(),
+                                        false,
+                                        cx,
+                                        Self::draft,
+                                    ))
+                                    .child(Self::button(
+                                        "send",
+                                        "送信",
+                                        pending.is_none(),
+                                        true,
+                                        cx,
+                                        Self::send,
+                                    )),
+                            ),
+                    )
+                    .children(self.render_saved_list(cx)),
             )
             .when(self.confirming, |root| root.child(self.render_confirm(cx)))
     }

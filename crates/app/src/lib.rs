@@ -8,6 +8,7 @@ pub mod launcher_demo;
 pub mod resident;
 pub mod resident_demo;
 pub mod root;
+pub mod saved_list_demo;
 pub mod screens;
 pub mod text_area;
 
@@ -19,6 +20,8 @@ mod launcher_tests;
 mod new_request_tests;
 #[cfg(test)]
 mod resident_tests;
+#[cfg(test)]
+mod saved_list_tests;
 #[cfg(test)]
 mod screens_tests;
 #[cfg(test)]

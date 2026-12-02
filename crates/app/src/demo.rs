@@ -243,6 +243,35 @@ pub fn scenario(name: &str) -> Option<(ScriptedAssistant, Vec<Step>)> {
                 Step::JumpToLatest,
             ],
         ),
+        // 保存した条件書の一覧（⌘O）。会話と書きかけの文がある状態で開く。条件書は saved_list_demo の作り物
+        "saved-list" => {
+            let mut steps = two_sends();
+            steps.push(Step::Type(TYPING.into()));
+            steps.push(Step::OpenSavedList);
+            (vec![Behavior::Reply(AI_1), Behavior::Reply(AI_2)], steps)
+        }
+        // 保存した条件書が 0 件のときの一覧
+        "saved-list-empty" => (vec![], vec![Step::OpenSavedList]),
+        // 一覧を開いて行を選び、Esc で会話と書きかけの文のところへ戻るまでを録る台本
+        "saved-list-tour" => (
+            vec![Behavior::Reply(AI_1), Behavior::Reply(AI_2)],
+            vec![
+                Step::Send(USER_1.into()),
+                Step::Send(USER_2.into()),
+                Step::Type(TYPING.into()),
+                // 録り始める前に起動を待つ分も、会話が出たままにしておく
+                Step::Wait(READ * 6),
+                Step::OpenSavedList,
+                Step::Wait(READ * 2),
+                Step::SelectSaved(1),
+                Step::Wait(READ),
+                Step::SelectSaved(2),
+                Step::Wait(READ),
+                Step::SelectSaved(3),
+                Step::Wait(READ * 2),
+                Step::CloseSavedList,
+            ],
+        ),
         _ => return None,
     };
     Some((ScriptedAssistant::new(behaviors), steps))
