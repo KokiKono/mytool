@@ -483,7 +483,10 @@ fn copying_an_answer_hides_only_the_launcher_and_the_history_records_it(cx: &mut
     assert_eq!(s.presence.take(), ["bring_to_front", "yield_focus"]);
     // クリップボード履歴は、ランチャーが入れた答えも覚える
     let latest = s.clipboard.read_with(s.cx, |c, _| {
-        c.history().entries().first().map(|e| e.text.clone())
+        c.history()
+            .entries()
+            .first()
+            .and_then(|e| e.text().map(str::to_owned))
     });
     assert_eq!(latest.as_deref(), Some("1500"));
 }
