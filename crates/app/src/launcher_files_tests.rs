@@ -465,7 +465,9 @@ fn right_arrow_opens_the_folded_row_and_otherwise_moves_the_cursor(cx: &mut Test
         (v.state().shown_hit_count(), v.state().hits().len())
     });
     assert_eq!(shown, total);
-    assert_eq!(text(&view, cx), "co");
+    // ← で c と o の間に置いたカーソルが → で動いていなければ、x はその位置に入る
+    cx.simulate_input("x");
+    assert_eq!(text(&view, cx), "cxo");
 }
 
 #[gpui::test]

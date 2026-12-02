@@ -70,6 +70,9 @@ pub struct Launcher {
     files: Option<FileLookup>,
     /// 「ほかのアプリ N 件」の行を開いて、アプリの候補を全部出している。打ち直すと閉じる
     apps_expanded: bool,
+    /// ファイルが 0 件になっても、アプリをまとめたままにする。「ほかのアプリ」の行を選んでいる間に結果が届いたときに立てる。
+    /// 打ち直すと下ろす
+    keep_folded: bool,
 }
 
 impl Launcher {
@@ -92,6 +95,7 @@ impl Launcher {
             now,
             files: None,
             apps_expanded: false,
+            keep_folded: false,
         };
         this.refresh();
         this
@@ -164,6 +168,7 @@ impl Launcher {
             _ => None,
         };
         let selected_hit = self.selected_hit();
+        let on_more_apps = matches!(self.selected_row(), Some(Selected::MoreApps(_)));
         let Some(files) = self.files.as_mut() else {
             return false;
         };
@@ -174,6 +179,11 @@ impl Launcher {
         // アプリを順に見ている途中なので、まとめずに全部出したままにして、選んでいる行を見えるままにする
         if selected_hit.is_some_and(|hit| hit >= self.shown_hit_count()) {
             self.apps_expanded = true;
+        }
+        // 「ほかのアプリ」の行を選んでいる間にファイルが 0 件で届いても、まとめを解かない。解くと同じ位置にアプリが来て、
+        // 届いた瞬間の Enter で、選んでいなかったアプリを開いてしまう
+        if on_more_apps {
+            self.keep_folded = true;
         }
         if let Some(path) = selected_file {
             let first = self.row_of_file(0);
@@ -239,10 +249,12 @@ impl Launcher {
         true
     }
 
-    /// ファイルの候補が 1 件以上あり、アプリの候補が [`FOLDED_APPS_SHOWN`] 件より多く、まだ開いていないとき、アプリをまとめる。
+    /// ファイルの候補が 1 件以上あり（[`Self::keep_folded`] のときは 0 件でも）、アプリの候補が [`FOLDED_APPS_SHOWN`] 件より多く、まだ開いていないとき、アプリをまとめる。
     /// 1 件だけ余るときも同じ規則でまとめる（行の数は同じになるが、「上位 5 件」という見え方をいつも同じにする）
     fn folds_apps(&self) -> bool {
-        !self.apps_expanded && !self.file_hits().is_empty() && self.hits.len() > FOLDED_APPS_SHOWN
+        !self.apps_expanded
+            && (self.keep_folded || !self.file_hits().is_empty())
+            && self.hits.len() > FOLDED_APPS_SHOWN
     }
 
     /// 選んでいるアプリの行が、アプリの候補の何番目か
@@ -353,6 +365,7 @@ impl Launcher {
     fn refresh(&mut self) {
         self.selected = 0;
         self.apps_expanded = false;
+        self.keep_folded = false;
         let (calc, calc_only) = calc::row_for_query(&self.query);
         self.calc = calc;
         self.calc_only = calc_only;
@@ -1077,16 +1090,19 @@ mod tests {
 
     #[test]
     fn does_not_fold_an_expression() {
-        // 計算式ではファイルを引かないので、アプリは全部出す
-        let names = [
-            "Timer 1", "Timer 1a", "Timer 1b", "Timer 1c", "Timer 1d", "Timer 1e",
-        ];
+        // 「t1」に一致するアプリ 6 件とファイル 1 件でまとめた後、計算式「1+0」に打ち直す。
+        // 計算式ではファイルを引かず候補も消すので、答えの行の下にアプリ 6 件を全部出す
+        // 名前に「1+0」を含めて、計算式に打ち直してもアプリの候補に残るようにする
+        let names = ["T1+0", "T1+0a", "T1+0b", "T1+0c", "T1+0d", "T1+0e"];
         let mut l = with_home(&names);
+        type_and_deliver(&mut l, "t1", &["Documents/t1.txt"], Instant::now());
+        assert_eq!(l.folded_count(), 1);
         l.set_query("1+0");
         assert!(l.calc().is_some());
-        l.set_query("1");
+        assert!(l.file_hits().is_empty());
+        assert_eq!(l.hits().len(), 6);
         assert_eq!(l.folded_count(), 0);
-        assert_eq!(l.shown_hit_count(), l.hits().len());
+        assert_eq!(l.row_count(), 1 + 6);
     }
 
     #[test]
@@ -1118,5 +1134,28 @@ mod tests {
         assert!(l.deliver_files(&asked, Ok(vec!["/h/Documents/notes.txt".into()])));
         assert_eq!(l.folded_count(), 3);
         assert_eq!(l.selected().unwrap().name, "No3");
+    }
+
+    #[test]
+    fn keeps_the_folded_row_when_no_files_arrive_while_it_is_selected() {
+        // 「no」でまとめた後「No」に打ち直す。届くまでは前のファイルが残るのでまとめたまま。「ほかのアプリ」の行を選んだところへ 0 件が届く
+        let now = Instant::now();
+        let mut l = eight_apps();
+        type_and_deliver(&mut l, "no", &["Documents/notes.txt"], now);
+        let due = l.set_query_at("No", now).unwrap();
+        l.select(5);
+        assert_eq!(l.selected_row(), Some(Selected::MoreApps(3)));
+        let asked = l.poll_files(due).unwrap();
+        assert!(l.deliver_files(&asked, Ok(vec![])));
+        // まとめを解かず、「ほかのアプリ」の行を選んだまま。届いた瞬間の Enter でアプリを開かない
+        assert!(l.file_hits().is_empty());
+        assert_eq!(l.selected_row(), Some(Selected::MoreApps(3)));
+        assert_eq!(l.selected(), None);
+        // 開けば全部出る
+        assert!(l.expand_apps());
+        assert_eq!(l.folded_count(), 0);
+        // 打ち直すと、ファイルが無いので全部出す（基準 2 のとおり）
+        l.set_query_at("no", now);
+        assert_eq!(l.folded_count(), 0);
     }
 }

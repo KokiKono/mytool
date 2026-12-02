@@ -793,7 +793,7 @@ impl LauncherView {
             .into_any_element()
     }
 
-    /// アプリの候補の残りをまとめた「ほかのアプリ N 件」の行。選ぶと、Enter か → で開けることを右に出す
+    /// アプリの候補の残りをまとめた「ほかのアプリ N 件」の行。選んでいなくても開き方が分かるよう、右に「Enter か → で全部出す」をいつも出す
     fn render_more_apps(&self, folded: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
         let row_index = self.state.row_of_more_apps()?;
         let selected = self.state.selected_index() == Some(row_index);
