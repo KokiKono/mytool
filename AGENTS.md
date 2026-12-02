@@ -23,14 +23,16 @@ mytool は macOS 用の常駐ツールで、GPUI（Zed の UI フレームワー
 
 - `scripts/verify.sh` — fmt / clippy / test / 漏洩検査。全部通ること
 - `scripts/screenshot.sh <png>` — アプリを起動してウィンドウを撮る。見た目を変えたら撮って自分で見る
+- `scripts/record.sh <mov> [秒]` — アプリを起動してウィンドウの範囲を動画で録る。動きを変えたら録る
 
 ## HOOTL で動いているとき（`MYTOOL_HOOTL=1`）
 
-`scripts/hootl.sh` が回ごとの worktree（ブランチ `hootl/<日時>`）を作り、そこで起動している。
+`scripts/hootl.sh` が回ごとの worktree（ブランチ `hootl/<日時>-<条件書の名前>`）を作り、そこで対話なしで起動している。今回の条件は `$MYTOOL_RUN_DIR/CONDITIONS.md` にある。リポジトリ直下の `CONDITIONS.md` とは別物のことがある。
 
 - 人には質問しない。迷ったら、選んだ案・選ばなかった案・理由を `$MYTOOL_RUN_DIR/DECISIONS.md` に書いて先に進む
-- push・PR の作成はしない。コミットはしてよい（今のブランチで）
+- push・PR の作成はしない。コミットはしてよい（今のブランチで）。push と PR の作成は、回を起動した側が REPORT.md と media を読んで行う
+- PR に載せるスクリーンショットと動画は `$MYTOOL_RUN_DIR/media/` に置く。REPORT.md に、ファイルごとに何の状態を写したものかを書く。見た目や動きを変えた回では、変えた画面を必ず撮る
 - ハーネス（`scripts/`・`.claude/`・`.githooks/`・`.github/`・`.gitleaks.toml`・`.gitignore`・`rust-toolchain.toml`・rustfmt や clippy の設定・`.cargo/`・`CONDITIONS.md`・`AGENTS.md`・`CLAUDE.md`）は変えない。終了の判定は開始時点の内容と比べるので、変えると終われない。変える必要があると考えたら、理由を DECISIONS.md と REPORT.md に書いて人に委ねる
 - 終わる前に `auditor` サブエージェントを前面で起動し（バックグラウンドにしない）、終わるまで待ってから指摘を直す
 - `$MYTOOL_RUN_DIR/REPORT.md` に、受け入れ基準ごとの結果と確かめ方を書く。最後に「次の回に回すこと」の節を作り、見送ったものと、その回で測らないと分からなかったことを並べる（無ければ「なし」）
-- 上限（CONDITIONS.md の「## 上限」）は Stop hook が時間と `verify-history.jsonl` の件数で見ている。上限に達しても受け入れ基準を満たせないときは、`$MYTOOL_RUN_DIR/GIVEUP.md` に、どこで詰まったか・次に人が何を決めればよいかを書いて止まる
+- 上限（`$MYTOOL_RUN_DIR/CONDITIONS.md` の「## 上限」）は Stop hook が時間と `verify-history.jsonl` の件数で見ている。上限に達しても受け入れ基準を満たせないときは、`$MYTOOL_RUN_DIR/GIVEUP.md` に、どこで詰まったか・次に人が何を決めればよいかを書いて止まる

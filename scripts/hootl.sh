@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
-# HOOTL の 1 回分を起動する。起動したら終わるまで人は触らない。
-#   scripts/hootl.sh
-# 今の HEAD にある CONDITIONS.md の条件で、回ごとの worktree（../<repo>.hootl-<日時>、ブランチ hootl/<日時>）を
-# 作ってそこで走らせる。記録は runs/<日時>/ に残る（gitignore 済み。worktree を消しても残る）。
+# HOOTL の 1 回分を、対話なしで起動する。終わるまで人は触らない。
+#   scripts/hootl.sh [条件書] [分岐元]           新しい回を始める
+#   scripts/hootl.sh resume <runs/の回> <指示>   終わった回に指示を渡して、同じ会話の続きで直させる
+# 条件書を省くと今の HEAD にある CONDITIONS.md を、分岐元を省くと HEAD を使う。
+# 回ごとの worktree（../<repo>.hootl-<日時>-<条件書の名前>、ブランチ hootl/<同じ>）を作ってそこで走らせる。
+# 記録は runs/<同じ>/ に残る（gitignore 済み。worktree を消しても残る）。会話のログは log.jsonl。
+# 条件書は回ごとの記録に写して渡すので、並べて走らせても互いの条件書がぶつからない。
 #
 # 初回だけ、HOOTL 専用の claude の設定ディレクトリにログインしておく:
 #   CLAUDE_CONFIG_DIR=~/.config/mytool/claude claude auth login
@@ -27,34 +30,95 @@ if ! command -v cargo >/dev/null 2>&1; then
   done
 fi
 
+# claude を対話なしで走らせる。会話の ID を決めて渡し、resume で同じ会話の続きを始められるようにする
+# 対話なしなので、質問や権限の確認では止まらない（AskUserQuestion は設定で禁じ、auto モードは確認せず拒否する）
+run_claude() { # <会話の扱い（--session-id か --resume）> <指示文>
+  export PATH CLAUDE_CONFIG_DIR="$config_dir" CARGO_TARGET_DIR="$repo/target"
+  export MYTOOL_HOOTL=1 MYTOOL_RUN_DIR="$run_dir" MYTOOL_BASE="$base" MYTOOL_LIMIT_VERIFY="$max_verify"
+  MYTOOL_STARTED_AT="$(date +%s)"
+  export MYTOOL_STARTED_AT MYTOOL_LIMIT_SEC="$limit_sec"
+  rm -f "$run_dir/.notified" "$run_dir/.gate"
+  cd "$work"
+  echo "hootl: ${work}（ブランチ $(git branch --show-current)）で起動する。記録は $run_dir" >&2
+  # 長い回の途中で Mac が眠ると止まるので、claude が動いているあいだはスリープさせない
+  # --add-dir は値を複数取るので、後ろに別のオプションを置いて区切る
+  caffeinate -i claude -p "$2" \
+    "$1" "$session_id" \
+    --add-dir "$run_dir" \
+    --permission-mode auto \
+    --setting-sources project \
+    --strict-mcp-config \
+    --settings "$run_dir/harness/hootl-settings.json" \
+    --output-format stream-json --verbose >>"$run_dir/log.jsonl" || true
+  # 落ちた・利用上限に来たなど、Stop hook を通らずに終わったときも知らせる
+  if [[ ! -f "$run_dir/.notified" ]]; then
+    osascript -e "display notification \"止まった（Stop hook を通らずに）: $(basename "$run_dir")\" with title \"mytool HOOTL\"" >/dev/null 2>&1 || true
+  fi
+  # 起動した側（人や監督役のセッション）が結果をすぐ読めるよう、最後の返答と記録の場所を出す
+  jq -r 'select(.type == "result") | .result' "$run_dir/log.jsonl" | tail -n 1
+  for f in GIVEUP.md REPORT.md AUDIT.md; do
+    [[ -f "$run_dir/$f" ]] && echo "hootl: $run_dir/$f"
+  done
+  return 0
+}
+
+if [[ "${1:-}" == resume ]]; then
+  run_dir="$(cd "${2:?runs/ の回を指定する}" && pwd)"
+  note="${3:?渡す指示を書く}"
+  # 起動時に残した work・base・session_id・limit_sec・verify_per_round を読む
+  # shellcheck source=/dev/null
+  source "$run_dir/hootl.env"
+  : "${verify_per_round:?}"
+  # 直した後にもう一度監査させ、上限も今回の分として数え直す。前回の諦めの記録は残しておく
+  rm -f "$run_dir/AUDIT.md"
+  [[ -f "$run_dir/GIVEUP.md" ]] && mv "$run_dir/GIVEUP.md" "$run_dir/GIVEUP-$(date +%H%M%S).md"
+  done_runs="$({ wc -l <"$run_dir/verify-history.jsonl"; } 2>/dev/null || echo 0)"
+  max_verify=$((done_runs + verify_per_round))
+  run_claude --resume "前の作業への指示が届いた。指示に沿って直し、REPORT.md を更新し、auditor をもう一度前面で起動してから終わること。
+
+$note"
+  exit 0
+fi
+
+conditions="${1:-CONDITIONS.md}"
+base="$(git rev-parse "${2:-HEAD}^{commit}")" || die "分岐元 ${2:-HEAD} が見つからない"
+[[ -f "$conditions" ]] || die "条件書 $conditions が無い"
+
 # --- 起動前の検査。ここで落ちるものは、走らせてからエージェントに直させない
-for cmd in cargo gitleaks jq git claude caffeinate; do
+for cmd in cargo gitleaks jq git claude caffeinate uuidgen; do
   command -v "$cmd" >/dev/null 2>&1 || die "$cmd が見つからない"
 done
-[[ -z "$(git status --porcelain)" ]] ||
-  die "未コミットの変更がある。worktree は HEAD から作るので、条件書を含めてコミットしてから起動する"
+if [[ $# -eq 0 ]]; then
+  [[ -z "$(git status --porcelain)" ]] ||
+    die "未コミットの変更がある。worktree は HEAD から作るので、条件書を含めてコミットしてから起動する"
+fi
 deny="${MYTOOL_DENYLIST_FILE:-$HOME/.config/mytool/deny.txt}"
 grep -qvE '^[[:space:]]*(#|$)' "$deny" 2>/dev/null || die "禁止語リスト $deny が空（scripts/setup.sh）"
 CLAUDE_CONFIG_DIR="$config_dir" claude auth status >/dev/null 2>&1 ||
   die "HOOTL 用の claude にログインしていない: CLAUDE_CONFIG_DIR=$config_dir claude auth login"
 
-# 上限は CONDITIONS.md の「## 上限」から読み、stop-gate.sh が外から守る（エージェントの自己申告に任せない）
-limits="$(awk '/^## /{on = ($0 == "## 上限")} on' CONDITIONS.md)"
+# 上限は条件書の「## 上限」から読み、stop-gate.sh が外から守る（エージェントの自己申告に任せない）
+limits="$(awk '/^## /{on = ($0 == "## 上限")} on' "$conditions")"
 hours="$(grep -oE '[0-9]+(\.[0-9]+)? *時間' <<<"$limits" | head -1 | grep -oE '[0-9.]+' || true)"
 max_verify="$(grep -oE '実行 *[0-9]+ *回' <<<"$limits" | head -1 | grep -oE '[0-9]+' || true)"
 [[ -n "$hours" && -n "$max_verify" ]] ||
-  die "CONDITIONS.md の「## 上限」から時間と verify.sh の回数を読めない（例: 2 時間、または \`scripts/verify.sh\` の実行 40 回）"
+  die "$conditions の「## 上限」から時間と verify.sh の回数を読めない（例: 2 時間、または \`scripts/verify.sh\` の実行 40 回）"
+limit_sec="$(awk -v h="$hours" 'BEGIN { printf "%d", h * 3600 }')"
 
 # --- 回ごとの作業場所。普段のチェックアウトを占有せず、複数の回を並べて走らせられる
-ts="$(date +%Y%m%d-%H%M%S)"
-run_dir="$repo/runs/$ts"
-work="$(dirname "$repo")/$(basename "$repo").hootl-$ts"
-base="$(git rev-parse HEAD)"
-git worktree add --quiet -b "hootl/$ts" "$work" "$base"
+# 同じ秒に並べて起動しても名前がぶつからないよう、条件書の名前を足す
+name="$(date +%Y%m%d-%H%M%S)-$(basename "$conditions" .md)"
+run_dir="$repo/runs/$name"
+work="$(dirname "$repo")/$(basename "$repo").hootl-$name"
+session_id="$(uuidgen | tr '[:upper:]' '[:lower:]')"
+git worktree add --quiet -b "hootl/$name" "$work" "$base"
 mkdir -p "$run_dir/harness"
-cp CONDITIONS.md "$run_dir/CONDITIONS.md"
+cp "$conditions" "$run_dir/CONDITIONS.md"
 # hook と設定は開始時点の写しを使う。作業場所や普段のチェックアウトを書き換えても終わり方は変わらない
 cp scripts/hooks/stop-gate.sh .claude/hootl-settings.json "$run_dir/harness/"
+# resume が同じ場所・同じ会話・同じ上限で続けられるように残す
+declare -p work base session_id limit_sec >"$run_dir/hootl.env"
+echo "verify_per_round=$max_verify" >>"$run_dir/hootl.env"
 
 # 専用の設定ディレクトリでは初回の案内と信頼の確認が出て止まるので、済ませた扱いにしておく
 claude_json="$config_dir/.claude.json"
@@ -63,26 +127,4 @@ jq --arg p "$work" '.hasCompletedOnboarding = true | .projects[$p].hasTrustDialo
   "$claude_json" >"$claude_json.$$"
 mv "$claude_json.$$" "$claude_json"
 
-export PATH CLAUDE_CONFIG_DIR="$config_dir"
-export MYTOOL_HOOTL=1 MYTOOL_RUN_DIR="$run_dir" MYTOOL_BASE="$base" MYTOOL_LIMIT_VERIFY="$max_verify"
-MYTOOL_STARTED_AT="$(date +%s)"
-MYTOOL_LIMIT_SEC="$(awk -v h="$hours" 'BEGIN { printf "%d", h * 3600 }')"
-export MYTOOL_STARTED_AT MYTOOL_LIMIT_SEC
-# 普段のチェックアウトとビルド結果を共有する。worktree ごとに gpui を一から組むと数分かかる
-export CARGO_TARGET_DIR="$repo/target"
-
-cd "$work"
-echo "hootl: ${work}（ブランチ hootl/${ts}）で起動する。記録は $run_dir" >&2
-# 長い回の途中で Mac が眠ると止まるので、claude が動いているあいだはスリープさせない
-# --add-dir は値を複数取るので、後ろに別のオプションを置いて区切る
-caffeinate -i claude \
-  --add-dir "$run_dir" \
-  --permission-mode auto \
-  --setting-sources project \
-  --strict-mcp-config \
-  --settings "$run_dir/harness/hootl-settings.json" \
-  "CONDITIONS.md を読み、今回の条件を確認してから作業を始めてください。記録は $run_dir に残してください。" || true
-# 落ちた・利用上限に来た・人が止めたなど、Stop hook を通らずに終わったときも知らせる
-if [[ ! -f "$run_dir/.notified" ]]; then
-  osascript -e "display notification \"止まった（Stop hook を通らずに）: $ts\" with title \"mytool HOOTL\"" >/dev/null 2>&1 || true
-fi
+run_claude --session-id "$run_dir/CONDITIONS.md を読み、今回の条件を確認してから作業を始めてください。記録は $run_dir に残してください。"
