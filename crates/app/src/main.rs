@@ -6,6 +6,9 @@ use gpui::{
 };
 use mytool::asker::{Asker, OnThread};
 use mytool::composer::Composer;
+use mytool::resident::{self, Shell};
+use mytool::resident_demo::ResidentDemo;
+use mytool::root::Root;
 use mytool::{demo, text_area};
 use request::claude::ClaudeCli;
 use request::store::{self, RequestStore};
@@ -16,6 +19,7 @@ fn main() {
         return mytool::launcher::run(std::env::var("MYTOOL_DEMO").ok());
     }
     let demo = std::env::var("MYTOOL_DEMO").ok();
+    let screen = std::env::var("MYTOOL_SCREEN").ok();
     // デモはスクリーンショットを撮るための起動で、HOOTL が裏で何度も行う。人の作業中にキー入力を奪わないよう、
     // アプリを前面にしないパネルにする。ただの背面のウィンドウだと他のアプリに隠れ、macOS が描き直さなくなる
     let foreground = demo.is_none();
@@ -40,6 +44,16 @@ fn main() {
 
     Application::new().run(move |cx: &mut App| {
         text_area::bind_keys(cx);
+        // 通常の起動は Dock に出さず、メニューバーとショートカットから要望入力画面を出す
+        if foreground {
+            let shell = Shell {
+                menu: Box::new(::resident::macos::Tray::default()),
+                hotkey: Box::new(::resident::macos::Hotkey::default()),
+                presence: Rc::new(::resident::macos::App::new().expect("メインスレッドの外にいる")),
+            };
+            resident::start(cx, shell, move |cx| Composer::new(asker, store, cx));
+            return;
+        }
         let mut bounds = Bounds::centered(None, size(px(760.), px(640.)), cx);
         // デモのパネルは他のアプリより上に浮くので、人の作業の上に出ないよう画面の外に置く。
         // 全部を隠すと gpui が描画を止めて撮れなくなるが、macOS が画面の縁に端を残すので描かれ続ける
@@ -58,12 +72,19 @@ fn main() {
                 ..Default::default()
             },
             |window, cx| {
-                cx.new(|cx| {
+                let composer = cx.new(|cx| {
                     let mut composer = Composer::new(asker, store, cx);
                     composer.focus_input(window, cx);
                     composer.run_script(steps, cx);
                     composer
-                })
+                });
+                // MYTOOL_SCREEN=resident は、常駐の出す・隠すを要望入力画面ごと再現して見せる
+                let screen = match screen.as_deref() {
+                    None => composer.into(),
+                    Some("resident") => cx.new(|cx| ResidentDemo::new(composer, window, cx)).into(),
+                    Some(name) => panic!("MYTOOL_SCREEN={name} は知らない値"),
+                };
+                cx.new(|_| Root(screen))
             },
         )
         .expect("ウィンドウを開けなかった");
