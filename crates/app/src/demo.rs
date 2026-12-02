@@ -272,6 +272,38 @@ pub fn scenario(name: &str) -> Option<(ScriptedAssistant, Vec<Step>)> {
                 Step::CloseSavedList,
             ],
         ),
+        // 一覧で 2 行目の条件書を ⌘⌫ でゴミ箱へ移した直後。画面下に戻せる案内が 5 秒出ているうちに撮る
+        "saved-list-trashed" => (
+            vec![],
+            vec![Step::OpenSavedList, Step::SelectSaved(1), Step::TrashSaved],
+        ),
+        // 一覧を全部ゴミ箱へ移して空になった直後。空の一覧の案内と、戻せる案内が並ぶ
+        "saved-list-trashed-all" => (vec![], {
+            let mut steps = vec![Step::OpenSavedList];
+            steps.extend(std::iter::repeat_n(Step::TrashSaved, 7));
+            steps
+        }),
+        // 行を選んで ⌘⌫ でゴミ箱へ移し、⌘Z で元の行へ戻すまでを録る台本。最後の行を消すと 1 つ上が選ばれるところも見せる
+        "saved-list-trash-tour" => (
+            vec![],
+            vec![
+                // 録り始める前に起動を待つ分も、一覧を出したままにしておく
+                Step::OpenSavedList,
+                Step::Wait(READ * 6),
+                Step::SelectSaved(1),
+                Step::Wait(READ * 2),
+                Step::TrashSaved,
+                Step::Wait(READ * 3),
+                Step::UndoTrash,
+                Step::Wait(READ * 3),
+                Step::SelectSaved(6),
+                Step::Wait(READ * 2),
+                Step::TrashSaved,
+                Step::Wait(READ * 3),
+                Step::UndoTrash,
+                Step::Wait(READ * 3),
+            ],
+        ),
         _ => return None,
     };
     Some((ScriptedAssistant::new(behaviors), steps))

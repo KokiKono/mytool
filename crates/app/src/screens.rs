@@ -23,6 +23,7 @@ use gpui::{
 };
 use request::claude::ClaudeCli;
 use request::store::{self, RequestStore};
+use request::trash::SystemTrash;
 
 use crate::asker::{Asker, OnThread};
 use crate::clipboard::{self, ClipboardScreen, Clock};
@@ -322,7 +323,9 @@ fn demo_composer(name: &str, data_dir: &std::path::Path, cx: &mut App) -> gpui::
         let mut composer = Composer::new(Rc::new(assistant), store, cx);
         // 置き場所の表記も作り物のホームを基準にする
         composer.set_home(demo::home());
-        composer.set_library(saved_list_demo::library(name, data_dir, SystemTime::now()));
+        let (library, trash) = saved_list_demo::library(name, data_dir, SystemTime::now());
+        composer.set_library(library);
+        composer.set_trash(trash);
         composer.run_script(steps, cx);
         composer
     })
@@ -357,6 +360,8 @@ fn run_resident(screen: Option<&str>) {
             compose: cx.new(|cx| {
                 let mut composer = Composer::new(asker, store, cx);
                 composer.set_library(library);
+                // 一覧で消した条件書は、すぐには消さず macOS のゴミ箱へ移す
+                composer.set_trash(Rc::new(SystemTrash));
                 composer
             }),
             clipboard: cx.new(|cx| {

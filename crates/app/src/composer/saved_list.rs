@@ -1,18 +1,20 @@
 //! 要望入力画面の「保存した条件書」（⌘O）。会話の上に重ねて一覧と中身を出し、Esc で会話に戻る。
-//! 一覧の集め方・題の取り出し・日時の表記・選択の動きは `request::saved` にあり、ここは描くこととキーの受け取りだけにする。
+//! 一覧の集め方・題の取り出し・日時の表記・選択の動き・ゴミ箱へ移して戻す動きは `request::saved` にあり、
+//! ここは描くこととキーの受け取り、戻せる案内を 5 秒で消すことだけにする。
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use gpui::{
     AnyElement, App, ClickEvent, Context, IntoElement, KeyBinding, ScrollHandle, SharedString,
-    Window, actions, div, point, prelude::*, px, rgb,
+    Task, Window, actions, div, point, prelude::*, px, rgb,
 };
 use request::Role;
 use request::place::FileOpener;
 use request::saved::{self, Browser, Library, SavedDoc};
+use request::trash::Trash;
 
 use super::{BACKGROUND, Composer};
 
@@ -25,10 +27,18 @@ actions!(
         SelectNext,
         OpenSelected,
         RevealSelected,
+        TrashSelected,
+        UndoTrash,
     ]
 );
 
 pub(super) const CONTEXT: &str = "SavedList";
+
+/// ゴミ箱へ移した直後に、⌘Z で戻せると知らせておく長さ。過ぎたら案内を消し、⌘Z も効かなくする
+pub(super) const UNDO_WINDOW: Duration = Duration::from_secs(5);
+
+/// ゴミ箱へ移した直後に画面下へ出す案内。テストで探すために出す
+pub const TRASH_NOTICE: &str = "ゴミ箱に入れました";
 
 /// 一覧の幅。残りを中身に使う。長い題は折り返し、ファイル名（半角 30 文字ほど）は 1 行に収まる幅にしている
 const LIST_WIDTH: f32 = 300.;
@@ -43,6 +53,9 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-n", SelectNext, Some(CONTEXT)),
         KeyBinding::new("enter", OpenSelected, Some(CONTEXT)),
         KeyBinding::new("cmd-enter", RevealSelected, Some(CONTEXT)),
+        // クリップボード履歴の行を消すキーとそろえる
+        KeyBinding::new("cmd-backspace", TrashSelected, Some(CONTEXT)),
+        KeyBinding::new("cmd-z", UndoTrash, Some(CONTEXT)),
     ]);
 }
 
@@ -52,10 +65,12 @@ pub(super) struct SavedList {
     browser: Result<Browser, String>,
     /// 選んでいる条件書の中身。読めなかったときは `Err`
     preview: Option<Result<String, String>>,
-    /// 開く操作に失敗したときの知らせ
+    /// 開く・ゴミ箱へ移す・戻す操作に失敗したときの知らせ
     open_error: Option<String>,
     list_scroll: ScrollHandle,
     preview_scroll: ScrollHandle,
+    /// ゴミ箱へ移してから [`UNDO_WINDOW`] 経ったら、戻せる案内を消す。新しく移したり戻したりしたら捨てる
+    _forget: Option<Task<()>>,
 }
 
 /// 置き場が分からないときの一覧。テストで本物の置き場を読まないよう、`Composer::new` はこれで始める
@@ -74,6 +89,25 @@ impl Library for NoLibrary {
     }
 }
 
+/// ゴミ箱が分からないときのゴミ箱。テストで本物のゴミ箱へ移さないよう、`Composer::new` はこれで始める
+pub struct NoTrash;
+
+impl Trash for NoTrash {
+    fn trash(&self, path: &Path) -> io::Result<PathBuf> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("{} を移すゴミ箱が無い", path.display()),
+        ))
+    }
+
+    fn restore(&self, trashed: &Path, _original: &Path) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("{} を戻すゴミ箱が無い", trashed.display()),
+        ))
+    }
+}
+
 /// 一覧の 1 行に出すもの。テストで画面の中身を確かめるために出す
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SavedRow {
@@ -88,6 +122,11 @@ impl Composer {
     /// 一覧を読む置き場を差し替える。本物の起動では条件書の保存先、テストとデモでは偽物を使う
     pub fn set_library(&mut self, library: Rc<dyn Library>) {
         self.library = library;
+    }
+
+    /// 一覧で消した条件書を移すゴミ箱を差し替える。本物の起動では macOS のゴミ箱、テストとデモでは偽物を使う
+    pub fn set_trash(&mut self, trash: Rc<dyn Trash>) {
+        self.trash = trash;
     }
 
     /// 日時の表記で「今日」を決める時計と、利用者の地域の時刻と UTC との差（秒）を差し替える。
@@ -129,6 +168,7 @@ impl Composer {
             open_error: None,
             list_scroll: ScrollHandle::new(),
             preview_scroll: ScrollHandle::new(),
+            _forget: None,
         });
         self.load_preview();
         self.refocus = true;
@@ -155,21 +195,23 @@ impl Composer {
             .iter()
             .map(|doc| {
                 let when = saved::saved_label(doc.saved_at, now, offset);
-                // 一覧では「今回の条件:」の前置きを省く。右側の中身はファイルのまま出す
-                match doc.list_title() {
-                    Some(title) => SavedRow {
-                        title: title.to_string(),
-                        has_title: true,
-                        detail: when,
-                    },
-                    None => SavedRow {
-                        title: doc.file_name(),
-                        has_title: false,
-                        detail: format!("題なし · {when}"),
+                let (title, has_title) = row_title(doc);
+                SavedRow {
+                    title,
+                    has_title,
+                    detail: if has_title {
+                        when
+                    } else {
+                        format!("題なし · {when}")
                     },
                 }
             })
             .collect()
+    }
+
+    /// 直前にゴミ箱へ移した条件書の、一覧に出していた題。⌘Z で戻せるあいだだけ返す
+    pub fn trashed_saved_title(&self) -> Option<String> {
+        self.browser()?.removed().map(|doc| row_title(doc).0)
     }
 
     pub fn selected_saved_index(&self) -> Option<usize> {
@@ -181,6 +223,15 @@ impl Composer {
         match self.saved.as_ref()?.preview.as_ref()? {
             Ok(text) => Some(Ok(text)),
             Err(e) => Some(Err(e)),
+        }
+    }
+
+    /// 一覧の下に出すキーの説明。選べる条件書が無いときは、戻り方だけにする
+    pub fn saved_hint(&self) -> &'static str {
+        if self.browser().and_then(Browser::selected).is_some() {
+            "↑↓ で選ぶ / Enter で開く / ⌘Enter で Finder / ⌘⌫ でゴミ箱へ / esc で戻る"
+        } else {
+            "esc で会話に戻る"
         }
     }
 
@@ -211,6 +262,65 @@ impl Composer {
         self.run_on_selected(|opener, path| opener.reveal(path), "Finder で表示", cx);
     }
 
+    /// 選んでいる条件書をゴミ箱へ移す。選択は同じ位置の次の行（最後の行なら 1 つ上）へ移り、
+    /// 画面下に「ゴミ箱に入れました」を [`UNDO_WINDOW`] のあいだ出す
+    pub fn trash_selected_saved(&mut self, cx: &mut Context<Self>) {
+        let trash = self.trash.clone();
+        let Some(saved) = self.saved.as_mut() else {
+            return;
+        };
+        let Ok(browser) = saved.browser.as_mut() else {
+            return;
+        };
+        match browser.trash_selected(&*trash) {
+            Ok(false) => return,
+            Ok(true) => {
+                saved.open_error = None;
+                saved._forget = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(UNDO_WINDOW).await;
+                    let _ = this.update(cx, |this, cx| this.forget_trashed_saved(cx));
+                }));
+                self.show_selected();
+            }
+            Err(e) => saved.open_error = Some(format!("「ゴミ箱に入れる」に失敗した: {e}")),
+        }
+        cx.notify();
+    }
+
+    /// 直前にゴミ箱へ移した条件書を、一覧の元の行へ戻して選ぶ。戻せる案内を出しているあいだだけ効く
+    pub fn undo_trash_saved(&mut self, cx: &mut Context<Self>) {
+        let trash = self.trash.clone();
+        let Some(saved) = self.saved.as_mut() else {
+            return;
+        };
+        let Ok(browser) = saved.browser.as_mut() else {
+            return;
+        };
+        saved._forget = None;
+        match browser.undo_remove(&*trash) {
+            Ok(false) => return,
+            Ok(true) => {
+                saved.open_error = None;
+                self.show_selected();
+            }
+            Err(e) => saved.open_error = Some(format!("ゴミ箱から戻せなかった: {e}")),
+        }
+        cx.notify();
+    }
+
+    /// 戻せる案内を消し、⌘Z を効かなくする。ファイルはゴミ箱に残る
+    fn forget_trashed_saved(&mut self, cx: &mut Context<Self>) {
+        let Some(saved) = self.saved.as_mut() else {
+            return;
+        };
+        saved._forget = None;
+        if let Ok(browser) = saved.browser.as_mut()
+            && browser.forget_removed()
+        {
+            cx.notify();
+        }
+    }
+
     fn browser(&self) -> Option<&Browser> {
         self.saved.as_ref()?.browser.as_ref().ok()
     }
@@ -229,12 +339,25 @@ impl Composer {
         if !change(browser) {
             return;
         }
-        let ix = browser.selected_index().unwrap_or_default();
-        saved.list_scroll.scroll_to_item(ix);
-        saved.preview_scroll.set_offset(point(px(0.), px(0.)));
         saved.open_error = None;
-        self.load_preview();
+        self.show_selected();
         cx.notify();
+    }
+
+    /// 選びが変わった・行が増減したあとに、選んでいる行を見える位置へ送り、中身を読み直す
+    fn show_selected(&mut self) {
+        if let Some(saved) = self.saved.as_mut() {
+            if let Some(ix) = saved
+                .browser
+                .as_ref()
+                .ok()
+                .and_then(Browser::selected_index)
+            {
+                saved.list_scroll.scroll_to_item(ix);
+            }
+            saved.preview_scroll.set_offset(point(px(0.), px(0.)));
+        }
+        self.load_preview();
     }
 
     fn load_preview(&mut self) {
@@ -345,6 +468,10 @@ impl Composer {
                 .on_action(
                     cx.listener(|this, _: &RevealSelected, _, cx| this.reveal_selected_saved(cx)),
                 )
+                .on_action(
+                    cx.listener(|this, _: &TrashSelected, _, cx| this.trash_selected_saved(cx)),
+                )
+                .on_action(cx.listener(|this, _: &UndoTrash, _, cx| this.undo_trash_saved(cx)))
                 .absolute()
                 .top_0()
                 .left_0()
@@ -533,11 +660,7 @@ impl Composer {
     /// 一覧の下の操作の案内と、開く操作
     fn render_saved_footer(&self, saved: &SavedList, cx: &mut Context<Self>) -> AnyElement {
         let can_open = self.browser().and_then(Browser::selected).is_some();
-        let hint = if can_open {
-            "↑↓ で選ぶ / Enter で開く / ⌘Enter で Finder / esc で戻る"
-        } else {
-            "esc で会話に戻る"
-        };
+        let hint = self.saved_hint();
         div()
             .flex_none()
             .px_4()
@@ -547,6 +670,7 @@ impl Composer {
             .flex()
             .flex_col()
             .gap_1()
+            .children(self.render_trash_notice(cx))
             .children(saved.open_error.clone().map(|message| {
                 div()
                     .debug_selector(|| "saved-open-error".into())
@@ -561,10 +685,11 @@ impl Composer {
                     .items_center()
                     .gap_2()
                     .child(
+                        // 狭い窓では切らずに折り返し、右の操作と重ねない
                         div()
+                            .debug_selector(|| "saved-hint".into())
                             .flex_1()
                             .min_w_0()
-                            .truncate()
                             .text_xs()
                             .text_color(rgb(0x8a8a8a))
                             .child(hint),
@@ -589,5 +714,69 @@ impl Composer {
                     }),
             )
             .into_any_element()
+    }
+
+    /// ゴミ箱へ移した直後の案内。消した条件書の題と、戻す操作を並べる
+    fn render_trash_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let title = self.trashed_saved_title()?;
+        Some(
+            div()
+                .debug_selector(|| "saved-trash-notice".into())
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .rounded_md()
+                .bg(rgb(0x2e2e2e))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(rgb(0xe6e6e6))
+                        .child(TRASH_NOTICE),
+                )
+                // 長い題は切り、戻す操作を押し出さない
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(0x9a9a9a))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .id("saved-undo-trash")
+                        .debug_selector(|| "saved-undo-trash".into())
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .whitespace_nowrap()
+                        .px_2()
+                        .rounded_md()
+                        .bg(rgb(0x3a3a3a))
+                        .hover(|s| s.bg(rgb(0x474747)))
+                        .cursor_pointer()
+                        .child(div().text_xs().text_color(rgb(0xc8d6f0)).child("⌘Z"))
+                        .child(div().text_color(rgb(0xffffff)).child("で戻す"))
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.undo_trash_saved(cx)),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+/// 一覧に出す題と、題があるか。「今回の条件:」の前置きは省き（右側の中身はファイルのまま出す）、
+/// 題の無いファイルと省くと空になる題は、見分けが付くようファイル名を出す
+fn row_title(doc: &SavedDoc) -> (String, bool) {
+    match doc.list_title() {
+        Some(title) => (title.to_string(), true),
+        None => (doc.file_name(), false),
     }
 }

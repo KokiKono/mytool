@@ -1,6 +1,7 @@
-//! 「保存した条件書」の一覧を撮るための、作り物の条件書。ファイルには書かず、メモリにだけ置く。
-//! 利用者の置き場を読まないので、手元の本物の条件書が写ることはない。
+//! 「保存した条件書」の一覧を撮るための、作り物の条件書と作り物のゴミ箱。ファイルには書かず、メモリにだけ置く。
+//! 利用者の置き場を読まず、本物のゴミ箱にも触らないので、手元の本物の条件書が写ったり消えたりすることはない。
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -8,13 +9,27 @@ use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 use request::saved::{self, Library, SavedDoc};
-use request::store::{RequestStore, file_stem};
 
-/// メモリに置いた条件書。テストでも使う
+use crate::composer::NoTrash;
+use request::store::{RequestStore, file_stem};
+use request::trash::Trash;
+
+/// 作り物のゴミ箱の場所。ゴミ箱へ移した条件書は、この下に同じ名前で置いたことにする
+const TRASH_DIR: &str = "/demo/.Trash";
+
+/// メモリに置いた条件書。ゴミ箱の偽物も兼ね、ゴミ箱へ移したものは一覧から外して覚えておく。テストでも使う
 #[derive(Default)]
 pub struct MemoryLibrary {
     docs: Vec<SavedDoc>,
     texts: HashMap<PathBuf, String>,
+    /// ゴミ箱の中の場所 → ゴミ箱へ移した条件書
+    trashed: RefCell<HashMap<PathBuf, SavedDoc>>,
+    /// ゴミ箱へ移して、まだ戻していない条件書の元の場所
+    gone: RefCell<Vec<PathBuf>>,
+    /// 呼ばれたゴミ箱の操作（「trash 元の場所」「restore ゴミ箱の中 -> 元の場所」）。テストで確かめるために出す
+    pub trash_calls: RefCell<Vec<String>>,
+    /// 立てると、ゴミ箱へ移す操作を失敗させる
+    pub fail_trash: bool,
 }
 
 impl MemoryLibrary {
@@ -44,16 +59,58 @@ impl MemoryLibrary {
 
 impl Library for MemoryLibrary {
     fn list(&self) -> io::Result<Vec<SavedDoc>> {
-        let mut docs = self.docs.clone();
+        let gone = self.gone.borrow();
+        let mut docs: Vec<_> = self
+            .docs
+            .iter()
+            .filter(|doc| !gone.contains(&doc.path))
+            .cloned()
+            .collect();
         saved::sort_newest_first(&mut docs);
         Ok(docs)
     }
 
     fn read(&self, path: &Path) -> io::Result<String> {
+        if self.gone.borrow().iter().any(|p| p == path) {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "ゴミ箱へ移した"));
+        }
         self.texts
             .get(path)
             .cloned()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "無い"))
+    }
+}
+
+impl Trash for MemoryLibrary {
+    fn trash(&self, path: &Path) -> io::Result<PathBuf> {
+        self.trash_calls
+            .borrow_mut()
+            .push(format!("trash {}", path.display()));
+        if self.fail_trash {
+            return Err(io::Error::other("ゴミ箱へ移せない"));
+        }
+        let doc = self
+            .list()?
+            .into_iter()
+            .find(|doc| doc.path == path)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "無い"))?;
+        let trashed = Path::new(TRASH_DIR).join(path.file_name().unwrap_or_default());
+        self.trashed.borrow_mut().insert(trashed.clone(), doc);
+        self.gone.borrow_mut().push(path.to_path_buf());
+        Ok(trashed)
+    }
+
+    fn restore(&self, trashed: &Path, original: &Path) -> io::Result<()> {
+        self.trash_calls.borrow_mut().push(format!(
+            "restore {} -> {}",
+            trashed.display(),
+            original.display()
+        ));
+        if self.trashed.borrow_mut().remove(trashed).is_none() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "ゴミ箱に無い"));
+        }
+        self.gone.borrow_mut().retain(|p| p != original);
+        Ok(())
     }
 }
 
@@ -65,8 +122,9 @@ const NOTES: &str = "# 常駐の窓の大きさについてのメモ\n\n- 小さ
 const PREFIX_ONLY: &str = "# 今回の条件:\n\n## ゴール\n\n題を書き忘れた条件書\n";
 const MENU: &str = "# 今回の条件: 常駐アプリのメニューに、画面ごとのショートカットを出す\n\n## ゴール\n\nメニューバーのメニューを開くと、各画面を出すキーが分かる。\n\n## 受け入れ基準\n\n1. メニューの各項目の右に、その画面を出すキーを出す\n\n## やらないこと\n\n- メニューからキーを変えること\n";
 
-/// デモの台本 `name` で使う条件書の置き場。一覧の台本でなければ、デモの保存先（本物の置き場とは別）を読む
-pub fn library(name: &str, data_dir: &Path, now: SystemTime) -> Rc<dyn Library> {
+/// デモの台本 `name` で使う条件書の置き場とゴミ箱。一覧の台本でなければ、デモの保存先（本物の置き場とは別）を読み、
+/// ゴミ箱へは移さない（[`NoTrash`]）
+pub fn library(name: &str, data_dir: &Path, now: SystemTime) -> (Rc<dyn Library>, Rc<dyn Trash>) {
     let store = RequestStore::new(data_dir);
     let dir = store.dir().to_path_buf();
     let ago = |secs: u64| now - Duration::from_secs(secs);
@@ -74,7 +132,11 @@ pub fn library(name: &str, data_dir: &Path, now: SystemTime) -> Rc<dyn Library> 
     const HOUR: u64 = 60 * MIN;
     const DAY: u64 = 24 * HOUR;
     match name {
-        "saved-list" | "saved-list-tour" => {
+        "saved-list"
+        | "saved-list-tour"
+        | "saved-list-trashed"
+        | "saved-list-trash-tour"
+        | "saved-list-trashed-all" => {
             let mut library = MemoryLibrary::default();
             library.add(&dir, ago(25 * MIN), CALC);
             library.add(&dir, ago(DAY + 3 * HOUR), CLIPBOARD);
@@ -83,9 +145,13 @@ pub fn library(name: &str, data_dir: &Path, now: SystemTime) -> Rc<dyn Library> 
             library.add(&dir, ago(6 * DAY), PREFIX_ONLY);
             library.add(&dir, ago(9 * DAY), UNTITLED);
             library.add(&dir, ago(40 * DAY), MENU);
-            Rc::new(library)
+            let library = Rc::new(library);
+            (library.clone(), library)
         }
-        "saved-list-empty" => Rc::new(MemoryLibrary::default()),
-        _ => Rc::new(store),
+        "saved-list-empty" => {
+            let library = Rc::new(MemoryLibrary::default());
+            (library.clone(), library)
+        }
+        _ => (Rc::new(store), Rc::new(NoTrash)),
     }
 }

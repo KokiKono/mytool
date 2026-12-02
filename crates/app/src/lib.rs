@@ -31,6 +31,8 @@ mod resident_tests;
 #[cfg(test)]
 mod saved_list_tests;
 #[cfg(test)]
+mod saved_list_trash_tests;
+#[cfg(test)]
 mod screens_tests;
 #[cfg(test)]
 mod settings_tests;

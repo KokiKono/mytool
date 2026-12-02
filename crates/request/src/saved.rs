@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::store::{RequestStore, civil_from_days};
+use crate::trash::Trash;
 
 /// 一覧の 1 行。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -208,17 +209,33 @@ pub fn local_offset(at: SystemTime) -> i64 {
     }
 }
 
-/// 一覧で選んでいる行。GPUI に依存しない部分として、選択の動きだけを持つ。
+/// 一覧で選んでいる行。GPUI に依存しない部分として、選択の動きと、ゴミ箱へ移す・戻す動きを持つ。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Browser {
     docs: Vec<SavedDoc>,
     selected: usize,
+    /// 直前にゴミ箱へ移した 1 件。⌘Z で戻せるのはこれだけ
+    removed: Option<Removed>,
+}
+
+/// ゴミ箱へ移した条件書と、戻すのに要る場所。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Removed {
+    doc: SavedDoc,
+    /// 一覧の何行目にあったか。戻すときに同じ行へ入れる
+    index: usize,
+    /// ゴミ箱の中での場所。同じ名前が既にあると OS が名前を変えるので、元の名前とは限らない
+    trashed: PathBuf,
 }
 
 impl Browser {
     /// 一番新しい条件書を選んだ状態で始める
     pub fn new(docs: Vec<SavedDoc>) -> Self {
-        Self { docs, selected: 0 }
+        Self {
+            docs,
+            selected: 0,
+            removed: None,
+        }
     }
 
     pub fn docs(&self) -> &[SavedDoc] {
@@ -253,6 +270,48 @@ impl Browser {
             Some(ix) => self.select(ix),
             None => false,
         }
+    }
+
+    /// 選んでいる条件書をゴミ箱へ移し、一覧から外す。選択は同じ位置の次の行へ移り、最後の行を消したときは 1 つ上へ移る。
+    /// 移したものは [`Browser::undo_remove`] で戻せるよう覚え、その前に覚えていたものは忘れる（戻せるのは直前の 1 件だけ）。
+    /// 何も選んでいなければ何もせず偽。ゴミ箱へ移せなかったときは、一覧も覚えていたものもそのままにして失敗を返す
+    pub fn trash_selected(&mut self, trash: &dyn Trash) -> io::Result<bool> {
+        let Some(doc) = self.docs.get(self.selected) else {
+            return Ok(false);
+        };
+        let trashed = trash.trash(&doc.path)?;
+        let index = self.selected;
+        let doc = self.docs.remove(index);
+        self.selected = index.min(self.docs.len().saturating_sub(1));
+        self.removed = Some(Removed {
+            doc,
+            index,
+            trashed,
+        });
+        Ok(true)
+    }
+
+    /// 直前にゴミ箱へ移した条件書。戻せるあいだだけ返す
+    pub fn removed(&self) -> Option<&SavedDoc> {
+        self.removed.as_ref().map(|r| &r.doc)
+    }
+
+    /// 直前にゴミ箱へ移したものを忘れ、もう戻せないようにする。ファイルはゴミ箱に残る
+    pub fn forget_removed(&mut self) -> bool {
+        self.removed.take().is_some()
+    }
+
+    /// 直前にゴミ箱へ移した条件書を元の場所へ戻し、一覧の元の行に入れて選ぶ。戻すものが無ければ偽。
+    /// 戻せなかったとき（ゴミ箱を空にした・同じ名前のファイルが置かれた）も、もう一度試しても戻せないので忘れる
+    pub fn undo_remove(&mut self, trash: &dyn Trash) -> io::Result<bool> {
+        let Some(removed) = self.removed.take() else {
+            return Ok(false);
+        };
+        trash.restore(&removed.trashed, &removed.doc.path)?;
+        let index = removed.index.min(self.docs.len());
+        self.docs.insert(index, removed.doc);
+        self.selected = index;
+        Ok(true)
     }
 }
 
@@ -514,6 +573,182 @@ mod tests {
         assert!(!browser.select(0));
         assert!(!browser.select(3));
         assert_eq!(browser.selected_index(), Some(0));
+    }
+
+    /// 呼ばれた順に覚える偽物のゴミ箱。`fail_trash`・`fail_restore` を立てると、その操作を失敗させる
+    #[derive(Default)]
+    struct FakeTrash {
+        calls: std::cell::RefCell<Vec<String>>,
+        fail_trash: bool,
+        fail_restore: bool,
+    }
+
+    impl Trash for FakeTrash {
+        fn trash(&self, path: &Path) -> io::Result<PathBuf> {
+            self.calls
+                .borrow_mut()
+                .push(format!("trash {}", path.display()));
+            if self.fail_trash {
+                return Err(io::Error::other("移せない"));
+            }
+            Ok(Path::new("/Trash").join(path))
+        }
+
+        fn restore(&self, trashed: &Path, original: &Path) -> io::Result<()> {
+            self.calls.borrow_mut().push(format!(
+                "restore {} -> {}",
+                trashed.display(),
+                original.display()
+            ));
+            if self.fail_restore {
+                return Err(io::Error::other("戻せない"));
+            }
+            Ok(())
+        }
+    }
+
+    fn names(browser: &Browser) -> Vec<String> {
+        browser.docs().iter().map(SavedDoc::file_name).collect()
+    }
+
+    #[test]
+    fn trashing_selects_the_next_row_at_the_same_position() {
+        let trash = FakeTrash::default();
+        let mut browser = Browser::new(vec![doc("a"), doc("b"), doc("c")]);
+        browser.select(1);
+
+        assert!(browser.trash_selected(&trash).unwrap());
+
+        assert_eq!(names(&browser), ["a", "c"]);
+        // b があった 2 行目に、次の c が来て選ばれる
+        assert_eq!(browser.selected_index(), Some(1));
+        assert_eq!(browser.selected().unwrap().path, PathBuf::from("c"));
+        assert_eq!(browser.removed().unwrap().path, PathBuf::from("b"));
+        assert_eq!(*trash.calls.borrow(), ["trash b"]);
+    }
+
+    #[test]
+    fn trashing_the_last_row_selects_the_one_above() {
+        let trash = FakeTrash::default();
+        let mut browser = Browser::new(vec![doc("a"), doc("b"), doc("c")]);
+        browser.select(2);
+
+        assert!(browser.trash_selected(&trash).unwrap());
+
+        assert_eq!(names(&browser), ["a", "b"]);
+        assert_eq!(browser.selected().unwrap().path, PathBuf::from("b"));
+    }
+
+    #[test]
+    fn trashing_everything_leaves_an_empty_list() {
+        let trash = FakeTrash::default();
+        let mut browser = Browser::new(vec![doc("a"), doc("b")]);
+
+        assert!(browser.trash_selected(&trash).unwrap());
+        assert!(browser.trash_selected(&trash).unwrap());
+
+        assert!(browser.docs().is_empty());
+        assert_eq!(browser.selected_index(), None);
+        // 空の一覧では何もしない。最後に消したものは戻せるまま
+        assert!(!browser.trash_selected(&trash).unwrap());
+        assert_eq!(browser.removed().unwrap().path, PathBuf::from("b"));
+        assert_eq!(*trash.calls.borrow(), ["trash a", "trash b"]);
+    }
+
+    #[test]
+    fn undo_puts_the_doc_back_at_its_row_and_selects_it() {
+        let trash = FakeTrash::default();
+        let mut browser = Browser::new(vec![doc("a"), doc("b"), doc("c")]);
+        browser.select(1);
+        browser.trash_selected(&trash).unwrap();
+        // 消した後に選びを動かしても、元の 2 行目へ戻る
+        browser.select(0);
+
+        assert!(browser.undo_remove(&trash).unwrap());
+
+        assert_eq!(names(&browser), ["a", "b", "c"]);
+        assert_eq!(browser.selected().unwrap().path, PathBuf::from("b"));
+        assert_eq!(browser.removed(), None);
+        assert_eq!(*trash.calls.borrow(), ["trash b", "restore /Trash/b -> b"]);
+        // 戻せるのは 1 回だけ
+        assert!(!browser.undo_remove(&trash).unwrap());
+    }
+
+    #[test]
+    fn undo_after_emptying_the_list_and_at_the_end() {
+        let trash = FakeTrash::default();
+        let mut browser = Browser::new(vec![doc("a")]);
+        browser.trash_selected(&trash).unwrap();
+        assert!(browser.undo_remove(&trash).unwrap());
+        assert_eq!(names(&browser), ["a"]);
+        assert_eq!(browser.selected_index(), Some(0));
+
+        let mut browser = Browser::new(vec![doc("a"), doc("b")]);
+        browser.select(1);
+        browser.trash_selected(&trash).unwrap();
+        assert!(browser.undo_remove(&trash).unwrap());
+        assert_eq!(names(&browser), ["a", "b"]);
+        assert_eq!(browser.selected_index(), Some(1));
+    }
+
+    #[test]
+    fn only_the_last_trashed_doc_can_be_put_back() {
+        let trash = FakeTrash::default();
+        let mut browser = Browser::new(vec![doc("a"), doc("b"), doc("c")]);
+        browser.trash_selected(&trash).unwrap();
+        browser.trash_selected(&trash).unwrap();
+
+        assert!(browser.undo_remove(&trash).unwrap());
+        assert!(!browser.undo_remove(&trash).unwrap());
+
+        assert_eq!(names(&browser), ["b", "c"]);
+        assert_eq!(browser.selected().unwrap().path, PathBuf::from("b"));
+    }
+
+    #[test]
+    fn a_forgotten_doc_cannot_be_put_back() {
+        let trash = FakeTrash::default();
+        let mut browser = Browser::new(vec![doc("a"), doc("b")]);
+        browser.trash_selected(&trash).unwrap();
+
+        assert!(browser.forget_removed());
+        assert!(!browser.forget_removed());
+        assert!(!browser.undo_remove(&trash).unwrap());
+
+        assert_eq!(names(&browser), ["b"]);
+        assert_eq!(*trash.calls.borrow(), ["trash a"]);
+    }
+
+    #[test]
+    fn a_failed_trash_keeps_the_list_and_the_last_removed() {
+        let mut browser = Browser::new(vec![doc("a"), doc("b"), doc("c")]);
+        browser.trash_selected(&FakeTrash::default()).unwrap();
+        let failing = FakeTrash {
+            fail_trash: true,
+            ..FakeTrash::default()
+        };
+
+        assert!(browser.trash_selected(&failing).is_err());
+
+        assert_eq!(names(&browser), ["b", "c"]);
+        assert_eq!(browser.selected().unwrap().path, PathBuf::from("b"));
+        assert_eq!(browser.removed().unwrap().path, PathBuf::from("a"));
+    }
+
+    #[test]
+    fn a_failed_undo_keeps_the_list_and_forgets_the_doc() {
+        let failing = FakeTrash {
+            fail_restore: true,
+            ..FakeTrash::default()
+        };
+        let mut browser = Browser::new(vec![doc("a"), doc("b")]);
+        browser.trash_selected(&failing).unwrap();
+
+        assert!(browser.undo_remove(&failing).is_err());
+
+        assert_eq!(names(&browser), ["b"]);
+        assert_eq!(browser.selected_index(), Some(0));
+        assert_eq!(browser.removed(), None);
     }
 
     #[test]
