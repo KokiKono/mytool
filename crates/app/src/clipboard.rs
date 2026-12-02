@@ -1,6 +1,7 @@
 //! クリップボード履歴の画面。履歴とピン留めの規則・保存と、画像の縮小は `clipboard_history` にあり、
 //! ここは見た目と操作と、縮小画像を裏で作って覚えておくことだけを持つ。行を消す・戻す規則（戻せる時間など）も
 //! `clipboard_history::Shelf` にあり、ここは消した直後の案内を出して、時間が来たら消すだけ。
+//! 右側のプレビューに出す時刻・文字数の書き方と、検索に一致した部分の位置も `clipboard_history::detail` にある。
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -8,13 +9,14 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use clipboard_history::{
-    Clip, Content, History, Item, Listing, MemoryPinStore, NEWLINE_MARK, Observed, PREVIEW_CHARS,
-    Pasteboard, PinStore, Shelf, UNDO_WINDOW, relative_time,
+    Clip, ClipImage, Content, History, Item, Listing, MemoryPinStore, NEWLINE_MARK, Observed,
+    PREVIEW_CHARS, Pasteboard, PinStore, Shelf, TimeZone, UNDO_WINDOW, char_count_label,
+    copied_at_label, cut_notice, detail_text, match_ranges, relative_time,
 };
 use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
     HighlightStyle, Image, ImageFormat, IntoElement, KeyBinding, ObjectFit, Pixels, Render,
-    ScrollHandle, SharedString, StyledText, Subscription, Task, Window, actions, div, img,
+    ScrollHandle, SharedString, StyledText, Subscription, Task, Window, actions, div, img, point,
     prelude::*, px, rgb,
 };
 
@@ -47,11 +49,28 @@ pub type Clock = Rc<dyn Fn() -> SystemTime>;
 /// クリップボードを見に行く間隔。
 pub const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
-/// 行の右端に置く時刻（「23 時間前」まで）の幅と、本文との間。
-const AGE_WIDTH: Pixels = px(88.);
+/// 左の一覧の幅。窓（幅 640）の残りを右のプレビューにする。一覧の行に 30 字ほど（全角なら 15 字ほど）残しつつ、
+/// プレビューにも 1 行 30 字ほど出せる分け方
+pub const LIST_WIDTH: Pixels = px(360.);
 
-/// 時刻の左に置く、ピン留めの付け外しの印（「ピン留め」「外す」）の幅。
-const PIN_WIDTH: Pixels = px(76.);
+/// 右のプレビューの、余白（左右 12 ずつ）と区切り線（1）を除いた中身の幅。画像の大きさをここから決める
+const DETAIL_INNER_WIDTH: f32 = 640. - 360. - 2. * 12. - 1.;
+
+/// プレビューに出す画像の高さの上限。縦長の画像でも、下の大きさがスクロールせずに見えるように
+const DETAIL_IMAGE_MAX_HEIGHT: f32 = 300.;
+
+/// プレビューの画像を作るときの大きさ（枠の 2 倍。Retina の画面でもぼやけないように）
+const DETAIL_PIXELS: u32 = 2 * DETAIL_IMAGE_MAX_HEIGHT as u32;
+
+/// 一覧の行の本文に使える幅（時刻とピン留めの印の分を引く前）。一覧の左右の余白（8 ずつ）と、行の左右の余白（12 ずつ）を引いた幅
+const ROW_TEXT_WIDTH: Pixels = px(360. - 2. * 8. - 2. * 12.);
+
+/// 行の右端に置く時刻（「23 時間前」まで）の幅と、本文との間。
+const AGE_WIDTH: Pixels = px(68.);
+
+/// 時刻の左に置く、ピン留めの付け外しの印（「ピン留め」「外す」）の幅。選んでいる行とマウスを載せた行にだけ
+/// 場所を空ける（ほかの行は本文をその分長く出す）
+const PIN_WIDTH: Pixels = px(70.);
 
 /// 画像の行に出す縮小画像の枠の大きさ。
 const THUMB_WIDTH: Pixels = px(64.);
@@ -86,6 +105,35 @@ enum Thumbnail {
     Failed,
 }
 
+/// 右のプレビューの表示。選んでいる行の中身を全部出す
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Preview {
+    pub body: PreviewBody,
+    /// コピーした時刻（「今日 5:17」）
+    pub copied_at: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreviewBody {
+    Text {
+        /// 改行もそのまま残した本文（長すぎれば先頭だけ）
+        text: String,
+        /// 本文の中で検索語に一致した部分（バイトの範囲）
+        matches: Vec<std::ops::Range<usize>>,
+        /// 「1,234 文字」。切ったときも元の文字数
+        count: String,
+        /// [`clipboard_history::DETAIL_CHARS_LIMIT`] で切ったなら true
+        cut: bool,
+    },
+    Image {
+        hash: u64,
+        width: u32,
+        height: u32,
+        /// 「1280×720」
+        size: String,
+    },
+}
+
 /// 一覧の 1 行分の表示。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
@@ -114,11 +162,19 @@ pub struct ClipboardScreen {
     hint: Option<&'static str>,
     /// 履歴の画像の縮小画像。鍵は画像の hash
     thumbnails: HashMap<u64, Thumbnail>,
+    /// プレビューに出す大きめの画像。選んだ画像の分だけ作る。鍵は画像の hash
+    detail_images: HashMap<u64, Thumbnail>,
+    /// マウスを載せている行。その行の本文はピン留めの印の分だけ短くする
+    hovered: Option<usize>,
+    /// コピーした時刻を「今日 5:17」の形にするときの地域の時差
+    zone: Rc<dyn TimeZone>,
     /// ピン留めを読めなかった・保存できなかったときの知らせ。次に保存できたら消す
     pin_error: Option<String>,
     /// 消した行を戻せる時間が過ぎたら案内を消す。次の行を消すと置き換わる（前の分は捨てる）
     _undo_timer: Option<Task<()>>,
     list: ScrollHandle,
+    /// プレビューの本文のスクロール。選び直すと先頭に戻す
+    detail: ScrollHandle,
     focus_handle: FocusHandle,
     _poll: Option<Task<()>>,
     _search_changed: Subscription,
@@ -177,6 +233,9 @@ impl ClipboardScreen {
             restored: None,
             hint: None,
             thumbnails: HashMap::new(),
+            detail_images: HashMap::new(),
+            hovered: None,
+            zone: system_time_zone(),
             pin_error: load_error.map(|e| {
                 // 退避して作り直すのは、中身を読めないとき（壊れている・知らない形）だけ
                 if e.kind() == std::io::ErrorKind::InvalidData {
@@ -187,6 +246,7 @@ impl ClipboardScreen {
             }),
             _undo_timer: None,
             list: ScrollHandle::new(),
+            detail: ScrollHandle::new(),
             focus_handle: cx.focus_handle(),
             _poll: None,
             _search_changed: search_changed,
@@ -202,6 +262,11 @@ impl ClipboardScreen {
 
     pub fn shelf(&self) -> &Shelf {
         &self.shelf
+    }
+
+    /// コピーした時刻の日付を区切る地域の時差を変える（テストで決まった時差にする）
+    pub fn set_time_zone(&mut self, zone: Rc<dyn TimeZone>) {
+        self.zone = zone;
     }
 
     pub fn pin_error(&self) -> Option<&str> {
@@ -247,6 +312,8 @@ impl ClipboardScreen {
             .filter_map(|e| e.content.image().cloned())
             .collect();
         self.thumbnails
+            .retain(|hash, _| images.iter().any(|i| i.hash() == *hash));
+        self.detail_images
             .retain(|hash, _| images.iter().any(|i| i.hash() == *hash));
         for image in images {
             let hash = image.hash();
@@ -324,6 +391,7 @@ impl ClipboardScreen {
             self.refresh_matches();
             self.refresh_thumbnails(cx);
             self.selected = 0;
+            self.scroll_detail_to_top();
         }
         cx.notify();
     }
@@ -346,6 +414,12 @@ impl ClipboardScreen {
     fn select(&mut self, row: usize) {
         self.selected = row;
         self.list.scroll_to_item(self.child_index(row));
+        self.scroll_detail_to_top();
+    }
+
+    /// プレビューを先頭から見せる。前に選んでいた行の途中の位置のまま、別の行の中身を出さないように
+    fn scroll_detail_to_top(&self) {
+        self.detail.set_offset(point(px(0.), px(0.)));
     }
 
     /// 上から `row` 行目が、一覧の子要素の何番目か。見出し（「ピン留め」「履歴」）の分だけずれる
@@ -375,6 +449,83 @@ impl ClipboardScreen {
                 })
             })
             .collect()
+    }
+
+    /// 選んでいる行のプレビュー。行が無ければ `None`
+    pub fn preview(&self) -> Option<Preview> {
+        let item = self.matches.get(self.selected)?;
+        let (clip, copied_at) = self.shelf.get(item)?;
+        let body = match clip {
+            Clip::Text(text) => {
+                let detail = detail_text(text);
+                PreviewBody::Text {
+                    matches: match_ranges(&detail.text, &self.query),
+                    text: detail.text,
+                    count: char_count_label(text),
+                    cut: detail.cut,
+                }
+            }
+            Clip::Image(image) => PreviewBody::Image {
+                hash: image.hash(),
+                width: image.width(),
+                height: image.height(),
+                size: image.size_label(),
+            },
+        };
+        Some(Preview {
+            body,
+            copied_at: copied_at_label(copied_at, (self.now)(), &*self.zone),
+        })
+    }
+
+    /// プレビューの画像を作り終えた画像の hash（テスト用）
+    pub fn ready_detail_images(&self) -> Vec<u64> {
+        let mut ready: Vec<_> = self
+            .detail_images
+            .iter()
+            .filter(|(_, t)| matches!(t, Thumbnail::Ready(_)))
+            .map(|(h, _)| *h)
+            .collect();
+        ready.sort();
+        ready
+    }
+
+    /// 選んでいる行が画像なら、プレビューに出す大きめの画像を、まだ無ければ裏で作る
+    fn request_detail_image(&mut self, cx: &mut Context<Self>) {
+        let Some(image) = self
+            .matches
+            .get(self.selected)
+            .and_then(|item| self.shelf.get(item))
+            .and_then(|(clip, _)| match clip {
+                Clip::Image(image) => Some(image.clone()),
+                Clip::Text(_) => None,
+            })
+        else {
+            return;
+        };
+        let hash = image.hash();
+        if self.detail_images.contains_key(&hash) {
+            return;
+        }
+        self.detail_images.insert(hash, Thumbnail::Pending);
+        let made = cx
+            .background_executor()
+            .spawn(async move { ClipImage::thumbnail(&image, DETAIL_PIXELS) });
+        cx.spawn(async move |this, cx| {
+            let made = match made.await {
+                Ok(png) => Thumbnail::Ready(Arc::new(Image::from_bytes(ImageFormat::Png, png))),
+                Err(_) => Thumbnail::Failed,
+            };
+            this.update(cx, |this, cx| {
+                // 作っている間に履歴から消えていれば捨てる
+                if let Some(slot) = this.detail_images.get_mut(&hash) {
+                    *slot = made;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub fn select_next(&mut self, cx: &mut Context<Self>) {
@@ -565,12 +716,19 @@ impl ClipboardScreen {
         i: usize,
         row: Row,
         thumbnail: Option<Thumbnail>,
+        hovered: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         // 本文は flex の子にすると幅の決まらないまま測られ、gpui が「…」で切らずにはみ出す。
         // 行は普通の積み方にして本文の幅を行の幅から決め、ピン留めの印と時刻は右端に重ねて置く
         let group: SharedString = format!("row-{i}").into();
         let is_image = row.image.is_some();
+        // ピン留めの印を見せる行（選んでいる行とマウスを載せた行）だけ、本文を印の手前で切る
+        let reserve = if !is_image && (row.selected || hovered) {
+            AGE_WIDTH + PIN_WIDTH
+        } else {
+            AGE_WIDTH
+        };
         let body = if is_image {
             // 縮小画像を左に、大きさを右に並べる。文字は短いので flex にしてもはみ出さない
             div()
@@ -596,7 +754,29 @@ impl ClipboardScreen {
             .when(row.selected, |d| d.bg(rgb(0x2f4a7a)))
             .when(!row.selected, |d| d.hover(|d| d.bg(rgb(0x2a2a2a))))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.click_row(i, cx)))
-            .child(div().mr(AGE_WIDTH + PIN_WIDTH).truncate().child(body))
+            // マウスを載せた行は、ピン留めの印が本文に重ならないよう本文を短くする。gpui のマウスを載せたときの
+            // 見た目（hover）は配置を決めた後に効くので、幅を変えるには載せている行を覚えて描き直す
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                let now = if *hovered {
+                    Some(i)
+                } else {
+                    this.hovered.filter(|h| *h != i)
+                };
+                if now != this.hovered {
+                    this.hovered = now;
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .id(("row-text", i))
+                    .debug_selector(move || format!("row-text-{i}"))
+                    // 幅は決め打ちにする。gpui は折り返さない文字列の大きさを最初に測った値で使い回すので、
+                    // 一覧を横に並べた配置では幅の決まらないまま測られ、「…」が付かずに文字の途中で切れる
+                    .w(ROW_TEXT_WIDTH - reserve)
+                    .truncate()
+                    .child(body),
+            )
             // 画像はピン留めできないので、付け外しの印を出さない
             .when(!is_image, |d| {
                 d.child(Self::render_pin_mark(
@@ -621,7 +801,12 @@ impl ClipboardScreen {
                     } else {
                         rgb(0x8a8a8a)
                     })
-                    .child(row.age),
+                    .child(
+                        div()
+                            .id(("age", i))
+                            .debug_selector(move || format!("age-{i}"))
+                            .child(row.age),
+                    ),
             )
             .into_any_element()
     }
@@ -774,6 +959,156 @@ impl ClipboardScreen {
             .into_any_element()
     }
 
+    /// 右のプレビュー。選んでいる行の中身を全部出し、下にコピーした時刻と文字数（画像なら出さない）を出す。
+    /// 中身が長ければプレビューの中だけでスクロールする。行が無ければ枠だけを出す
+    fn render_detail(&self) -> AnyElement {
+        let pane = div()
+            .id("detail")
+            .debug_selector(|| "detail".into())
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .border_l_1()
+            .border_color(rgb(0x333333))
+            .bg(rgb(0x1a1a1a));
+        let Some(preview) = self.preview() else {
+            return pane.into_any_element();
+        };
+        let (content, count, cut) = match preview.body {
+            PreviewBody::Text {
+                text,
+                matches,
+                count,
+                cut,
+            } => (Self::render_detail_text(text, matches), Some(count), cut),
+            PreviewBody::Image {
+                hash,
+                width,
+                height,
+                size,
+            } => {
+                // 大きめの画像を作り終えるまでは、一覧の縮小画像を引き伸ばして出しておく
+                let image = match self.detail_images.get(&hash) {
+                    Some(Thumbnail::Ready(image)) => Some(Thumbnail::Ready(image.clone())),
+                    _ => self.thumbnails.get(&hash).cloned(),
+                };
+                (
+                    Self::render_detail_image(image, width, height, size),
+                    None,
+                    false,
+                )
+            }
+        };
+        pane.child(
+            div()
+                .id("detail-body")
+                .debug_selector(|| "detail-body".into())
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&self.detail)
+                .p_3()
+                .child(content),
+        )
+        .child(
+            div()
+                .id("detail-meta")
+                .debug_selector(|| "detail-meta".into())
+                .flex_none()
+                .px_3()
+                .py_1p5()
+                .border_t_1()
+                .border_color(rgb(0x333333))
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap_x_3()
+                .text_xs()
+                .text_color(rgb(0x9a9a9a))
+                .child(
+                    div()
+                        .id("detail-copied-at")
+                        .debug_selector(|| "detail-copied-at".into())
+                        .flex_none()
+                        .child(preview.copied_at),
+                )
+                .children(count.map(|count| {
+                    div()
+                        .id("detail-count")
+                        .debug_selector(|| "detail-count".into())
+                        .flex_none()
+                        .child(count)
+                }))
+                .children(cut.then(|| {
+                    div()
+                        .id("detail-cut")
+                        .debug_selector(|| "detail-cut".into())
+                        .flex_none()
+                        .text_color(rgb(0xc8a860))
+                        .child(cut_notice())
+                })),
+        )
+        .into_any_element()
+    }
+
+    /// プレビューの本文。改行はそのまま、長い行は折り返す。検索語に一致した部分は地の色を付けて強調する
+    fn render_detail_text(text: String, matches: Vec<std::ops::Range<usize>>) -> AnyElement {
+        let found = HighlightStyle {
+            color: Some(rgb(0x1e1e1e).into()),
+            background_color: Some(rgb(0xe0b84a).into()),
+            ..Default::default()
+        };
+        let highlights: Vec<_> = matches.into_iter().map(|r| (r, found)).collect();
+        div()
+            .id("detail-text")
+            .debug_selector(|| "detail-text".into())
+            .w_full()
+            .child(StyledText::new(text).with_highlights(highlights))
+            .into_any_element()
+    }
+
+    /// プレビューの画像。縦横の比を保って、プレビューの幅（縦長なら高さの上限）いっぱいに出し、下に大きさを出す
+    fn render_detail_image(
+        image: Option<Thumbnail>,
+        width: u32,
+        height: u32,
+        size: String,
+    ) -> AnyElement {
+        let (w, h) = detail_image_size(width, height);
+        let frame = div()
+            .id("detail-image")
+            .debug_selector(|| "detail-image".into())
+            .flex_none()
+            .w(px(w))
+            .h(px(h))
+            .rounded_sm()
+            .border_1()
+            .border_color(rgb(0x4a4a4a))
+            .bg(rgb(0x121212))
+            .overflow_hidden();
+        let frame = match image {
+            Some(Thumbnail::Ready(image)) => {
+                frame.child(img(image).size_full().object_fit(ObjectFit::Contain))
+            }
+            _ => frame,
+        };
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_2()
+            .child(frame)
+            .child(
+                div()
+                    .id("detail-size")
+                    .debug_selector(|| "detail-size".into())
+                    .text_color(rgb(0xc0c0c0))
+                    .child(size),
+            )
+            .into_any_element()
+    }
+
     /// 一覧の中身。見出しと行を上から並べる。
     fn render_list(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut rows = self.rows().into_iter().enumerate().peekable();
@@ -785,7 +1120,8 @@ impl ClipboardScreen {
         if !self.matches.pinned.is_empty() {
             children.push(Self::render_heading("heading-pinned", "ピン留め"));
             while let Some((i, row)) = rows.next_if(|(_, r)| r.pinned) {
-                children.push(Self::render_row(i, row, None, cx));
+                let hovered = self.hovered == Some(i);
+                children.push(Self::render_row(i, row, None, hovered, cx));
             }
         }
         // 検索で履歴が 1 件も合わないときは、履歴の見出しも出さない
@@ -798,7 +1134,8 @@ impl ClipboardScreen {
         }
         for (i, row) in rows {
             let thumbnail = row.image.and_then(|h| self.thumbnails.get(&h).cloned());
-            children.push(Self::render_row(i, row, thumbnail, cx));
+            let hovered = self.hovered == Some(i);
+            children.push(Self::render_row(i, row, thumbnail, hovered, cx));
         }
         children
     }
@@ -806,7 +1143,9 @@ impl ClipboardScreen {
 
 impl Render for ClipboardScreen {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.request_detail_image(cx);
         let children = self.render_list(cx);
+        let detail = self.render_detail();
         let pinned = self.shelf.pins().len();
         let total = pinned + self.shelf.history().len();
         let count = if self.query.trim().is_empty() {
@@ -862,16 +1201,28 @@ impl Render for ClipboardScreen {
             )
             .child(
                 div()
-                    .id("list")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.list)
-                    .px_2()
                     .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .children(children),
+                    .flex_row()
+                    .border_b_1()
+                    .border_color(rgb(0x333333))
+                    .child(
+                        div()
+                            .id("list")
+                            .debug_selector(|| "list".into())
+                            .flex_none()
+                            .w(LIST_WIDTH)
+                            .overflow_y_scroll()
+                            .track_scroll(&self.list)
+                            .px_2()
+                            .pb_1()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .children(children),
+                    )
+                    .child(detail),
             )
             .children(
                 self.pin_error
@@ -924,6 +1275,28 @@ impl Focusable for ClipboardScreen {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
     }
+}
+
+/// プレビューに出す画像の枠の大きさ（幅, 高さ）。縦横の比を保ち、プレビューの幅と高さの上限に収める。
+/// 元が小さければ大きくしない
+pub fn detail_image_size(width: u32, height: u32) -> (f32, f32) {
+    let (w, h) = (width.max(1) as f32, height.max(1) as f32);
+    let scale = (DETAIL_INNER_WIDTH / w)
+        .min(DETAIL_IMAGE_MAX_HEIGHT / h)
+        .min(1.);
+    ((w * scale).round(), (h * scale).round())
+}
+
+/// 利用者の Mac の地域の時差。
+#[cfg(all(target_os = "macos", not(test)))]
+fn system_time_zone() -> Rc<dyn TimeZone> {
+    Rc::new(clipboard_history::SystemTimeZone)
+}
+
+/// macOS 以外では UTC にする（このアプリは macOS 用）。テストでも OS の地域の設定を読まず UTC にする
+#[cfg(any(not(target_os = "macos"), test))]
+fn system_time_zone() -> Rc<dyn TimeZone> {
+    Rc::new(clipboard_history::FixedOffset(0))
 }
 
 #[cfg(target_os = "macos")]

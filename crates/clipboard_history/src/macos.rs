@@ -65,3 +65,19 @@ impl Pasteboard for SystemPasteboard {
         }
     }
 }
+
+/// 利用者の Mac に設定された地域の時差（`NSTimeZone.localTimeZone`）。夏時間の切り替えも OS に任せる
+#[derive(Debug, Default)]
+pub struct SystemTimeZone;
+
+impl crate::detail::TimeZone for SystemTimeZone {
+    fn utc_offset(&self, at: std::time::SystemTime) -> i32 {
+        let secs = match at.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => d.as_secs_f64(),
+            Err(e) => -e.duration().as_secs_f64(),
+        };
+        let date = objc2_foundation::NSDate::dateWithTimeIntervalSince1970(secs);
+        let zone = objc2_foundation::NSTimeZone::localTimeZone();
+        zone.secondsFromGMTForDate(&date) as i32
+    }
+}
