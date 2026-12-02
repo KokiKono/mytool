@@ -567,11 +567,7 @@ fn a_broken_record_file_still_opens_and_is_rewritten(cx: &mut TestAppContext) {
 #[gpui::test]
 fn reset_reloads_the_records_so_the_last_opened_app_comes_first(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let (view, cx) = open_with_store(
-        cx,
-        Rc::default(),
-        Rc::new(FileUsageStore::new(dir.path())),
-    );
+    let (view, cx) = open_with_store(cx, Rc::default(), Rc::new(FileUsageStore::new(dir.path())));
     assert!(!shows(cx, "section-frequent"));
 
     cx.simulate_input("sound");
