@@ -1,9 +1,15 @@
 //! 検索語・候補・選択位置の状態。
 
+use std::cmp::Reverse;
 use std::ops::Range;
+use std::time::SystemTime;
 
 use crate::matcher::{self, Match};
 use crate::source::{AppEntry, AppSource, Opener};
+use crate::usage::Usage;
+
+/// 何も打っていないときに「よく使う」として上に出す数の上限
+pub const FREQUENT_LIMIT: usize = 5;
 
 /// 打った文字が、アプリのどちらの名前に一致したか。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,19 +34,47 @@ pub struct Launcher {
     apps: Vec<AppEntry>,
     query: String,
     hits: Vec<Hit>,
+    /// 何も打っていないとき、[`Self::hits`] の先頭の何件が「よく使う」アプリか
+    frequent: usize,
     selected: usize,
+    usage: Usage,
+    /// よく使う度合いを測る時刻。開いている間に並びが勝手に変わらないよう、作ったときに決める
+    now: SystemTime,
 }
 
 impl Launcher {
+    /// 開いた記録の無い状態で作る
     pub fn new(apps: Vec<AppEntry>) -> Self {
+        Self::with_usage(apps, Usage::default(), SystemTime::now())
+    }
+
+    /// 開いた記録 `usage` を、`now` の時点の度合いで並べ方に使う
+    pub fn with_usage(apps: Vec<AppEntry>, usage: Usage, now: SystemTime) -> Self {
         let mut this = Self {
             apps,
             query: String::new(),
             hits: vec![],
+            frequent: 0,
             selected: 0,
+            usage,
+            now,
         };
         this.refresh();
         this
+    }
+
+    pub fn usage(&self) -> &Usage {
+        &self.usage
+    }
+
+    /// `app` を `now` に開いたことを記録する。並びは変えない（次に開いたときに反映する）
+    pub fn record_open(&mut self, app: &AppEntry, now: SystemTime) {
+        self.usage.record_open(&app.path, now);
+    }
+
+    /// [`Self::hits`] の先頭の何件が「よく使う」アプリか。打っているときは 0
+    pub fn frequent_count(&self) -> usize {
+        self.frequent
     }
 
     pub fn from_source(source: &dyn AppSource) -> Self {
@@ -64,7 +98,9 @@ impl Launcher {
         self.refresh();
     }
 
-    /// 上から並べた候補。検索語が空なら全部のアプリを名前順に並べる
+    /// 上から並べた候補。
+    /// - 検索語が空なら、よく使うアプリ（[`Self::frequent_count`] 件）をよく使う順に並べ、残りを名前の順に並べる
+    /// - 打っているときは、一致の段（名前の先頭 → 単語の先頭 → 途中）ごとに、よく使うものを上にする
     pub fn hits(&self) -> &[Hit] {
         &self.hits
     }
@@ -115,15 +151,42 @@ impl Launcher {
             .enumerate()
             .filter_map(|(i, app)| best_match(query, app).map(|(which, m)| (i, which, m)))
             .collect();
-        // 同じ段・同じ点数なら、一致した名前が短い（打った文字が占める割合が大きい）→ 一致した名前の順。
-        // 何も打っていないときは表示名の順だけで並べる
         let typed = !query.trim().is_empty();
-        found.sort_by_cached_key(|(i, which, m)| {
-            let app = &self.apps[*i];
-            let matched = name_of(app, *which);
-            let len = if typed { matched.chars().count() } else { 0 };
-            (m.rank(), len, matched.to_lowercase(), *i)
-        });
+        let usage = |i: usize| self.usage.rank_score(&self.apps[i].path, self.now);
+        if typed {
+            // 同じ段の中は、よく使う → 一致の点数 → 一致した名前が短い（打った文字が占める割合が大きい）→ 一致した名前の順
+            found.sort_by_cached_key(|(i, which, m)| {
+                let matched = name_of(&self.apps[*i], *which);
+                let (tier, score) = m.rank();
+                (
+                    tier,
+                    Reverse(usage(*i)),
+                    score,
+                    matched.chars().count(),
+                    matched.to_lowercase(),
+                    *i,
+                )
+            });
+            self.frequent = 0;
+        } else {
+            // 名前の順に並べてから、よく使うものを上限まで先頭に移す。度合いが同じなら名前の順
+            found.sort_by_cached_key(|(i, _, _)| (self.apps[*i].name.to_lowercase(), *i));
+            let mut frequent: Vec<(usize, u64)> = found
+                .iter()
+                .enumerate()
+                .map(|(pos, (i, _, _))| (pos, usage(*i)))
+                .filter(|(_, score)| *score > 0)
+                .collect();
+            frequent.sort_by_key(|(pos, score)| (Reverse(*score), *pos));
+            frequent.truncate(FREQUENT_LIMIT);
+            let mut top: Vec<usize> = frequent.iter().map(|(pos, _)| *pos).collect();
+            self.frequent = top.len();
+            let rest: Vec<usize> = (0..found.len()).filter(|p| !top.contains(p)).collect();
+            top.extend(rest);
+            let mut slots: Vec<Option<(usize, MatchedName, Match)>> =
+                found.into_iter().map(Some).collect();
+            found = top.into_iter().filter_map(|p| slots[p].take()).collect();
+        }
         self.hits = found
             .into_iter()
             .map(|(i, matched, m)| Hit {
@@ -161,6 +224,7 @@ fn best_match(query: &str, app: &AppEntry) -> Option<(MatchedName, Match)> {
 mod tests {
     use std::cell::RefCell;
     use std::io;
+    use std::path::Path;
 
     use super::*;
 
@@ -335,6 +399,117 @@ mod tests {
             ]
         );
         assert!(l.hits().iter().all(|h| h.highlights.is_empty()));
+    }
+
+    /// 基準の時刻から `days` 日後
+    fn day(days: u64) -> SystemTime {
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000 + days * 86_400)
+    }
+
+    /// `opens` の (名前, 開いた回数, 何日目に開いたか) の記録を持たせ、28 日目の時点で並べる
+    fn with_opens(names: &[&str], opens: &[(&str, u32, u64)]) -> Launcher {
+        let mut usage = Usage::default();
+        for (name, times, on) in opens {
+            for _ in 0..*times {
+                usage.record_open(Path::new(&format!("/Apps/{name}.app")), day(*on));
+            }
+        }
+        Launcher::with_usage(
+            names
+                .iter()
+                .map(|n| AppEntry::new(*n, format!("/Apps/{n}.app")))
+                .collect(),
+            usage,
+            day(28),
+        )
+    }
+
+    #[test]
+    fn empty_query_puts_frequent_apps_first_then_the_rest_by_name() {
+        // 28 日目の時点の度合い
+        // - Notes: 今日 3 回 → 3
+        // - Mail: 今日 1 回 → 1
+        // - Maps: 28 日前に 3 回 → 0.75（回数は Notes と同じだが古い）
+        // - Clock, Books: 開いていない → 名前の順で後ろ
+        let l = with_opens(
+            &["Clock", "Mail", "Maps", "Notes", "Books"],
+            &[("Notes", 3, 28), ("Mail", 1, 28), ("Maps", 3, 0)],
+        );
+        assert_eq!(shown(&l), ["Notes", "Mail", "Maps", "Books", "Clock"]);
+        assert_eq!(l.frequent_count(), 3);
+        assert_eq!(l.selected().unwrap().name, "Notes");
+    }
+
+    #[test]
+    fn frequent_section_is_capped_and_ties_go_by_name() {
+        // 7 つとも今日 1 回ずつ開いた。上に出すのは名前の順で FREQUENT_LIMIT（5）件まで。残りは名前の順の中に戻る
+        let names = ["G", "F", "E", "D", "C", "B", "A"];
+        let opens: Vec<(&str, u32, u64)> = names.iter().map(|n| (*n, 1, 28)).collect();
+        let l = with_opens(&names, &opens);
+        assert_eq!(l.frequent_count(), FREQUENT_LIMIT);
+        assert_eq!(shown(&l), ["A", "B", "C", "D", "E", "F", "G"]);
+    }
+
+    #[test]
+    fn faded_records_do_not_make_an_app_frequent() {
+        // 90 日前に 1 回だけ開いた → 1 × 0.5^(90/14) ≈ 0.01 で MIN_SCORE を下回る
+        let mut usage = Usage::default();
+        usage.record_open(Path::new("/Apps/Zoo.app"), day(0));
+        let l = Launcher::with_usage(
+            vec![
+                AppEntry::new("Zoo", "/Apps/Zoo.app"),
+                AppEntry::new("Ant", "/Apps/Ant.app"),
+            ],
+            usage,
+            day(90),
+        );
+        assert_eq!(l.frequent_count(), 0);
+        assert_eq!(shown(&l), ["Ant", "Zoo"]);
+    }
+
+    #[test]
+    fn typing_keeps_the_tiers_and_puts_frequent_apps_first_within_a_tier() {
+        // 「co」に対して、段ごとに並ぶ
+        // - 名前の先頭: Code Studio・Color Picker（続けて一致）、Clock（o は飛ばした先）。
+        //   Clock をよく開くので、一致の点数が低くても段の中で一番上。次に、たまに開く Color Picker
+        // - 単語の先頭: Music Composer。よく開く Tycoon より度合いは低いが、段が上なので先
+        // - 途中: Tycoon。どれよりもよく開くが、段は崩さない
+        let mut l = with_opens(
+            &[
+                "Tycoon",
+                "Music Composer",
+                "Clock",
+                "Color Picker",
+                "Code Studio",
+            ],
+            &[("Clock", 3, 28), ("Color Picker", 1, 28), ("Tycoon", 9, 28)],
+        );
+        l.set_query("co");
+        assert_eq!(
+            shown(&l),
+            [
+                "Clock",
+                "Color Picker",
+                "Code Studio",
+                "Music Composer",
+                "Tycoon"
+            ]
+        );
+        assert_eq!(l.frequent_count(), 0);
+
+        // 消すと、何も打っていない並びに戻る
+        l.set_query("");
+        assert_eq!(l.frequent_count(), 3);
+        assert_eq!(shown(&l)[..3], ["Tycoon", "Clock", "Color Picker"]);
+    }
+
+    #[test]
+    fn record_open_updates_usage_without_reordering() {
+        let mut l = launcher(&["Ant", "Bee"]);
+        let bee = l.apps()[1].clone();
+        l.record_open(&bee, day(0));
+        assert_eq!(l.usage().get(&bee.path).unwrap().count, 1);
+        assert_eq!(shown(&l), ["Ant", "Bee"]);
     }
 
     #[derive(Default)]

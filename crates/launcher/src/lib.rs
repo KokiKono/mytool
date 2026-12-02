@@ -5,12 +5,14 @@
 //! - [`AppSource`] / [`Opener`] — アプリの一覧を集める部分と、アプリを開く部分。OS に触るので trait の向こうに置く
 //! - [`bundle`] — `.app` の中から、Finder に出る表示名を読む
 //! - [`fit`] — 行の幅に収まらない名前を、末尾を「…」にして切る
+//! - [`usage`] — 開いた回数と最後に開いた時刻の記録と、そこから出すよく使う度合い。保存は [`usage::UsageStore`] の向こうに置く
 
 pub mod bundle;
 pub mod fit;
 pub mod matcher;
 mod source;
 mod state;
+pub mod usage;
 
 pub use source::{AppEntry, AppSource, DirSource, OpenCommand, Opener};
-pub use state::{Hit, Launcher, MatchedName};
+pub use state::{FREQUENT_LIMIT, Hit, Launcher, MatchedName};
