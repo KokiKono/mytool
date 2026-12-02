@@ -13,6 +13,7 @@ use gpui::{
 };
 use request::place::{FileOpener, OpenCommand, Place};
 use request::saved::Library;
+use request::trash::Trash;
 use request::{
     Ask, AskError, Conversation, Notice, Received, Reply, Role, Ticket, restore_input, store::Store,
 };
@@ -23,7 +24,7 @@ use crate::text_area::{self, TextArea};
 mod saved_list;
 
 use saved_list::SavedList;
-pub use saved_list::{NoLibrary, SavedRow};
+pub use saved_list::{NoLibrary, NoTrash, SavedRow, TRASH_NOTICE};
 
 actions!(composer, [NewRequest, CancelNewRequest]);
 
@@ -62,6 +63,10 @@ pub enum Step {
     SelectSaved(usize),
     /// 一覧を閉じて会話に戻る（Esc と同じ）
     CloseSavedList,
+    /// 一覧で選んでいる条件書をゴミ箱へ移す（⌘⌫ と同じ）
+    TrashSaved,
+    /// 直前にゴミ箱へ移した条件書を戻す（⌘Z と同じ）
+    UndoTrash,
 }
 
 /// 会話の背景色。一覧の上端のぼかしもこの色から透明へ変える
@@ -99,6 +104,8 @@ pub struct Composer {
     refocus: bool,
     /// 保存した条件書の置き場
     library: Rc<dyn Library>,
+    /// 一覧で消した条件書を移すゴミ箱
+    trash: Rc<dyn Trash>,
     /// 保存した条件書の一覧を開いているあいだの状態
     saved: Option<SavedList>,
     /// 一覧を開いているあいだのフォーカスの置き場。↑↓・Enter を入力欄でなく一覧で受ける
@@ -130,6 +137,7 @@ impl Composer {
             confirming: false,
             refocus: false,
             library: Rc::new(NoLibrary),
+            trash: Rc::new(NoTrash),
             saved: None,
             saved_focus: cx.focus_handle(),
             now: Rc::new(SystemTime::now),
@@ -354,6 +362,8 @@ impl Composer {
             Some(Step::OpenSavedList) => self.open_saved_list(cx),
             Some(Step::SelectSaved(ix)) => self.select_saved(ix, cx),
             Some(Step::CloseSavedList) => self.close_saved_list(cx),
+            Some(Step::TrashSaved) => self.trash_selected_saved(cx),
+            Some(Step::UndoTrash) => self.undo_trash_saved(cx),
             None => return,
         }
         self.next_step(cx);
