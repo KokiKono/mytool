@@ -205,11 +205,35 @@ fn demo_scenarios_reach_their_screens(cx: &mut TestAppContext) {
         vcx.run_until_parked();
 
         assert_eq!(input_text(&view, vcx), query, "{name}");
-        let count = shown(&view, vcx).len();
-        if name == "filtered" || name == "pick" {
-            assert!(count > 3, "{name}");
-        } else {
-            assert_eq!(count, hits, "{name}");
+        let names = shown(&view, vcx);
+        match name {
+            // PR に載せる画面の並び。名前の先頭 → 単語の先頭 → 途中
+            "filtered" => assert_eq!(
+                names,
+                [
+                    "Code Studio",
+                    "Color Picker",
+                    "Comic Reader",
+                    "Calculator",
+                    "Clock Face",
+                    "Music Composer",
+                    "Vivid Slide Creator",
+                    "Dictionary",
+                    "Voice Memo Studio",
+                ]
+            ),
+            "pick" => assert_eq!(
+                names,
+                [
+                    "Sound Mixer",
+                    "Stopwatch",
+                    "Code Studio",
+                    "Voice Memo Studio",
+                    "Vivid Slide Creator",
+                    "Music Composer",
+                ]
+            ),
+            _ => assert_eq!(names.len(), hits, "{name}"),
         }
         let expected: Vec<String> = opened.into_iter().map(String::from).collect();
         assert_eq!(opener.opened(), expected, "{name}");
