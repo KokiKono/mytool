@@ -105,6 +105,8 @@ pub struct Composer {
     saved_focus: FocusHandle,
     /// 一覧の日時の表記で「今日」を決める時計
     now: Rc<dyn Fn() -> SystemTime>,
+    /// 一覧の日時の表記で日の区切りを決める、地域の時刻と UTC との差（秒）。本物は OS から取る
+    local_offset: Rc<dyn Fn(SystemTime) -> i64>,
 }
 
 impl Composer {
@@ -131,6 +133,7 @@ impl Composer {
             saved: None,
             saved_focus: cx.focus_handle(),
             now: Rc::new(SystemTime::now),
+            local_offset: Rc::new(request::saved::local_offset),
         }
     }
 

@@ -45,8 +45,8 @@ impl Library for RequestStore {
             Err(e) => return Err(e),
         };
         let mut docs = Vec::new();
-        for entry in entries {
-            let entry = entry?;
+        // 1 つの項目が読めなくても、ほかの条件書は一覧に出す
+        for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().is_none_or(|ext| ext != "md") || !path.is_file() {
                 continue;

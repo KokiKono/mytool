@@ -14,7 +14,7 @@ use crate::demo::{Behavior, ScriptedAssistant};
 use crate::saved_list_demo::MemoryLibrary;
 use crate::tests::{FakeOpener, input_text, open};
 
-/// 2026-12-02 12:00:00 UTC。日時の表記は利用者の地域の時刻で決まるので、どの地域でも同じ日になる正午にする
+/// 2026-12-02 12:00:00 UTC。地域の時刻との差は UTC と同じ（0）に固定し、テストを動かす Mac の時間帯に左右されないようにする
 const NOW: u64 = 1_796_212_800;
 const DAY: u64 = 86_400;
 
@@ -58,7 +58,7 @@ fn setup(cx: &mut TestAppContext, library: impl Library + 'static) -> Setup<'_> 
     composer.update(cx, |c, _| {
         c.set_library(Rc::new(library));
         c.set_opener(opener.clone());
-        c.set_clock(Rc::new(|| at(NOW)));
+        c.set_clock(Rc::new(|| at(NOW)), Rc::new(|_| 0));
     });
     Setup {
         composer,
@@ -191,6 +191,8 @@ fn arrows_move_the_selection_and_the_preview_follows(cx: &mut TestAppContext) {
     assert_eq!(s.selected(), Some(1));
     s.keys("ctrl-p");
     assert_eq!(s.selected(), Some(0));
+    s.keys("ctrl-n");
+    assert_eq!(s.selected(), Some(1));
 
     // 行を押しても選べる
     s.click("saved-row-2");

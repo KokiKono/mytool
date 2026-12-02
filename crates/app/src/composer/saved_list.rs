@@ -90,9 +90,15 @@ impl Composer {
         self.library = library;
     }
 
-    /// 日時の表記で「今日」を決める時計を差し替える。テストで日時を固定するために出す
-    pub fn set_clock(&mut self, now: Rc<dyn Fn() -> SystemTime>) {
+    /// 日時の表記で「今日」を決める時計と、利用者の地域の時刻と UTC との差（秒）を差し替える。
+    /// テストで日時と地域を固定し、テストを動かす Mac の時間帯の設定に左右されないようにするために出す
+    pub fn set_clock(
+        &mut self,
+        now: Rc<dyn Fn() -> SystemTime>,
+        offset: Rc<dyn Fn(SystemTime) -> i64>,
+    ) {
         self.now = now;
+        self.local_offset = offset;
     }
 
     pub fn is_saved_list_open(&self) -> bool {
@@ -143,7 +149,7 @@ impl Composer {
             return Vec::new();
         };
         let now = (self.now)();
-        let offset = saved::local_offset(now);
+        let offset = (self.local_offset)(now);
         browser
             .docs()
             .iter()
