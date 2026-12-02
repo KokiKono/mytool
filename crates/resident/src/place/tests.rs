@@ -271,3 +271,19 @@ fn memory_store_keeps_what_was_saved() {
     assert_eq!(store.load(), places);
     assert_eq!(store.text(), "launcher\tmain\t5\t6\t640\t440\n");
 }
+
+#[test]
+fn content_rect_keeps_the_size_from_growing_by_the_title_bar() {
+    // 中身 640×440 で開いた窓は、タイトルバー 28 を足した枠 640×468 として読める
+    let opened = Rect::new(400.0, 115.0, 640.0, 440.0);
+    let frame = Rect::new(opened.x, opened.y, opened.w, opened.h + 28.0);
+    let saved = content_rect(frame, (frame.w, frame.h), (opened.w, opened.h));
+    // 覚えるのは開いたときと同じ四角。出し直しを何度繰り返しても伸びない
+    assert_eq!(saved, opened);
+}
+
+#[test]
+fn content_rect_without_chrome_is_the_frame_itself() {
+    let frame = Rect::new(10.0, 20.0, 300.0, 200.0);
+    assert_eq!(content_rect(frame, (300.0, 200.0), (300.0, 200.0)), frame);
+}

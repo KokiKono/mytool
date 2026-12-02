@@ -174,18 +174,26 @@ impl Remembered {
     /// ウィンドウの今の位置と大きさを覚え、保存する。値が変わらなければ書かない
     fn remember(&self, screen: Screen, window: &Window, cx: &App) {
         // 全画面にしているときは、全画面を抜けたときに戻る位置を覚える
-        let bounds = window.window_bounds().get_bounds();
+        let restore = window.window_bounds().get_bounds();
+        let frame = window.bounds().size;
+        let content = window.viewport_size();
         let Some(display) = window.display(cx) else {
             return;
         };
+        // 開くときに渡す大きさは中身の大きさなので、タイトルバーの分を引いて覚える（place::content_rect）
+        let rect = place::content_rect(
+            Rect::new(
+                restore.origin.x.into(),
+                restore.origin.y.into(),
+                restore.size.width.into(),
+                restore.size.height.into(),
+            ),
+            (frame.width.into(), frame.height.into()),
+            (content.width.into(), content.height.into()),
+        );
         let saved = Saved {
             display: display_key(&*display),
-            rect: Rect::new(
-                bounds.origin.x.into(),
-                bounds.origin.y.into(),
-                bounds.size.width.into(),
-                bounds.size.height.into(),
-            ),
+            rect,
         };
         if self.places.borrow().get(screen) == Some(&saved) {
             return;

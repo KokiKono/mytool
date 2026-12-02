@@ -155,6 +155,25 @@ fn fit(rect: Rect, display: &Display) -> Rect {
     )
 }
 
+/// 覚える四角を、OS が教える窓の枠から求める。
+///
+/// gpui は窓を開くとき、渡した大きさを中身（タイトルバーを除いた部分）の大きさとして使い、位置は枠の左上に合わせる。
+/// 一方、開いた後に読める位置と大きさは、タイトルバーを含む枠のもの。枠の大きさをそのまま覚えると、
+/// 出し直すたびにタイトルバーの分だけ窓が伸びていくので、位置は枠の左上、大きさは中身の大きさにそろえる。
+///
+/// - `restore`: 覚えたい枠（全画面にしているときは、全画面を抜けたときに戻る枠）
+/// - `frame` と `content`: 今の枠と中身の大きさ（幅, 高さ）。差がタイトルバーなどの縁の大きさ
+pub fn content_rect(restore: Rect, frame: (f32, f32), content: (f32, f32)) -> Rect {
+    let chrome_w = (frame.0 - content.0).max(0.0);
+    let chrome_h = (frame.1 - content.1).max(0.0);
+    Rect::new(
+        restore.x,
+        restore.y,
+        restore.w - chrome_w,
+        restore.h - chrome_h,
+    )
+}
+
 /// 画面ごとに覚えた位置と大きさ。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Places {
