@@ -9,34 +9,35 @@ use launcher::{AppEntry, AppSource, Opener};
 
 use crate::launcher::Step;
 
-/// 作り物のアプリの名前。実在の製品名は避ける
-const NAMES: &[&str] = &[
-    "Calculator",
-    "Calendar",
-    "Clock Face",
-    "Code Studio",
-    "Color Picker",
-    "Comic Reader",
-    "Dictionary",
-    "Doodle Canvas",
-    "Mail",
-    "Maps",
-    "Music Composer",
-    "Notes",
-    "Paint Pad",
-    "Photo Viewer",
-    "Pocket Scanner",
-    "Screen Capture",
-    "Sound Mixer",
-    "Stopwatch",
-    "System Settings",
-    "Tea Timer",
-    "Terminal",
-    "Text Editor",
-    "Vivid Slide Creator",
-    "Voice Memo Studio",
-    "家計簿ノート",
-    "写真アルバム",
+/// 作り物のアプリの、表示名とファイル名（`.app` を除く）。実在の製品名は避ける。
+/// 日本語の表示名を持つもの（Finder で日本語の名前が出るアプリ）と、表示名がファイル名と同じものを混ぜる
+const APPS: &[(&str, &str)] = &[
+    ("計算機", "Calculator"),
+    ("カレンダー", "Calendar"),
+    ("Clock Face", "Clock Face"),
+    ("Code Studio", "Code Studio"),
+    ("カラーピッカー", "Color Picker"),
+    ("Comic Reader", "Comic Reader"),
+    ("辞書", "Dictionary"),
+    ("Doodle Canvas", "Doodle Canvas"),
+    ("メール", "Mail"),
+    ("マップ", "Maps"),
+    ("Music Composer", "Music Composer"),
+    ("メモ", "Notes"),
+    ("Paint Pad", "Paint Pad"),
+    ("写真ビューア", "Photo Viewer"),
+    ("Pocket Scanner", "Pocket Scanner"),
+    ("スクリーンキャプチャ", "Screen Capture"),
+    ("Sound Mixer", "Sound Mixer"),
+    ("ストップウォッチ", "Stopwatch"),
+    ("システム設定", "System Settings"),
+    ("Tea Timer", "Tea Timer"),
+    ("ターミナル", "Terminal"),
+    ("テキストエディット", "Text Editor"),
+    ("Vivid Slide Creator", "Vivid Slide Creator"),
+    ("Voice Memo Studio", "Voice Memo Studio"),
+    ("家計簿ノート", "家計簿ノート"),
+    ("写真アルバム", "写真アルバム"),
 ];
 
 /// 作り物のアプリ一覧。
@@ -44,9 +45,10 @@ pub struct FakeApps;
 
 impl AppSource for FakeApps {
     fn apps(&self) -> Vec<AppEntry> {
-        NAMES
-            .iter()
-            .map(|name| AppEntry::new(*name, format!("/Applications/{name}.app")))
+        APPS.iter()
+            .map(|(name, file)| {
+                AppEntry::localized(*name, *file, format!("/Applications/{file}.app"))
+            })
             .collect()
     }
 }
@@ -92,11 +94,17 @@ pub fn scenario(name: &str) -> Option<Vec<Step>> {
     let steps = match name {
         // 何も打っていない状態
         "idle" => vec![],
-        // 「co」で絞り込み、名前の先頭・単語の先頭・途中の順に並んだ状態
+        // 「co」で絞り込み、名前の先頭・単語の先頭・途中の順に並んだ状態。表示名で一致したものとファイル名で一致したものが混ざる
         "filtered" => vec![Step::Type("co")],
         // 頭文字で探した状態（「vsc」で「Vivid Slide Creator」）
         "initials" => vec![Step::Type("vsc")],
         "no-hits" => vec![Step::Type("xyz")],
+        // ひらがなで打って、カタカナの表示名を絞り込んだ状態（「すと」で「ストップウォッチ」「テキストエディット」）
+        "kana" => vec![Step::Type("すと")],
+        // 漢字で打って、日本語の表示名を絞り込んだ状態（「写真」で「写真アルバム」「写真ビューア」）
+        "japanese" => vec![Step::Type("写真")],
+        // ファイル名で一致した状態（「cal」で「計算機」「カレンダー」。ファイル名「Calculator」「Calendar」を添えて強調する）
+        "file-name" => vec![Step::Type("cal")],
         // 打って絞り込み、↓ で選び、Enter で開く流れ（動画用）。録画は起動の 2 秒後に始まるので、最初に待つ
         "pick" => vec![
             Step::Wait(Duration::from_millis(3000)),

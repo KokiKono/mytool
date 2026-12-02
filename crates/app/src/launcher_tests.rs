@@ -45,7 +45,8 @@ fn lists_every_app_before_typing(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, Rc::default());
 
     assert_eq!(shown(&view, cx).len(), FakeApps.apps().len());
-    assert_eq!(selected(&view, cx).as_deref(), Some("Calculator"));
+    // 表示名の順。英字の名前が先、日本語の表示名が後
+    assert_eq!(selected(&view, cx).as_deref(), Some("Clock Face"));
     assert!(shows(cx, "hit-0"));
     assert!(!shows(cx, "no-hits"));
 }
@@ -71,14 +72,14 @@ fn arrows_move_the_selection_and_enter_opens_it(cx: &mut TestAppContext) {
     cx.simulate_input("so");
     assert_eq!(
         shown(&view, cx)[..2],
-        ["Sound Mixer".to_string(), "Stopwatch".to_string()]
+        ["Sound Mixer".to_string(), "ストップウォッチ".to_string()]
     );
     cx.simulate_keystrokes("down down up");
-    assert_eq!(selected(&view, cx).as_deref(), Some("Stopwatch"));
+    assert_eq!(selected(&view, cx).as_deref(), Some("ストップウォッチ"));
 
     cx.simulate_keystrokes("enter");
 
-    assert_eq!(opener.opened(), ["Stopwatch"]);
+    assert_eq!(opener.opened(), ["ストップウォッチ"]);
     // Enter は入力欄に改行を入れない
     assert_eq!(input_text(&view, cx), "so");
     // 開いたら閉じる
@@ -163,7 +164,7 @@ fn failing_to_open_keeps_the_window_and_says_why(cx: &mut TestAppContext) {
     assert_eq!(cx.windows().len(), 1);
     view.read_with(cx, |v, _| {
         assert!(
-            matches!(v.notice(), Some(Notice::Failed(m)) if m.contains("「Mail」を開けなかった"))
+            matches!(v.notice(), Some(Notice::Failed(m)) if m.contains("「メール」を開けなかった"))
         );
     });
     assert!(shows(cx, "launcher-notice"));
@@ -181,7 +182,49 @@ fn clicking_a_row_opens_that_app(cx: &mut TestAppContext) {
     let row = cx.debug_bounds("hit-2").unwrap();
     cx.simulate_click(row.center(), gpui::Modifiers::none());
 
-    assert_eq!(opener.opened(), ["Clock Face"]);
+    assert_eq!(opener.opened(), ["Comic Reader"]);
+}
+
+#[gpui::test]
+fn rows_matched_by_file_name_show_the_file_name(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, Rc::default());
+
+    // 「calc」は「計算機」のファイル名「Calculator」に一致する
+    cx.simulate_input("calc");
+
+    assert_eq!(shown(&view, cx), ["計算機"]);
+    view.read_with(cx, |v, _| {
+        let hit = &v.state().hits()[0];
+        assert_eq!(hit.matched, ::launcher::MatchedName::FileName);
+        assert_eq!(hit.highlights, vec![0..4]);
+    });
+    assert!(shows(cx, "hit-0-file-name"));
+}
+
+#[gpui::test]
+fn rows_matched_by_display_name_do_not_show_the_file_name(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, Rc::default());
+
+    cx.simulate_input("けいさん");
+    assert!(shown(&view, cx).is_empty());
+
+    cx.simulate_keystrokes("backspace backspace backspace backspace");
+    cx.simulate_input("計算");
+    assert_eq!(shown(&view, cx), ["計算機"]);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state().hits()[0].matched, ::launcher::MatchedName::Name);
+    });
+    // 何も打っていない間も、表示名で一致したことになるので、ファイル名は一度も描かない
+    assert!(!shows(cx, "hit-0-file-name"));
+}
+
+#[gpui::test]
+fn hiragana_finds_katakana_names(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, Rc::default());
+
+    cx.simulate_input("かれんだー");
+
+    assert_eq!(shown(&view, cx), ["カレンダー"]);
 }
 
 #[gpui::test]
@@ -191,7 +234,10 @@ fn demo_scenarios_reach_their_screens(cx: &mut TestAppContext) {
         ("filtered", "co", 0, None),
         ("initials", "vsc", 1, None),
         ("no-hits", "xyz", 0, None),
-        ("pick", "so", 0, Some("Stopwatch")),
+        ("pick", "so", 0, Some("ストップウォッチ")),
+        ("kana", "すと", 0, None),
+        ("japanese", "写真", 0, None),
+        ("file-name", "cal", 0, None),
     ] {
         let opener = Rc::new(FakeOpener::default());
         let steps = launcher_demo::scenario(name).unwrap();
@@ -207,26 +253,31 @@ fn demo_scenarios_reach_their_screens(cx: &mut TestAppContext) {
         assert_eq!(input_text(&view, vcx), query, "{name}");
         let names = shown(&view, vcx);
         match name {
-            // PR に載せる画面の並び。名前の先頭 → 単語の先頭 → 途中
+            // PR に載せる画面の並び。名前の先頭 → 単語の先頭 → 途中。
+            // 「カラーピッカー」「計算機」「辞書」はファイル名（Color Picker・Calculator・Dictionary）で一致している
             "filtered" => assert_eq!(
                 names,
                 [
                     "Code Studio",
-                    "Color Picker",
+                    "カラーピッカー",
                     "Comic Reader",
-                    "Calculator",
+                    "計算機",
                     "Clock Face",
                     "Music Composer",
                     "Vivid Slide Creator",
-                    "Dictionary",
+                    "辞書",
                     "Voice Memo Studio",
                 ]
             ),
+            // ひらがなの「すと」で、カタカナの名前の先頭 → 途中
+            "kana" => assert_eq!(names, ["ストップウォッチ", "テキストエディット"]),
+            "japanese" => assert_eq!(names, ["写真アルバム", "写真ビューア"]),
+            "file-name" => assert_eq!(names, ["カレンダー", "計算機"]),
             "pick" => assert_eq!(
                 names,
                 [
                     "Sound Mixer",
-                    "Stopwatch",
+                    "ストップウォッチ",
                     "Code Studio",
                     "Voice Memo Studio",
                     "Vivid Slide Creator",

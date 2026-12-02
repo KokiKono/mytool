@@ -5,20 +5,45 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::bundle;
+
 /// 開けるアプリ 1 つ。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppEntry {
-    /// 候補に出す名前。`.app` を除いたファイル名
+    /// 候補に出す名前。Finder に出る表示名（例: 「計算機」）。表示名が無ければ [`Self::file_name`] と同じ
     pub name: String,
+    /// `.app` を除いたファイル名（例: 「Calculator」）
+    pub file_name: String,
     pub path: PathBuf,
 }
 
 impl AppEntry {
+    /// 表示名がファイル名と同じアプリ
     pub fn new(name: impl Into<String>, path: impl Into<PathBuf>) -> Self {
+        let name = name.into();
         Self {
-            name: name.into(),
+            file_name: name.clone(),
+            name,
             path: path.into(),
         }
+    }
+
+    /// 表示名がファイル名と違うアプリ
+    pub fn localized(
+        name: impl Into<String>,
+        file_name: impl Into<String>,
+        path: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            file_name: file_name.into(),
+            path: path.into(),
+        }
+    }
+
+    /// 表示名とファイル名が違うか
+    pub fn has_other_file_name(&self) -> bool {
+        self.name != self.file_name
     }
 }
 
@@ -34,23 +59,26 @@ pub trait Opener {
 
 /// 決まったフォルダの下にある `.app` を集める。
 /// フォルダの直下と、その 1 段下（`/Applications/Utilities` や、開発元ごとのフォルダ）までを見る。
+/// 表示名は `.app` の中から、`languages` の順に探す（[`bundle::display_name`]）
 pub struct DirSource {
     roots: Vec<PathBuf>,
+    languages: Vec<String>,
 }
 
 impl DirSource {
-    pub fn new(roots: Vec<PathBuf>) -> Self {
-        Self { roots }
+    pub fn new(roots: Vec<PathBuf>, languages: Vec<String>) -> Self {
+        Self { roots, languages }
     }
 
-    /// macOS でアプリが置かれる場所。`home` は利用者ごとの `~/Applications` のため
+    /// macOS でアプリが置かれる場所。`home` は利用者ごとの `~/Applications` と、優先する言語の設定を読むため
     pub fn standard(home: Option<&Path>) -> Self {
         let mut roots = vec![
             PathBuf::from("/Applications"),
             PathBuf::from("/System/Applications"),
         ];
         roots.extend(home.map(|h| h.join("Applications")));
-        Self::new(roots)
+        let lang = std::env::var("LANG").ok();
+        Self::new(roots, bundle::preferred_languages(home, lang.as_deref()))
     }
 }
 
@@ -60,13 +88,19 @@ impl AppSource for DirSource {
         let mut apps = Vec::new();
         let mut seen = HashSet::new();
         for root in &self.roots {
-            collect(root, 1, &mut apps, &mut seen);
+            collect(root, 1, &self.languages, &mut apps, &mut seen);
         }
         apps
     }
 }
 
-fn collect(dir: &Path, depth: u32, apps: &mut Vec<AppEntry>, seen: &mut HashSet<String>) {
+fn collect(
+    dir: &Path,
+    depth: u32,
+    languages: &[String],
+    apps: &mut Vec<AppEntry>,
+    seen: &mut HashSet<String>,
+) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -77,16 +111,49 @@ fn collect(dir: &Path, depth: u32, apps: &mut Vec<AppEntry>, seen: &mut HashSet<
             continue;
         }
         if path.extension().is_some_and(|e| e == "app") {
-            let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
+            let Some(file_name) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if seen.insert(name.to_string()) {
-                apps.push(AppEntry::new(name, path.clone()));
+            // ファイル名は濁点が別の文字に分かれて入っていることがある（HFS+ で作られた名前）。打った「ド」と比べられるよう 1 文字にまとめる
+            let file_name = compose_kana(file_name);
+            if !seen.insert(file_name.clone()) {
+                continue;
             }
+            let name = bundle::display_name(&path, languages)
+                .map(|n| compose_kana(&n))
+                .unwrap_or_else(|| file_name.clone());
+            apps.push(AppEntry::localized(name, file_name, path.clone()));
         } else if depth > 0 {
-            collect(&path, depth - 1, apps, seen);
+            collect(&path, depth - 1, languages, apps, seen);
         }
     }
+}
+
+/// 仮名と、その後に分かれて付いた濁点・半濁点（U+3099・U+309A）を、1 文字の仮名にまとめる。
+/// 漢字や英字の合成は扱わない（アプリの名前で問題になるのは、ほぼ仮名の濁点だけのため）
+fn compose_kana(s: &str) -> String {
+    const VOICED: &str =
+        "かきくけこさしすせそたちつてとはひふへほゝカキクケコサシスセソタチツテトハヒフヘホヽ";
+    const SEMI_VOICED: &str = "はひふへほハヒフヘホ";
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        let last = out.chars().next_back();
+        let composed = match (last, c) {
+            (Some(b), '\u{3099}') if VOICED.contains(b) => char::from_u32(b as u32 + 1),
+            (Some('う'), '\u{3099}') => Some('ゔ'),
+            (Some('ウ'), '\u{3099}') => Some('ヴ'),
+            (Some(b), '\u{309A}') if SEMI_VOICED.contains(b) => char::from_u32(b as u32 + 2),
+            _ => None,
+        };
+        match composed {
+            Some(k) => {
+                out.pop();
+                out.push(k);
+            }
+            None => out.push(c),
+        }
+    }
+    out
 }
 
 /// macOS の `open` コマンドで開く。
@@ -128,7 +195,7 @@ mod tests {
         std::fs::write(root.join("readme.txt"), "").unwrap();
         std::fs::write(root.join("File.app"), "").unwrap();
 
-        let apps = DirSource::new(vec![root.clone()]).apps();
+        let apps = DirSource::new(vec![root.clone()], vec![]).apps();
 
         assert_eq!(names(&apps), ["Notes", "Terminal"]);
         assert_eq!(apps[1].path, root.join("Utilities/Terminal.app"));
@@ -143,10 +210,58 @@ mod tests {
         make(&second, "Mail.app");
         make(&second, "Maps.app");
 
-        let apps = DirSource::new(vec![tmp.path().join("missing"), first.clone(), second]).apps();
+        let apps = DirSource::new(
+            vec![tmp.path().join("missing"), first.clone(), second],
+            vec![],
+        )
+        .apps();
 
         assert_eq!(names(&apps), ["Mail", "Maps"]);
         assert_eq!(apps[0].path, first.join("Mail.app"));
+    }
+
+    #[test]
+    fn reads_the_display_name_and_keeps_the_file_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Applications");
+        make(&root, "Calculator.app/Contents/Resources/ja.lproj");
+        std::fs::write(
+            root.join("Calculator.app/Contents/Resources/ja.lproj/InfoPlist.strings"),
+            "\"CFBundleDisplayName\" = \"計算機\";",
+        )
+        .unwrap();
+        make(&root, "Mail.app");
+
+        let apps = DirSource::new(vec![root.clone()], vec!["ja-JP".into()]).apps();
+
+        assert_eq!(
+            apps,
+            [
+                AppEntry::localized("計算機", "Calculator", root.join("Calculator.app")),
+                AppEntry::new("Mail", root.join("Mail.app")),
+            ]
+        );
+        assert!(apps[0].has_other_file_name());
+        assert!(!apps[1].has_other_file_name());
+    }
+
+    #[test]
+    fn composes_separated_voiced_marks_in_file_names() {
+        // 「ド」が「ト」と濁点（U+3099）に分かれた名前
+        let tmp = tempfile::tempdir().unwrap();
+        make(tmp.path(), "メモト\u{3099}リル.app");
+        let apps = DirSource::new(vec![tmp.path().into()], vec![]).apps();
+        assert_eq!(apps[0].file_name, "メモドリル");
+        assert_eq!(apps[0].name, "メモドリル");
+    }
+
+    #[test]
+    fn compose_kana_handles_voiced_and_semi_voiced_marks() {
+        assert_eq!(compose_kana("は\u{3099}は\u{309A}う\u{3099}"), "ばぱゔ");
+        assert_eq!(compose_kana("ヘ\u{309A}ン"), "ペン");
+        // 合成できない組み合わせはそのまま残す
+        assert_eq!(compose_kana("あ\u{3099}"), "あ\u{3099}");
+        assert_eq!(compose_kana("Mail"), "Mail");
     }
 
     #[test]

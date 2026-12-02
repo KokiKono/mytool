@@ -5,12 +5,22 @@ use std::ops::Range;
 use crate::matcher::{self, Match};
 use crate::source::{AppEntry, AppSource, Opener};
 
+/// 打った文字が、アプリのどちらの名前に一致したか。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatchedName {
+    /// 表示名（[`AppEntry::name`]）。何も打っていないときと、表示名とファイル名が同じアプリもこちら
+    Name,
+    /// ファイル名（[`AppEntry::file_name`]）
+    FileName,
+}
+
 /// 候補 1 件。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hit {
     /// [`Launcher::apps`] の何番目か
     pub app: usize,
-    /// 名前のうち強調するバイトの範囲
+    pub matched: MatchedName,
+    /// 一致したほうの名前のうち、強調するバイトの範囲
     pub highlights: Vec<Range<usize>>,
 }
 
@@ -98,28 +108,52 @@ impl Launcher {
     }
 
     fn refresh(&mut self) {
-        let mut found: Vec<(usize, Match)> = self
+        let query = &self.query;
+        let mut found: Vec<(usize, MatchedName, Match)> = self
             .apps
             .iter()
             .enumerate()
-            .filter_map(|(i, app)| matcher::find(&self.query, &app.name).map(|m| (i, m)))
+            .filter_map(|(i, app)| best_match(query, app).map(|(which, m)| (i, which, m)))
             .collect();
-        // 同じ段・同じ点数なら、短い名前（打った文字が占める割合が大きい）→ 名前の順。
-        // 何も打っていないときは名前の順だけで並べる
-        let typed = !self.query.trim().is_empty();
-        found.sort_by_cached_key(|(i, m)| {
-            let name = &self.apps[*i].name;
-            let len = if typed { name.chars().count() } else { 0 };
-            (m.rank(), len, name.to_lowercase(), *i)
+        // 同じ段・同じ点数なら、一致した名前が短い（打った文字が占める割合が大きい）→ 一致した名前の順。
+        // 何も打っていないときは表示名の順だけで並べる
+        let typed = !query.trim().is_empty();
+        found.sort_by_cached_key(|(i, which, m)| {
+            let app = &self.apps[*i];
+            let matched = name_of(app, *which);
+            let len = if typed { matched.chars().count() } else { 0 };
+            (m.rank(), len, matched.to_lowercase(), *i)
         });
         self.hits = found
             .into_iter()
-            .map(|(app, m)| Hit {
-                app,
-                highlights: matcher::byte_ranges(&self.apps[app].name, &m.positions),
+            .map(|(i, matched, m)| Hit {
+                app: i,
+                matched,
+                highlights: matcher::byte_ranges(name_of(&self.apps[i], matched), &m.positions),
             })
             .collect();
         self.selected = 0;
+    }
+}
+
+fn name_of(app: &AppEntry, which: MatchedName) -> &str {
+    match which {
+        MatchedName::Name => &app.name,
+        MatchedName::FileName => &app.file_name,
+    }
+}
+
+/// 表示名とファイル名のうち、よく一致したほう。同じくらいなら、画面に出ている表示名を選ぶ
+fn best_match(query: &str, app: &AppEntry) -> Option<(MatchedName, Match)> {
+    let by_name = matcher::find(query, &app.name).map(|m| (MatchedName::Name, m));
+    if !app.has_other_file_name() {
+        return by_name;
+    }
+    let by_file = matcher::find(query, &app.file_name).map(|m| (MatchedName::FileName, m));
+    match (by_name, by_file) {
+        (Some(n), Some(f)) if f.1.rank() < n.1.rank() => Some(f),
+        (Some(n), _) => Some(n),
+        (None, f) => f,
     }
 }
 
@@ -209,6 +243,98 @@ mod tests {
 
         l.set_query("a");
         assert_eq!(l.selected_index(), Some(0));
+    }
+
+    fn localized(apps: &[(&str, &str)]) -> Launcher {
+        Launcher::new(
+            apps.iter()
+                .map(|(name, file)| AppEntry::localized(*name, *file, format!("/Apps/{file}.app")))
+                .collect(),
+        )
+    }
+
+    /// 候補ごとに、表示名と、どちらの名前で一致したか
+    fn shown_with_field(l: &Launcher) -> Vec<(&str, MatchedName)> {
+        l.hits()
+            .iter()
+            .map(|h| (l.app(h).name.as_str(), h.matched))
+            .collect()
+    }
+
+    #[test]
+    fn finds_apps_by_either_the_display_name_or_the_file_name() {
+        let mut l = localized(&[
+            ("計算機", "Calculator"),
+            ("システム設定", "System Settings"),
+            ("Mail", "Mail"),
+        ]);
+        l.set_query("計算");
+        assert_eq!(shown_with_field(&l), [("計算機", MatchedName::Name)]);
+        assert_eq!(l.hits()[0].highlights, vec![0..6]);
+
+        l.set_query("calc");
+        assert_eq!(shown_with_field(&l), [("計算機", MatchedName::FileName)]);
+        // 強調はファイル名「Calculator」の中の位置
+        assert_eq!(l.hits()[0].highlights, vec![0..4]);
+
+        // 表示名とファイル名が同じアプリは、表示名で一致したことにする
+        l.set_query("mail");
+        assert_eq!(shown_with_field(&l), [("Mail", MatchedName::Name)]);
+    }
+
+    #[test]
+    fn ranks_each_app_by_the_name_that_matched_better() {
+        // 「se」に対して
+        // - Settings Hub: 表示名の先頭
+        // - システム設定: ファイル名「System Settings」の 2 語目の先頭
+        // - Base Camp: 表示名の途中
+        let mut l = localized(&[
+            ("Base Camp", "Base Camp"),
+            ("システム設定", "System Settings"),
+            ("Settings Hub", "Settings Hub"),
+        ]);
+        l.set_query("se");
+        assert_eq!(
+            shown_with_field(&l),
+            [
+                ("Settings Hub", MatchedName::Name),
+                ("システム設定", MatchedName::FileName),
+                ("Base Camp", MatchedName::Name),
+            ]
+        );
+    }
+
+    #[test]
+    fn prefers_the_display_name_when_both_match_equally() {
+        let mut l = localized(&[("Notes Pro", "Notes")]);
+        l.set_query("notes");
+        // どちらも名前の先頭で続けて一致する。点数が同じなので、画面に出ている表示名で一致したことにする
+        assert_eq!(shown_with_field(&l), [("Notes Pro", MatchedName::Name)]);
+    }
+
+    #[test]
+    fn kana_query_finds_katakana_display_names() {
+        let mut l = localized(&[("カレンダー", "Calendar"), ("計算機", "Calculator")]);
+        l.set_query("かれんだー");
+        assert_eq!(shown_with_field(&l), [("カレンダー", MatchedName::Name)]);
+    }
+
+    #[test]
+    fn empty_query_sorts_by_display_name_without_highlights() {
+        let l = localized(&[
+            ("計算機", "Calculator"),
+            ("Mail", "Mail"),
+            ("Atlas", "Zeta"),
+        ]);
+        assert_eq!(
+            shown_with_field(&l),
+            [
+                ("Atlas", MatchedName::Name),
+                ("Mail", MatchedName::Name),
+                ("計算機", MatchedName::Name)
+            ]
+        );
+        assert!(l.hits().iter().all(|h| h.highlights.is_empty()));
     }
 
     #[derive(Default)]

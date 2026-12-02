@@ -1,6 +1,6 @@
 //! 打った文字でアプリの名前を絞り込み、並べる順を決める。
 //!
-//! - 大文字と小文字は区別しない
+//! - 大文字と小文字、ひらがなとカタカナ、全角と半角の英数字は区別しない（[`fold`]）
 //! - 打った文字が名前に順に含まれていれば候補にする（「vsc」で「Visual Studio Code」）
 //! - 一致の始まりで 3 段に分け、名前の先頭 → 単語の先頭 → 途中 の順に並べる（[`Tier`]）。
 //!   同じ段の中は、続けて一致した文字や単語の先頭に当たった文字が多いほど上にする（[`Match::score`]）
@@ -112,8 +112,17 @@ pub fn byte_ranges(name: &str, positions: &[usize]) -> Vec<Range<usize>> {
     ranges
 }
 
-/// 大文字と小文字を区別しないための畳み込み。小文字が 2 文字以上になる文字は 1 文字目だけを使う。
+/// 区別しない文字を同じ文字にそろえる。1 文字を 1 文字に移すので、一致した位置はそのまま元の名前の位置になる。
+///
+/// - カタカナをひらがなにする（「カレンダー」と「かれんだー」を同じに扱う）。ひらがなに無い「ヷ」などはそのまま
+/// - 全角の英数字・記号を半角にする（日本語入力のまま打った「ｃｏ」で「co」を探せる）
+/// - 大文字を小文字にする。小文字が 2 文字以上になる文字は 1 文字目だけを使う
 fn fold(c: char) -> char {
+    let c = match c {
+        'ァ'..='ヶ' | 'ヽ' | 'ヾ' => char::from_u32(c as u32 - 0x60).unwrap_or(c),
+        '！'..='～' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+        _ => c,
+    };
     c.to_lowercase().next().unwrap_or(c)
 }
 
@@ -242,6 +251,26 @@ mod tests {
     fn handles_non_ascii_names() {
         assert_eq!(positions("ノート", "家計簿ノート"), Some(vec![3, 4, 5]));
         assert_eq!(find("ノート", "家計簿ノート").unwrap().tier, Tier::Middle);
+    }
+
+    #[test]
+    fn treats_hiragana_and_katakana_as_the_same() {
+        assert_eq!(
+            positions("かれんだー", "カレンダー"),
+            Some(vec![0, 1, 2, 3, 4])
+        );
+        assert_eq!(positions("カレ", "かれんだー"), Some(vec![0, 1]));
+        assert_eq!(positions("ゔぁ", "ヴァイオリン"), Some(vec![0, 1]));
+        // 読み（ふりがな）では探さない
+        assert_eq!(positions("けいさんき", "計算機"), None);
+        // 濁点の有無は区別する
+        assert_eq!(positions("か", "ガイド"), None);
+    }
+
+    #[test]
+    fn treats_full_width_letters_as_half_width() {
+        assert_eq!(positions("ＣＯ", "Code"), Some(vec![0, 1]));
+        assert_eq!(positions("ｍａｉｌ", "Mail"), Some(vec![0, 1, 2, 3]));
     }
 
     #[test]

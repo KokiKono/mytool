@@ -10,7 +10,7 @@ use gpui::{
     StyledText, Subscription, Task, Window, WindowBounds, WindowKind, WindowOptions, actions, div,
     point, prelude::*, px, rgb, size,
 };
-use launcher::{AppEntry, AppSource, DirSource, Launcher, OpenCommand, Opener};
+use launcher::{AppEntry, AppSource, DirSource, Launcher, MatchedName, OpenCommand, Opener};
 
 use crate::launcher_demo::{self, FakeApps, FakeOpener};
 use crate::text_area::{self, TextArea};
@@ -230,8 +230,29 @@ impl LauncherView {
             font_weight: Some(FontWeight::BOLD),
             ..Default::default()
         };
+        // 表示名を出す。ファイル名で一致したときは、ファイル名を添えてそちらの文字を強調する
+        let by_file = hit.matched == MatchedName::FileName;
+        let highlights = |on: bool| {
+            let ranges = if on { hit.highlights.clone() } else { vec![] };
+            ranges.into_iter().map(move |r| (r, emphasis))
+        };
         let name = StyledText::new(SharedString::new(app.name.clone()))
-            .with_highlights(hit.highlights.iter().map(|r| (r.clone(), emphasis)));
+            .with_highlights(highlights(!by_file));
+        let file_name = by_file.then(|| {
+            div()
+                .debug_selector(move || format!("hit-{index}-file-name"))
+                .flex_none()
+                .text_xs()
+                .text_color(if selected {
+                    rgb(0xc5d4ee)
+                } else {
+                    rgb(0x9a9a9a)
+                })
+                .child(
+                    StyledText::new(SharedString::new(format!("{}.app", app.file_name)))
+                        .with_highlights(highlights(true)),
+                )
+        });
         let folder = app
             .path
             .parent()
@@ -254,7 +275,18 @@ impl LauncherView {
                 this.state.select(index);
                 this.open_selected(window, cx);
             }))
-            .child(div().flex_1().min_w_0().overflow_hidden().child(name))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_row()
+                    .items_baseline()
+                    .gap_2()
+                    .child(div().flex_none().child(name))
+                    .children(file_name),
+            )
             .child(
                 div()
                     .flex_none()
@@ -292,7 +324,7 @@ impl LauncherView {
                 div()
                     .text_xs()
                     .text_color(rgb(0x7a7a7a))
-                    .child("名前の一部や、単語の頭文字（例: vsc）でも探せます"),
+                    .child("表示名・ファイル名の一部や、単語の頭文字（例: vsc）でも探せます"),
             )
             .into_any_element()
     }
