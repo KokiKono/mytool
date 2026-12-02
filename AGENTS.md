@@ -23,7 +23,8 @@ mytool は macOS 用の常駐ツールで、GPUI（Zed の UI フレームワー
 
 - `scripts/verify.sh` — fmt / clippy / test / 漏洩検査。全部通ること
 - `scripts/screenshot.sh <png>` — アプリを起動してウィンドウを撮る。見た目を変えたら撮って自分で見る
-- `scripts/record.sh <mov> [秒]` — アプリを起動してウィンドウの範囲を動画で録る。動きを変えたら録る
+- `scripts/record.sh <mp4> [秒]` — アプリを起動してウィンドウを動画で録る。動きを変えたら録る
+- 撮るときはデモ起動（`MYTOOL_DEMO`）にする。デモのウィンドウはフォーカスを奪わず、画面の外に置く（`crates/app/src/main.rs`）。人の作業中に撮るので、新しく足す画面もこの置き方に合わせ、デモ以外の起動で撮らない
 
 ## HOOTL で動いているとき（`MYTOOL_HOOTL=1`）
 
