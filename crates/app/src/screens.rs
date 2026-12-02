@@ -10,6 +10,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use ::launcher::usage::{FileUsageStore, MemoryUsageStore};
 use ::launcher::{AppSource, DirSource, OpenCommand};
 use ::resident::Screen;
 use clipboard_history::History;
@@ -176,8 +177,14 @@ pub fn open_demo(
                 let steps = launcher_demo::scenario(name)
                     .unwrap_or_else(|| panic!("MYTOOL_DEMO={name} はランチャーの台本に無い"));
                 cx.new(|cx| {
-                    let mut view =
-                        LauncherView::new(FakeApps.apps(), Rc::new(FakeOpener::default()), cx);
+                    // デモの記録は作り物で、メモリにだけ置く。利用者の記録を読まず、書き込みもしない
+                    let usage = launcher_demo::usage(name, SystemTime::now());
+                    let mut view = LauncherView::with_usage(
+                        FakeApps.apps(),
+                        Rc::new(FakeOpener::default()),
+                        Rc::new(MemoryUsageStore::new(usage)),
+                        cx,
+                    );
                     view.set_home(Some(PathBuf::from(launcher_demo::HOME)));
                     view.run_script(steps, window, cx);
                     view
@@ -317,7 +324,10 @@ fn run_resident(screen: Option<&str>) {
                 screen
             }),
             launcher: cx.new(|cx| {
-                let mut view = LauncherView::new(apps.apps(), Rc::new(OpenCommand), cx);
+                // 置き場は要望入力画面の条件書と同じ mytool のデータの置き場の下
+                let usage_store = Rc::new(FileUsageStore::new(&store::data_dir()));
+                let mut view =
+                    LauncherView::with_usage(apps.apps(), Rc::new(OpenCommand), usage_store, cx);
                 view.set_home(home);
                 view
             }),

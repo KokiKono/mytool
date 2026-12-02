@@ -3,7 +3,7 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
@@ -11,6 +11,7 @@ use gpui::{
     StyledText, Subscription, Task, TextRun, Window, actions, div, font, prelude::*, px, rgb,
 };
 use launcher::fit::{self, ELLIPSIS};
+use launcher::usage::{self, MemoryUsageStore, UsageStore};
 use launcher::{AppEntry, Hit, Launcher, MatchedName, Opener};
 
 use crate::screens::ScreenEvent;
@@ -153,6 +154,8 @@ fn text_width(window: &Window, text: &str, bold: &[Range<usize>], size: Pixels) 
 pub struct LauncherView {
     state: Launcher,
     opener: Rc<dyn Opener>,
+    /// 開いたアプリの記録の置き場。開くたびに書き込む
+    usage_store: Rc<dyn UsageStore>,
     input: Entity<TextArea>,
     list: ScrollHandle,
     focus_handle: FocusHandle,
@@ -164,7 +167,22 @@ pub struct LauncherView {
 }
 
 impl LauncherView {
+    /// 開いた記録をメモリにだけ置いて作る
     pub fn new(apps: Vec<AppEntry>, opener: Rc<dyn Opener>, cx: &mut Context<Self>) -> Self {
+        Self::with_usage(apps, opener, Rc::new(MemoryUsageStore::default()), cx)
+    }
+
+    /// 開いた記録を `usage_store` から読み、よく使うアプリを上に出す。
+    /// 読めない・壊れているときは空の記録から始め、次に開いたときに書き直す
+    pub fn with_usage(
+        apps: Vec<AppEntry>,
+        opener: Rc<dyn Opener>,
+        usage_store: Rc<dyn UsageStore>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let usage = usage::load_or_fresh(&*usage_store, |e| {
+            eprintln!("ランチャーの記録を読めなかったので、空の記録から始める: {e}");
+        });
         let input = cx.new(|cx| TextArea::new("アプリの名前を入力", cx));
         let observe = cx.observe(&input, |this, input, cx| {
             // 貼り付けで改行が入っても、1 行の検索語として扱う
@@ -177,8 +195,9 @@ impl LauncherView {
             }
         });
         Self {
-            state: Launcher::new(apps),
+            state: Launcher::with_usage(apps, usage, SystemTime::now()),
             opener,
+            usage_store,
             input,
             list: ScrollHandle::new(),
             focus_handle: cx.focus_handle(),
@@ -205,9 +224,13 @@ impl LauncherView {
         self.home = home;
     }
 
-    /// 隠していた画面を出し直すときに、前の検索語と知らせを消し、アプリの一覧を読み直す。
+    /// 隠していた画面を出し直すときに、前の検索語と知らせを消し、アプリの一覧と開いた記録を読み直す。
+    /// 常駐では画面を作り直さないので、ここで読み直さないと、前回開いたアプリが並びに反映されない
     pub fn reset(&mut self, apps: Vec<AppEntry>, cx: &mut Context<Self>) {
-        self.state = Launcher::new(apps);
+        let usage = usage::load_or_fresh(&*self.usage_store, |e| {
+            eprintln!("ランチャーの記録を読めなかったので、空の記録から始める: {e}");
+        });
+        self.state = Launcher::with_usage(apps, usage, SystemTime::now());
         self.notice = None;
         self.input
             .update(cx, |input, cx| input.set_text(String::new(), cx));
@@ -303,6 +326,11 @@ impl LauncherView {
         };
         match result {
             Ok(()) => {
+                // 開けたものだけを数える。保存に失敗しても、開いたことは知らせる
+                self.state.record_open(&app, SystemTime::now());
+                if let Err(e) = self.usage_store.save(self.state.usage()) {
+                    eprintln!("ランチャーの記録を保存できなかった: {e}");
+                }
                 self.notice = Some(Notice::Opened(app.name));
                 cx.emit(ScreenEvent::Done);
             }
@@ -452,6 +480,20 @@ impl LauncherView {
             .into_any_element()
     }
 
+    /// 何も打っていないときの、よく使うアプリと残りの見出し
+    fn render_section(selector: &'static str, label: &'static str, gap_above: bool) -> AnyElement {
+        div()
+            .debug_selector(move || selector.into())
+            .when(gap_above, |d| d.mt_2())
+            .px_3()
+            .pb_1()
+            .text_xs()
+            .font_weight(FontWeight::BOLD)
+            .text_color(rgb(0x9fb4d8))
+            .child(label)
+            .into_any_element()
+    }
+
     fn render_empty(&self) -> AnyElement {
         let text: SharedString = if self.state.apps().is_empty() {
             "アプリが見つかりませんでした".into()
@@ -504,7 +546,27 @@ impl LauncherView {
 impl Render for LauncherView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.state.hits().len();
-        let rows: Vec<AnyElement> = (0..count).map(|i| self.render_hit(i, window, cx)).collect();
+        let frequent = self.state.frequent_count();
+        // 見出しは行と同じ要素の中に入れる。一覧の子の数を候補の数とそろえ、scroll_to_item の番号をずらさない
+        let rows: Vec<AnyElement> = (0..count)
+            .map(|i| {
+                let row = self.render_hit(i, window, cx);
+                let header = match i {
+                    0 if frequent > 0 => Some(("section-frequent", "よく使う")),
+                    i if frequent > 0 && i == frequent => Some(("section-rest", "すべてのアプリ")),
+                    _ => None,
+                };
+                match header {
+                    Some((selector, label)) => div()
+                        .flex()
+                        .flex_col()
+                        .child(Self::render_section(selector, label, i > 0))
+                        .child(row)
+                        .into_any_element(),
+                    None => row,
+                }
+            })
+            .collect();
 
         div()
             .key_context(CONTEXT)

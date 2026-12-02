@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use ::launcher::usage::{FileUsageStore, MemoryUsageStore, UsageStore};
 use ::launcher::{AppEntry, AppSource};
 use gpui::{Entity, EntityInputHandler, TestAppContext, VisualTestContext};
 
@@ -12,9 +13,17 @@ fn open(
     cx: &mut TestAppContext,
     opener: Rc<FakeOpener>,
 ) -> (Entity<LauncherView>, &mut VisualTestContext) {
+    open_with_store(cx, opener, Rc::new(MemoryUsageStore::default()))
+}
+
+fn open_with_store(
+    cx: &mut TestAppContext,
+    opener: Rc<FakeOpener>,
+    store: Rc<dyn UsageStore>,
+) -> (Entity<LauncherView>, &mut VisualTestContext) {
     cx.update(launcher::bind_keys);
     let (view, cx) = cx.add_window_view(|window, cx| {
-        let view = LauncherView::new(FakeApps.apps(), opener, cx);
+        let view = LauncherView::with_usage(FakeApps.apps(), opener, store, cx);
         view.focus_input(window, cx);
         view
     });
@@ -367,10 +376,14 @@ fn demo_scenarios_reach_their_screens(cx: &mut TestAppContext) {
         ("japanese", "写真", 0, None),
         ("file-name", "cal", 0, None),
         ("long-name", "resizer", 1, None),
+        ("frequent", "", FakeApps.apps().len(), None),
+        ("frequent-filtered", "co", 0, None),
     ] {
         let opener = Rc::new(FakeOpener::default());
         let steps = launcher_demo::scenario(name).unwrap();
-        let (view, vcx) = open(cx, opener.clone());
+        let usage = launcher_demo::usage(name, std::time::SystemTime::now());
+        let (view, vcx) =
+            open_with_store(cx, opener.clone(), Rc::new(MemoryUsageStore::new(usage)));
         view.update_in(vcx, |v, window, cx| v.run_script(steps, window, cx));
         vcx.executor()
             .advance_clock(std::time::Duration::from_secs(10));
@@ -389,6 +402,34 @@ fn demo_scenarios_reach_their_screens(cx: &mut TestAppContext) {
                     "Comic Reader",
                     "計算機",
                     "Clock Face",
+                    "Music Composer",
+                    "Vivid Slide Creator",
+                    "辞書",
+                    "Voice Memo Studio",
+                ]
+            ),
+            // 何も打っていないとき、よく開く順に 5 件、その後に残りを名前の順
+            "frequent" => assert_eq!(
+                names[..6],
+                [
+                    "ターミナル",
+                    "Code Studio",
+                    "メモ",
+                    "カラーピッカー",
+                    "Clock Face",
+                    "Comic Reader",
+                ]
+            ),
+            // 「filtered」と同じ「co」。名前の先頭の段の中で、よく開く「Code Studio」「カラーピッカー」「Clock Face」が上に来る。
+            // よく開く「ターミナル」は「co」に一致しないので出ない。下の段の並びは「filtered」と同じ
+            "frequent-filtered" => assert_eq!(
+                names,
+                [
+                    "Code Studio",
+                    "カラーピッカー",
+                    "Clock Face",
+                    "Comic Reader",
+                    "計算機",
                     "Music Composer",
                     "Vivid Slide Creator",
                     "辞書",
@@ -443,4 +484,97 @@ fn reset_clears_the_query_and_notice_and_reloads_the_apps(cx: &mut TestAppContex
     assert_eq!(selected(&view, cx).as_deref(), Some("Clock Face"));
     cx.simulate_input("zebra");
     assert_eq!(shown(&view, cx), ["Zebra Notes"]);
+}
+
+#[gpui::test]
+fn frequent_apps_come_first_under_a_heading(cx: &mut TestAppContext) {
+    let usage = launcher_demo::usage("frequent", std::time::SystemTime::now());
+    let (view, cx) = open_with_store(cx, Rc::default(), Rc::new(MemoryUsageStore::new(usage)));
+
+    assert_eq!(view.read_with(cx, |v, _| v.state().frequent_count()), 5);
+    assert_eq!(selected(&view, cx).as_deref(), Some("ターミナル"));
+    assert!(shows(cx, "section-frequent"));
+    assert!(shows(cx, "section-rest"));
+    // 見出しの下に、よく使うアプリの行がある
+    let heading = cx.debug_bounds("section-frequent").unwrap();
+    let first = cx.debug_bounds("hit-0").unwrap();
+    assert!(heading.bottom() <= first.top());
+    let rest = cx.debug_bounds("section-rest").unwrap();
+    assert!(cx.debug_bounds("hit-4").unwrap().bottom() <= rest.top());
+    assert!(rest.bottom() <= cx.debug_bounds("hit-5").unwrap().top());
+}
+
+#[gpui::test]
+fn no_heading_without_records(cx: &mut TestAppContext) {
+    let (_, cx) = open(cx, Rc::default());
+    assert!(!shows(cx, "section-frequent"));
+    assert!(!shows(cx, "section-rest"));
+}
+
+#[gpui::test]
+fn opening_an_app_records_and_saves_it(cx: &mut TestAppContext) {
+    let store = Rc::new(MemoryUsageStore::default());
+    let (_, cx) = open_with_store(cx, Rc::default(), store.clone());
+
+    cx.simulate_input("sound");
+    cx.simulate_keystrokes("enter");
+
+    assert_eq!(store.saves(), 1);
+    let path = FakeApps
+        .apps()
+        .into_iter()
+        .find(|a| a.name == "Sound Mixer")
+        .unwrap()
+        .path;
+    assert_eq!(store.saved().get(&path).unwrap().count, 1);
+}
+
+#[gpui::test]
+fn failing_to_open_records_nothing(cx: &mut TestAppContext) {
+    let store = Rc::new(MemoryUsageStore::default());
+    let (_, cx) = open_with_store(cx, Rc::new(FakeOpener::failing()), store.clone());
+
+    cx.simulate_input("sound");
+    cx.simulate_keystrokes("enter");
+
+    assert_eq!(store.saves(), 0);
+    assert!(store.saved().is_empty());
+}
+
+#[gpui::test]
+fn a_broken_record_file_still_opens_and_is_rewritten(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = FileUsageStore::new(dir.path());
+    std::fs::create_dir_all(file.path().parent().unwrap()).unwrap();
+    std::fs::write(file.path(), "{ broken").unwrap();
+    let path = file.path().to_path_buf();
+
+    let (view, cx) = open_with_store(cx, Rc::default(), Rc::new(file));
+
+    // 記録が無いときと同じ、名前の順の一覧で開く
+    assert_eq!(shown(&view, cx).len(), FakeApps.apps().len());
+    assert_eq!(selected(&view, cx).as_deref(), Some("Clock Face"));
+    assert!(!shows(cx, "section-frequent"));
+
+    cx.simulate_input("sound");
+    cx.simulate_keystrokes("enter");
+
+    // 壊れたファイルは、開いたアプリ 1 件の記録で置き換わる
+    let usage = FileUsageStore::at(path).load().unwrap();
+    assert_eq!(usage.len(), 1);
+}
+
+#[gpui::test]
+fn reset_reloads_the_records_so_the_last_opened_app_comes_first(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (view, cx) = open_with_store(cx, Rc::default(), Rc::new(FileUsageStore::new(dir.path())));
+    assert!(!shows(cx, "section-frequent"));
+
+    cx.simulate_input("sound");
+    cx.simulate_keystrokes("enter");
+    // 常駐では画面を作り直さず、出し直すときに reset する
+    view.update(cx, |v, cx| v.reset(FakeApps.apps(), cx));
+
+    assert_eq!(selected(&view, cx).as_deref(), Some("Sound Mixer"));
+    assert!(shows(cx, "section-frequent"));
 }

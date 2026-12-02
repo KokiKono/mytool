@@ -3,8 +3,9 @@
 
 use std::cell::RefCell;
 use std::io;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
+use launcher::usage::Usage;
 use launcher::{AppEntry, AppSource, Opener};
 
 use crate::launcher::Step;
@@ -76,6 +77,37 @@ impl AppSource for FakeApps {
     }
 }
 
+/// 作り物の「開いた記録」。(表示名, 開いた回数, 何日前に開いたか)。
+/// - 「ターミナル」「Code Studio」「メモ」はよく開く。「カラーピッカー」はたまに開く
+/// - 「Clock Face」は 40 日前に開いたきりで、度合いが小さい（「よく使う」の一番下）
+const OPENS: &[(&str, u32, u64)] = &[
+    ("ターミナル", 12, 0),
+    ("Code Studio", 8, 1),
+    ("メモ", 5, 2),
+    ("カラーピッカー", 2, 3),
+    ("Clock Face", 3, 40),
+];
+
+/// 台本ごとの、作り物の開いた記録。「frequent」で始まる台本にだけ持たせ、ほかの台本の見た目は変えない
+pub fn usage(scenario: &str, now: SystemTime) -> Usage {
+    let mut usage = Usage::default();
+    if !scenario.starts_with("frequent") {
+        return usage;
+    }
+    let apps = FakeApps.apps();
+    for (name, times, days_ago) in OPENS {
+        let app = apps
+            .iter()
+            .find(|a| a.name == *name)
+            .expect("記録に書いたアプリは作り物の一覧にある");
+        let at = now - Duration::from_secs(days_ago * 24 * 60 * 60);
+        for _ in 0..*times {
+            usage.record_open(&app.path, at);
+        }
+    }
+    usage
+}
+
 /// 開いたふりをして、開こうとしたアプリを覚えておく。
 #[derive(Default)]
 pub struct FakeOpener {
@@ -141,6 +173,10 @@ pub fn scenario(name: &str) -> Option<Vec<Step>> {
             Step::Wait(Duration::from_millis(500)),
             Step::Enter,
         ],
+        // 開いた記録がある状態で、何も打っていない（「よく使う」の見出しの下に、よく開くアプリが並ぶ）
+        "frequent" => vec![],
+        // 開いた記録がある状態で「co」と打った。段（名前の先頭 → 単語の先頭 → 途中）の中で、よく開くものが上に来る
+        "frequent-filtered" => vec![Step::Type("co")],
         _ => return None,
     };
     Some(steps)
