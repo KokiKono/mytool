@@ -2,7 +2,9 @@
 //! `MYTOOL_DEMO` で起動したときと、テストで使う。
 
 use std::sync::Mutex;
+use std::time::Duration;
 
+use futures::channel::oneshot;
 use futures::future::{self, BoxFuture, FutureExt};
 use request::{Ask, AskError, Reply};
 
@@ -13,6 +15,8 @@ use crate::composer::Step;
 #[derive(Clone, Debug)]
 pub enum Behavior {
     Reply(&'static str),
+    /// 間を置いてから返答する。返答待ちの表示が動く様子を録るために使う
+    After(Duration, &'static str),
     /// 返答しない。返答待ちの画面を撮るために使う
     Hang,
     Fail(AskError),
@@ -59,6 +63,21 @@ impl Asker for ScriptedAssistant {
                 session_id: format!("fake-session-{n}"),
             }))
             .boxed(),
+            Behavior::After(delay, text) => {
+                let (tx, rx) = oneshot::channel();
+                std::thread::spawn(move || {
+                    std::thread::sleep(delay);
+                    let _ = tx.send(Reply {
+                        text: text.into(),
+                        session_id: format!("fake-session-{n}"),
+                    });
+                });
+                async move {
+                    rx.await
+                        .map_err(|_| AskError::Failed("偽の AI が止まった".into()))
+                }
+                .boxed()
+            }
             Behavior::Hang => future::pending().boxed(),
             Behavior::Fail(error) => future::ready(Err(error)).boxed(),
         }
@@ -71,6 +90,18 @@ const AI_1: &str = "いくつか確かめさせてください。\n1. 履歴は�
 const USER_2: &str = "テキストだけで 50 件。終了したら消えてよい。";
 const AI_2: &str = "分かりました。受け入れ基準の案です。\n1. テキストをコピーすると履歴の先頭に入り、51 件目は消える\n2. 履歴の項目を選ぶと、その文字列がクリップボードに入る\n\n画像の履歴と、終了後も残す機能は「やらないこと」に回します。";
 const DRAFT: &str = "# 今回の条件: クリップボードの履歴\n\n## ゴール\n\nコピーしたテキストを 50 件まで覚えておき、選んで貼り付け直せる。\n\n## 受け入れ基準\n\n1. テキストをコピーすると履歴の先頭に入り、51 件目は消える\n2. 履歴の項目を選ぶと、その文字列がクリップボードに入る\n\n## やらないこと\n\n- 画像の履歴\n- 終了後も履歴を残すこと\n\n## 上限\n\n- 2 時間、または scripts/verify.sh の実行 40 回\n";
+
+const USER_3: &str = "履歴の一覧はどう出すのがよい？";
+const AI_3: &str = "メニューバーから開く小さな一覧を提案します。\n- 1 行に 1 件、先頭の 40 文字だけを出す\n- 上下の矢印キーで選び、Enter で貼り付ける\n- 一覧を開いたまま文字を打つと、その文字を含む項目だけに絞り込む。絞り込みは大文字と小文字を区別せず、ひらがなとカタカナも区別しない\n\n絞り込みまで今回に入れると重いので、次の回に回してもよいです。";
+const USER_4: &str = "絞り込みは次の回にする。";
+const AI_4: &str = "了解です。今回の受け入れ基準をまとめ直します。\n1. テキストをコピーすると履歴の先頭に入り、51 件目は消える\n2. メニューバーから一覧を開き、矢印キーで選んで Enter で貼り付けられる\n   一覧には先頭の 40 文字だけを出す\n3. アプリを終了すると履歴は消える\n\n「条件書にする」を押すと、この内容で書き出します。";
+const USER_5: &str = "それでお願いします。";
+const AI_5: &str = "はい。下の「条件書にする」を押してください。";
+
+/// 返答待ちの表示が動く様子を録れるだけの間
+const THINK: Duration = Duration::from_millis(2500);
+/// 返答を読んでから次を送るまでの間
+const READ: Duration = Duration::from_millis(1200);
 
 /// `MYTOOL_DEMO` の値から、偽の AI と起動時に流す操作を作る。知らない値なら `None`。
 pub fn scenario(name: &str) -> Option<(ScriptedAssistant, Vec<Step>)> {
@@ -101,6 +132,34 @@ pub fn scenario(name: &str) -> Option<(ScriptedAssistant, Vec<Step>)> {
                 steps,
             )
         }
+        // 会話が長くなって一覧がスクロールする様子を録る台本。
+        // 途中で一覧を上へ戻し、そのあいだに届いた返答では位置が動かず札が出ることも見せる
+        "long" => (
+            vec![
+                Behavior::After(THINK, AI_1),
+                Behavior::After(THINK, AI_2),
+                Behavior::After(THINK, AI_3),
+                Behavior::After(THINK, AI_4),
+                Behavior::After(THINK, AI_5),
+            ],
+            vec![
+                Step::Wait(READ),
+                Step::Send(USER_1.into()),
+                Step::Wait(THINK + READ),
+                Step::Send(USER_2.into()),
+                Step::Wait(THINK + READ),
+                Step::Send(USER_3.into()),
+                Step::Wait(THINK + READ),
+                Step::Send(USER_4.into()),
+                Step::Wait(THINK + READ),
+                Step::Send(USER_5.into()),
+                // 返答を待っているあいだに上へ戻って読み始める
+                Step::Wait(READ),
+                Step::ScrollToTop,
+                Step::Wait(THINK + READ),
+                Step::JumpToLatest,
+            ],
+        ),
         _ => return None,
     };
     Some((ScriptedAssistant::new(behaviors), steps))

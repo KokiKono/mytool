@@ -2,14 +2,16 @@
 
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
+use chat_view::Line;
 use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Focusable, IntoElement, Render,
-    ScrollHandle, SharedString, Task, Window, div, prelude::*, px, rgb,
+    ScrollHandle, SharedString, Task, Window, div, linear_color_stop, linear_gradient, point,
+    prelude::*, px, rgb, rgba,
 };
 use request::{
-    Ask, AskError, Conversation, Notice, Pending, Received, Reply, Role, restore_input,
-    store::Store,
+    Ask, AskError, Conversation, Notice, Received, Reply, Role, restore_input, store::Store,
 };
 
 use crate::asker::Asker;
@@ -20,7 +22,18 @@ use crate::text_area::{self, TextArea};
 pub enum Step {
     Send(String),
     Draft,
+    /// 次の操作まで間を置く。動画で動きを追えるようにするために使う
+    Wait(Duration),
+    /// 利用者が一覧を上へ戻して読んでいる状態を作る
+    ScrollToTop,
+    /// 「新しい発言」の札を押したときと同じく、一覧を最後まで送る
+    JumpToLatest,
 }
+
+/// 会話の背景色。一覧の上端のぼかしもこの色から透明へ変える
+const BACKGROUND: u32 = 0x1e1e1e;
+/// 本文の行の高さ。空行の高さにも使う
+const LINE_HEIGHT: f32 = 19.;
 
 pub struct Composer {
     conversation: Conversation,
@@ -30,7 +43,14 @@ pub struct Composer {
     log: ScrollHandle,
     focus_handle: FocusHandle,
     script: VecDeque<Step>,
+    /// 返答を待ち始めた時刻。経過秒数を出すのに使う
+    waiting_since: Option<Instant>,
+    /// 利用者が上へ戻って読んでいるあいだに届いた発言がある
+    unread: bool,
     _task: Option<Task<()>>,
+    /// 返答待ちのあいだ、経過秒数を描き直すために 1 秒ごとに起こす
+    _ticker: Option<Task<()>>,
+    _pause: Option<Task<()>>,
 }
 
 impl Composer {
@@ -43,8 +63,54 @@ impl Composer {
             log: ScrollHandle::new(),
             focus_handle: cx.focus_handle(),
             script: VecDeque::new(),
+            waiting_since: None,
+            unread: false,
             _task: None,
+            _ticker: None,
+            _pause: None,
         }
+    }
+
+    /// 会話の一覧のスクロール。テストで利用者のスクロールを再現するために出す
+    pub fn log_scroll(&self) -> &ScrollHandle {
+        &self.log
+    }
+
+    /// 利用者が上へ戻って読んでいるあいだに、新しい発言が届いたか
+    pub fn has_unread(&self) -> bool {
+        self.unread
+    }
+
+    /// 返答待ちの表示に出す文言。待っていなければ `None`
+    pub fn waiting_label(&self, cx: &App) -> Option<String> {
+        let pending = self.conversation.pending()?;
+        let since = self.waiting_since?;
+        let elapsed = cx
+            .background_executor()
+            .now()
+            .saturating_duration_since(since);
+        Some(chat_view::waiting_label(pending, elapsed))
+    }
+
+    /// 一覧の上端をぼかすか。上へはみ出してスクロールした分があるときだけぼかす
+    pub fn shows_top_fade(&self) -> bool {
+        // gpui の Pixels の比較では -0px が 0px より小さいとされ、スクロールしていなくても真になるので f32 で比べる
+        -f32::from(self.log.offset().y) > 0.5
+    }
+
+    /// 一覧を最後まで送る。利用者が自分で送った・札を押したときに使う
+    pub fn jump_to_latest(&mut self, cx: &mut Context<Self>) {
+        self.unread = false;
+        self.log.scroll_to_bottom();
+        cx.notify();
+    }
+
+    /// 今、一覧の最後のあたりを見ているか。最後に描いたときの位置で判断する
+    fn is_following(&self) -> bool {
+        chat_view::is_following(
+            -f32::from(self.log.offset().y),
+            f32::from(self.log.max_offset().height),
+        )
     }
 
     pub fn conversation(&self) -> &Conversation {
@@ -64,9 +130,17 @@ impl Composer {
         self.next_step(cx);
     }
 
+    /// 台本を先へ進める。送る・条件書にするは前の返答が届くまで待ち、
+    /// それ以外（間を置く・スクロール）は返答待ちのあいだも進める。間を置いているあいだは止まる
     fn next_step(&mut self, cx: &mut Context<Self>) {
-        if self.conversation.pending().is_some() {
+        if self._pause.is_some() {
             return;
+        }
+        let busy = self.conversation.pending().is_some();
+        match self.script.front() {
+            None => return,
+            Some(Step::Send(_) | Step::Draft) if busy => return,
+            Some(_) => {}
         }
         match self.script.pop_front() {
             Some(Step::Send(text)) => {
@@ -74,8 +148,24 @@ impl Composer {
                 self.send(cx);
             }
             Some(Step::Draft) => self.draft(cx),
-            None => {}
+            Some(Step::Wait(duration)) => {
+                self._pause = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(duration).await;
+                    let _ = this.update(cx, |this, cx| {
+                        this._pause = None;
+                        this.next_step(cx);
+                    });
+                }));
+                return;
+            }
+            Some(Step::ScrollToTop) => {
+                self.log.set_offset(point(px(0.), px(0.)));
+                cx.notify();
+            }
+            Some(Step::JumpToLatest) => self.jump_to_latest(cx),
+            None => return,
         }
+        self.next_step(cx);
     }
 
     pub fn send(&mut self, cx: &mut Context<Self>) {
@@ -102,8 +192,17 @@ impl Composer {
             let result = reply.await;
             let _ = this.update(cx, |this, cx| this.receive(result, cx));
         }));
-        self.log.scroll_to_bottom();
-        cx.notify();
+        self.waiting_since = Some(cx.background_executor().now());
+        self._ticker = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        }));
+        // 送ったのは利用者自身なので、読んでいた位置にかかわらず送った発言と待ちの表示を見せる
+        self.jump_to_latest(cx);
     }
 
     fn receive(&mut self, result: Result<Reply, AskError>, cx: &mut Context<Self>) {
@@ -116,7 +215,14 @@ impl Composer {
             }
             self.script.clear();
         }
-        self.log.scroll_to_bottom();
+        self.waiting_since = None;
+        self._ticker = None;
+        // 上へ戻って読んでいる最中なら位置を動かさず、新しい発言があることだけ札で知らせる
+        if self.is_following() {
+            self.log.scroll_to_bottom();
+        } else {
+            self.unread = true;
+        }
         cx.notify();
         self.next_step(cx);
     }
@@ -125,12 +231,45 @@ impl Composer {
         self.send(cx);
     }
 
-    fn render_message(role: Role, text: SharedString) -> AnyElement {
+    /// AI の返答は箇条書きを字下げして並べる。利用者の発言は書いたとおりに出す
+    fn render_body(role: Role, text: &str) -> AnyElement {
+        if role == Role::User {
+            return div()
+                .child(SharedString::from(text.to_string()))
+                .into_any_element();
+        }
+        div()
+            .flex()
+            .flex_col()
+            .children(chat_view::lines(text).into_iter().map(|line| {
+                match line {
+                    Line::Blank => div().h(px(LINE_HEIGHT)),
+                    Line::Text(text) => div().child(text.to_string()),
+                    Line::Hanging { prefix, body } => div()
+                        .flex()
+                        .flex_row()
+                        .child(
+                            div()
+                                .flex_none()
+                                .whitespace_nowrap()
+                                .text_color(rgb(0x9fd39a))
+                                .child(prefix),
+                        )
+                        .child(div().flex_1().min_w_0().child(body.to_string())),
+                }
+            }))
+            .into_any_element()
+    }
+
+    fn render_message(ix: usize, role: Role, text: &str) -> AnyElement {
         let (label, bg, label_color) = match role {
             Role::User => ("あなた", rgb(0x2a3340), rgb(0x8fb4ff)),
             Role::Assistant => ("AI", rgb(0x262626), rgb(0x9fd39a)),
         };
         div()
+            .id(("message", ix))
+            .debug_selector(move || format!("message-{ix}"))
+            .flex_none()
             .flex()
             .flex_col()
             .gap_1()
@@ -138,7 +277,7 @@ impl Composer {
             .rounded_md()
             .bg(bg)
             .child(div().text_xs().text_color(label_color).child(label))
-            .child(div().child(text))
+            .child(Self::render_body(role, text))
             .into_any_element()
     }
 
@@ -165,6 +304,57 @@ impl Composer {
             .bg(bg)
             .child(text)
             .into_any_element()
+    }
+
+    /// 会話の一覧。見出しの下の枠に収め、はみ出した分はこの枠の上端で切る
+    fn render_log(
+        &self,
+        empty: bool,
+        messages: Vec<AnyElement>,
+        waiting: Option<impl IntoElement>,
+        unread: Option<impl IntoElement>,
+    ) -> impl IntoElement {
+        // 上へスクロールした分があるときだけ、一覧の上端をぼかして見出しの下に続きがあると分かるようにする。
+        // 上の 3 割は背景色で塗りつぶし、半分切れた行が見出しの線の真下で読めないようにする
+        let fade = self.shows_top_fade().then(|| {
+            div()
+                .debug_selector(|| "log-fade".into())
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(LINE_HEIGHT * 2.))
+                .bg(linear_gradient(
+                    180.,
+                    linear_color_stop(rgb(BACKGROUND), 0.3),
+                    linear_color_stop(rgba(BACKGROUND << 8), 1.),
+                ))
+        });
+        let list = div()
+            .id("log")
+            .debug_selector(|| "log".into())
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.log)
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .when(empty, |log| {
+                log.child(div().text_color(rgb(0x7a7a7a)).child(
+                    "足したい機能を書いて送ると、AI が質問や指摘を返します。\nやり取りが済んだら「条件書にする」で Markdown に保存します。",
+                ))
+            })
+            .children(messages)
+            .children(waiting);
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .child(list)
+            .children(fade)
+            .children(unread)
     }
 
     fn button(
@@ -204,19 +394,22 @@ impl Composer {
 impl Render for Composer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pending = self.conversation.pending();
+        // 札を出したあと、利用者が自分で最後まで送ったら札を下げる
+        if self.unread && self.is_following() {
+            self.unread = false;
+        }
         let messages: Vec<AnyElement> = self
             .conversation
             .messages()
             .iter()
-            .map(|m| Self::render_message(m.role, SharedString::new(m.text.clone())))
+            .enumerate()
+            .map(|(ix, m)| Self::render_message(ix, m.role, &m.text))
             .collect();
-        let waiting = pending.map(|p| {
-            let label = match p {
-                Pending::Reply => "考え中…",
-                Pending::Draft => "条件書を書いています…",
-            };
+        let waiting = self.waiting_label(cx).map(|label| {
             div()
                 .id("waiting")
+                .debug_selector(|| "waiting".into())
+                .flex_none()
                 .p_3()
                 .rounded_md()
                 .border_1()
@@ -224,21 +417,49 @@ impl Render for Composer {
                 .text_color(rgb(0xb0b0b0))
                 .child(label)
         });
+        let unread = self.unread.then(|| {
+            div()
+                .absolute()
+                .bottom_2()
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .id("unread")
+                        .debug_selector(|| "unread".into())
+                        .px_3()
+                        .py_1()
+                        .rounded_full()
+                        .shadow_md()
+                        .bg(rgb(0x3d6bff))
+                        .text_color(rgb(0xffffff))
+                        .text_xs()
+                        .cursor_pointer()
+                        .child("↓ 新しい発言")
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.jump_to_latest(cx)),
+                        ),
+                )
+        });
         let empty = self.conversation.messages().is_empty() && pending.is_none();
 
         div()
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(0x1e1e1e))
+            .bg(rgb(BACKGROUND))
             .text_color(rgb(0xe6e6e6))
             .font_family("Menlo")
             .text_size(px(13.))
-            .line_height(px(19.))
+            .line_height(px(LINE_HEIGHT))
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_send))
             .child(
                 div()
+                    .debug_selector(|| "header".into())
+                    .flex_none()
                     .px_4()
                     .py_2()
                     .border_b_1()
@@ -246,27 +467,7 @@ impl Render for Composer {
                     .text_color(rgb(0xb0b0b0))
                     .child("要望を条件書にする"),
             )
-            .child(
-                div()
-                    .id("log")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.log)
-                    .p_4()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .when(empty, |log| {
-                        log.child(
-                            div()
-                                .text_color(rgb(0x7a7a7a))
-                                .child("足したい機能を書いて送ると、AI が質問や指摘を返します。\nやり取りが済んだら「条件書にする」で Markdown に保存します。"),
-                        )
-                    })
-                    .children(messages)
-                    .children(waiting),
-            )
+            .child(self.render_log(empty, messages, waiting, unread))
             .children(self.conversation.notice().map(Self::render_notice))
             .child(
                 div()

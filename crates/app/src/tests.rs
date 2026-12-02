@@ -319,5 +319,166 @@ fn demo_scenarios_reach_their_screens(cx: &mut TestAppContext) {
             assert_eq!(c.conversation().messages().len(), messages, "{name}");
         });
     }
+    // 動画用の台本は本物の時間で間を置くので、ここでは流さず、あることだけ確かめる
+    assert!(crate::demo::scenario("long").is_some());
     assert!(crate::demo::scenario("unknown").is_none());
+}
+
+/// 一覧が枠からはみ出すだけの長い返答
+const LONG_REPLY: &str =
+    "確かめます。\n1. 一つ目\n2. 二つ目\n3. 三つ目\n4. 四つ目\n5. 五つ目\n6. 六つ目";
+
+/// 撮影と同じ大きさの窓で開き、返答の時機をテストが決める偽の AI をつなぐ
+fn open_gated(
+    cx: &mut TestAppContext,
+) -> (Entity<Composer>, Rc<GatedAsker>, &mut VisualTestContext) {
+    let fake = Rc::new(GatedAsker::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let (composer, cx) = open(cx, fake.clone(), tmp.path());
+    cx.simulate_resize(gpui::size(gpui::px(760.), gpui::px(640.)));
+    cx.run_until_parked();
+    (composer, fake, cx)
+}
+
+fn send(text: &str, cx: &mut VisualTestContext) {
+    cx.simulate_input(text);
+    cx.simulate_keystrokes("cmd-enter");
+    cx.run_until_parked();
+}
+
+fn respond(fake: &GatedAsker, text: &str, cx: &mut VisualTestContext) {
+    fake.respond(Ok(Reply {
+        text: text.into(),
+        session_id: "s".into(),
+    }));
+    cx.run_until_parked();
+}
+
+/// (上端からスクロールした量, スクロールできる最大量)
+fn scroll_of(composer: &Entity<Composer>, cx: &mut VisualTestContext) -> (f32, f32) {
+    composer.read_with(cx, |c, _| {
+        let handle = c.log_scroll();
+        (
+            -f32::from(handle.offset().y),
+            f32::from(handle.max_offset().height),
+        )
+    })
+}
+
+#[gpui::test]
+fn log_starts_below_the_header_and_stays_there_when_it_overflows(cx: &mut TestAppContext) {
+    let (composer, fake, cx) = open_gated(cx);
+    send("要望", cx);
+    respond(&fake, "質問です", cx);
+
+    let header = cx.debug_bounds("header").unwrap();
+    let log = cx.debug_bounds("log").unwrap();
+    let first = cx.debug_bounds("message-0").unwrap();
+    assert!(log.top() >= header.bottom(), "{log:?} / {header:?}");
+    assert!(first.top() >= header.bottom(), "{first:?} / {header:?}");
+    // 一覧が枠に収まっているあいだは、上端をぼかさない。
+    // gpui 0.2.2 の debug_bounds は前のフレームの要素を残すので、無いことは状態で見る
+    composer.read_with(cx, |c, _| assert!(!c.shows_top_fade()));
+
+    for n in 0..4 {
+        send(&format!("続き {n}"), cx);
+        respond(&fake, LONG_REPLY, cx);
+    }
+    // 一覧がはみ出してスクロールしても、一覧の枠は見出しの下から始まる
+    let (_, max) = scroll_of(&composer, cx);
+    assert!(max > 0.0);
+    let header = cx.debug_bounds("header").unwrap();
+    let log = cx.debug_bounds("log").unwrap();
+    assert!(log.top() >= header.bottom(), "{log:?} / {header:?}");
+    // 上へはみ出した分は、見出しのすぐ下でぼかして切る
+    composer.read_with(cx, |c, _| assert!(c.shows_top_fade()));
+    let fade = cx
+        .debug_bounds("log-fade")
+        .expect("スクロールしたのに上端をぼかしていない");
+    assert_eq!(fade.top(), log.top());
+    assert!(fade.bottom() > fade.top());
+}
+
+#[gpui::test]
+fn new_messages_scroll_to_the_end_unless_reading_above(cx: &mut TestAppContext) {
+    let (composer, fake, cx) = open_gated(cx);
+    for n in 0..4 {
+        send(&format!("要望 {n}"), cx);
+        respond(&fake, LONG_REPLY, cx);
+        let (offset, max) = scroll_of(&composer, cx);
+        assert_eq!(offset, max, "{n} 回目の返答で最後まで送っていない");
+    }
+    assert!(scroll_of(&composer, cx).1 > 0.0, "一覧がはみ出していない");
+
+    // 送ったあと、返答を待つあいだに上へ戻って読み始める
+    send("もう一つ", cx);
+    composer.update(cx, |c, cx| {
+        c.log_scroll()
+            .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    respond(&fake, LONG_REPLY, cx);
+
+    assert_eq!(scroll_of(&composer, cx).0, 0.0, "読んでいる位置が動いた");
+    composer.read_with(cx, |c, _| assert!(c.has_unread()));
+    assert!(cx.debug_bounds("unread").is_some());
+
+    // 札を押すと最後まで送り、札は消える
+    let chip = cx.debug_bounds("unread").unwrap();
+    cx.simulate_click(chip.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    let (offset, max) = scroll_of(&composer, cx);
+    assert_eq!(offset, max);
+    // gpui 0.2.2 の debug_bounds は前のフレームで描いた要素を消さないので、札が消えたことは状態で見る
+    composer.read_with(cx, |c, _| assert!(!c.has_unread()));
+}
+
+#[gpui::test]
+fn sending_scrolls_to_the_end_even_when_reading_above(cx: &mut TestAppContext) {
+    let (composer, fake, cx) = open_gated(cx);
+    for n in 0..4 {
+        send(&format!("要望 {n}"), cx);
+        respond(&fake, LONG_REPLY, cx);
+    }
+    composer.update(cx, |c, cx| {
+        c.log_scroll()
+            .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    send("自分で送った", cx);
+
+    let (offset, max) = scroll_of(&composer, cx);
+    assert_eq!(offset, max);
+    assert!(cx.debug_bounds("waiting").is_some());
+}
+
+#[gpui::test]
+fn waiting_shows_elapsed_seconds_at_the_end_of_the_log(cx: &mut TestAppContext) {
+    let (composer, fake, cx) = open_gated(cx);
+    send("要望", cx);
+
+    let label = |composer: &Entity<Composer>, cx: &mut VisualTestContext| {
+        composer.read_with(cx, |c, cx| c.waiting_label(cx))
+    };
+    assert_eq!(
+        label(&composer, cx).as_deref(),
+        Some("AI が考えています…（0 秒）")
+    );
+    // 待ちの表示は会話の末尾（送った発言の下）に出る
+    let waiting = cx.debug_bounds("waiting").unwrap();
+    assert!(waiting.top() >= cx.debug_bounds("message-0").unwrap().bottom());
+
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(3));
+    cx.run_until_parked();
+    assert_eq!(
+        label(&composer, cx).as_deref(),
+        Some("AI が考えています…（3 秒）")
+    );
+
+    respond(&fake, "質問です", cx);
+    assert_eq!(label(&composer, cx), None);
 }
