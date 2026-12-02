@@ -35,7 +35,7 @@ fn demo_windows_stay_off_screen_and_never_take_focus(cx: &mut TestAppContext) {
         };
         assert!(bounds.origin.x < px(-10_000.), "画面の外に置く");
 
-        let options = resident_window(resident::Screen::Clipboard, cx);
+        let options = resident_window(resident::Screen::Clipboard, None, cx);
         assert!(options.focus);
         assert_eq!(options.kind, WindowKind::Normal);
     });

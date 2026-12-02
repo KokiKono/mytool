@@ -3,11 +3,13 @@
 //! - 画面ごとの「出す・隠す」の状態遷移（[`Resident`]）
 //! - メニューバーのメニューとグローバルショートカットの登録（[`StatusMenu`] と [`GlobalHotkey`] の向こう）
 //! - アプリを Dock から外す・前面に出す・隠す（[`Presence`] の向こう）
+//! - 画面ごとの位置と大きさを決め、覚える（[`place`]）
 //!
 //! OS に触る本物は [`macos`] にある。テストでは偽物に差し替える。
 
 #[cfg(target_os = "macos")]
 pub mod macos;
+pub mod place;
 
 use std::sync::Arc;
 
