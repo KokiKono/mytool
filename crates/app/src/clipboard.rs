@@ -453,15 +453,21 @@ pub fn never_become_key(window: &Window) {
     let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
         return;
     };
-    // SAFETY: ns_view は gpui が持つ生きた NSView。子クラスは ivar を足さず、メソッドを 2 つ上書きするだけなので、
-    // 差し替えても gpui のパネルとしての中身（ivar・dealloc）はそのまま使える
+    // SAFETY: ns_view は gpui が持つ生きた NSView。差し替え先は今のクラスの子クラスに限り（下で確かめる）、
+    // 子クラスは ivar を足さず、メソッドを 2 つ上書きするだけなので、gpui のパネルとしての中身（ivar・dealloc）はそのまま使える
     unsafe {
         let view: &AnyObject = handle.ns_view.cast::<AnyObject>().as_ref();
         let ns_window: *mut AnyObject = msg_send![view, window];
         let Some(ns_window) = ns_window.as_ref() else {
             return;
         };
-        AnyObject::set_class(ns_window, never_key_class(ns_window.class()));
+        // 子クラスの親は最初に呼んだときのクラスで決まる。別のクラスのウィンドウ（GPUIWindow など）で呼ばれたら、
+        // 親子関係の無いクラスへ差し替えることになるので、差し替えない
+        let current = ns_window.class();
+        let never_key = never_key_class(current);
+        if never_key.superclass() == Some(current) {
+            AnyObject::set_class(ns_window, never_key);
+        }
     }
 }
 
