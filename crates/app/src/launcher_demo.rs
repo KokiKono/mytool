@@ -12,6 +12,11 @@ use crate::launcher::Step;
 /// 作り物のアプリの、表示名とファイル名（`.app` を除く）。実在の製品名は避ける。
 /// 日本語の表示名を持つもの（Finder で日本語の名前が出るアプリ）と、表示名がファイル名と同じものを混ぜる
 const APPS: &[(&str, &str)] = &[
+    // 表示名が長く、行に収まらないときの見え方を撮るためのもの
+    (
+        "画像をまとめて縮小して書き出す変換ツール・プロフェッショナル版",
+        "Batch Image Resizer",
+    ),
     ("計算機", "Calculator"),
     ("カレンダー", "Calendar"),
     ("Clock Face", "Clock Face"),
@@ -105,6 +110,8 @@ pub fn scenario(name: &str) -> Option<Vec<Step>> {
         "japanese" => vec![Step::Type("写真")],
         // ファイル名で一致した状態（「cal」で「計算機」「カレンダー」。ファイル名「Calculator」「Calendar」を添えて強調する）
         "file-name" => vec![Step::Type("cal")],
+        // 長い表示名の行が、ファイル名で一致した状態。表示名のほうを切り、添えたファイル名は残す
+        "long-name" => vec![Step::Type("resizer")],
         // 打って絞り込み、↓ で選び、Enter で開く流れ（動画用）。録画は起動の 2 秒後に始まるので、最初に待つ
         "pick" => vec![
             Step::Wait(Duration::from_millis(3000)),

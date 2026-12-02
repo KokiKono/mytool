@@ -3,7 +3,7 @@ use std::rc::Rc;
 use ::launcher::AppSource;
 use gpui::{Entity, EntityInputHandler, TestAppContext, VisualTestContext};
 
-use crate::launcher::{self, LauncherView, Notice};
+use crate::launcher::{self, LauncherView, Notice, RowText};
 use crate::launcher_demo::{self, FakeApps, FakeOpener};
 
 fn open(
@@ -194,9 +194,17 @@ fn rows_matched_by_file_name_show_the_file_name(cx: &mut TestAppContext) {
 
     assert_eq!(shown(&view, cx), ["計算機"]);
     view.read_with(cx, |v, _| {
-        let hit = &v.state().hits()[0];
+        let s = v.state();
+        let hit = &s.hits()[0];
         assert_eq!(hit.matched, ::launcher::MatchedName::FileName);
-        assert_eq!(hit.highlights, vec![0..4]);
+        // 表示名は強調せず、添えた「Calculator.app」の「Calc」を強調する
+        assert_eq!(
+            RowText::new(s.app(hit), hit),
+            RowText {
+                name: ("計算機".into(), vec![]),
+                file_name: Some(("Calculator.app".into(), std::iter::once(0..4).collect())),
+            }
+        );
     });
     assert!(shows(cx, "hit-0-file-name"));
 }
@@ -212,7 +220,17 @@ fn rows_matched_by_display_name_do_not_show_the_file_name(cx: &mut TestAppContex
     cx.simulate_input("計算");
     assert_eq!(shown(&view, cx), ["計算機"]);
     view.read_with(cx, |v, _| {
-        assert_eq!(v.state().hits()[0].matched, ::launcher::MatchedName::Name);
+        let s = v.state();
+        let hit = &s.hits()[0];
+        assert_eq!(hit.matched, ::launcher::MatchedName::Name);
+        // 「計算」の 6 バイトを表示名の側で強調し、ファイル名は添えない
+        assert_eq!(
+            RowText::new(s.app(hit), hit),
+            RowText {
+                name: ("計算機".into(), std::iter::once(0..6).collect()),
+                file_name: None,
+            }
+        );
     });
     // 何も打っていない間も、表示名で一致したことになるので、ファイル名は一度も描かない
     assert!(!shows(cx, "hit-0-file-name"));
@@ -238,6 +256,7 @@ fn demo_scenarios_reach_their_screens(cx: &mut TestAppContext) {
         ("kana", "すと", 0, None),
         ("japanese", "写真", 0, None),
         ("file-name", "cal", 0, None),
+        ("long-name", "resizer", 1, None),
     ] {
         let opener = Rc::new(FakeOpener::default());
         let steps = launcher_demo::scenario(name).unwrap();

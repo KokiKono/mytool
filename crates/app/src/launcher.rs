@@ -1,5 +1,6 @@
 //! アプリを名前で探して開くランチャーの画面。絞り込みと並べ方は `launcher` crate に任せ、ここは描くこととキーの受け取りだけにする。
 
+use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
@@ -10,7 +11,7 @@ use gpui::{
     StyledText, Subscription, Task, Window, WindowBounds, WindowKind, WindowOptions, actions, div,
     point, prelude::*, px, rgb, size,
 };
-use launcher::{AppEntry, AppSource, DirSource, Launcher, MatchedName, OpenCommand, Opener};
+use launcher::{AppEntry, AppSource, DirSource, Hit, Launcher, MatchedName, OpenCommand, Opener};
 
 use crate::launcher_demo::{self, FakeApps, FakeOpener};
 use crate::text_area::{self, TextArea};
@@ -53,6 +54,30 @@ pub enum Step {
     Down,
     Up,
     Enter,
+}
+
+/// 候補の行に出す文字と、強調するバイトの範囲。
+/// 表示名は常に出す。ファイル名で一致したときだけ「Calculator.app」のようにファイル名を添え、強調はファイル名の側に付ける
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowText {
+    pub name: (String, Vec<Range<usize>>),
+    pub file_name: Option<(String, Vec<Range<usize>>)>,
+}
+
+impl RowText {
+    pub fn new(app: &AppEntry, hit: &Hit) -> Self {
+        match hit.matched {
+            MatchedName::Name => Self {
+                name: (app.name.clone(), hit.highlights.clone()),
+                file_name: None,
+            },
+            MatchedName::FileName => Self {
+                name: (app.name.clone(), vec![]),
+                // 強調の範囲はファイル名の先頭からなので、後ろに「.app」を足してもずれない
+                file_name: Some((format!("{}.app", app.file_name), hit.highlights.clone())),
+            },
+        }
+    }
 }
 
 pub struct LauncherView {
@@ -230,28 +255,24 @@ impl LauncherView {
             font_weight: Some(FontWeight::BOLD),
             ..Default::default()
         };
-        // 表示名を出す。ファイル名で一致したときは、ファイル名を添えてそちらの文字を強調する
-        let by_file = hit.matched == MatchedName::FileName;
-        let highlights = |on: bool| {
-            let ranges = if on { hit.highlights.clone() } else { vec![] };
-            ranges.into_iter().map(move |r| (r, emphasis))
+        let row = RowText::new(app, hit);
+        let styled = |(text, ranges): (String, Vec<Range<usize>>)| {
+            StyledText::new(SharedString::new(text))
+                .with_highlights(ranges.into_iter().map(move |r| (r, emphasis)))
         };
-        let name = StyledText::new(SharedString::new(app.name.clone()))
-            .with_highlights(highlights(!by_file));
-        let file_name = by_file.then(|| {
+        let name = styled(row.name);
+        let file_name = row.file_name.map(|file| {
             div()
                 .debug_selector(move || format!("hit-{index}-file-name"))
                 .flex_none()
+                .whitespace_nowrap()
                 .text_xs()
                 .text_color(if selected {
                     rgb(0xc5d4ee)
                 } else {
                     rgb(0x9a9a9a)
                 })
-                .child(
-                    StyledText::new(SharedString::new(format!("{}.app", app.file_name)))
-                        .with_highlights(highlights(true)),
-                )
+                .child(styled(file))
         });
         let folder = app
             .path
@@ -284,7 +305,16 @@ impl LauncherView {
                     .flex_row()
                     .items_baseline()
                     .gap_2()
-                    .child(div().flex_none().child(name))
+                    // 表示名が長いときは表示名のほうを切り、添えたファイル名は残す
+                    .child(
+                        div()
+                            .flex_shrink()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(name),
+                    )
                     .children(file_name),
             )
             .child(
