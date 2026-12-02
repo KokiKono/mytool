@@ -14,6 +14,7 @@ use ::launcher::usage::{FileUsageStore, MemoryUsageStore};
 use ::launcher::{AppSource, DirSource, OpenCommand};
 use ::resident::Screen;
 use ::resident::place::{FilePlaceStore, Saved};
+use ::resident::shortcuts::{FileShortcutStore, ShortcutStore};
 use clipboard_history::{FilePinStore, History, MemoryPinStore};
 use gpui::{
     AnyView, App, AppContext, Application, Bounds, Pixels, Size, Window, WindowBounds,
@@ -30,7 +31,11 @@ use crate::launcher_demo::{FakeApps, FakeOpener};
 use crate::resident::{Screens, Shell};
 use crate::resident_demo::ResidentDemo;
 use crate::root::Root;
-use crate::{clipboard_demo, demo, launcher, launcher_demo, resident, saved_list_demo};
+use crate::settings::SettingsView;
+use crate::{
+    clipboard_demo, demo, launcher, launcher_demo, resident, saved_list_demo, settings,
+    settings_demo,
+};
 
 /// 画面が「用が済んだ」「閉じたい」を常駐の側へ知らせる。画面は自分のウィンドウを閉じず、どうするかは受け取った側が決める。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +52,7 @@ pub fn window_size(screen: Screen) -> Size<Pixels> {
         Screen::Compose => size(px(760.), px(640.)),
         Screen::Clipboard => size(px(640.), px(560.)),
         Screen::Launcher => size(px(640.), px(440.)),
+        Screen::Settings => size(px(560.), px(400.)),
     }
 }
 
@@ -96,6 +102,7 @@ pub enum DemoScreen {
     Compose,
     Clipboard,
     Launcher,
+    Settings,
     /// `resident`。常駐の出し入れを 1 つのウィンドウの中で再現する
     Resident,
 }
@@ -109,6 +116,7 @@ impl DemoScreen {
                 Screen::Compose => Self::Compose,
                 Screen::Clipboard => Self::Clipboard,
                 Screen::Launcher => Self::Launcher,
+                Screen::Settings => Self::Settings,
             }),
         }
     }
@@ -118,6 +126,7 @@ impl DemoScreen {
             Self::Compose => window_size(Screen::Compose),
             Self::Clipboard => window_size(Screen::Clipboard),
             Self::Launcher => window_size(Screen::Launcher),
+            Self::Settings => window_size(Screen::Settings),
             Self::Resident => crate::resident_demo::WINDOW_SIZE,
         }
     }
@@ -195,6 +204,17 @@ pub fn open_demo(
                     );
                     view.set_home(Some(PathBuf::from(launcher_demo::HOME)));
                     view.run_script(steps, window, cx);
+                    view
+                })
+                .into()
+            }
+            DemoScreen::Settings => {
+                let steps = settings_demo::scenario(name)
+                    .unwrap_or_else(|| panic!("MYTOOL_DEMO={name} は設定画面の台本に無い"));
+                // 割り当ては既定から始め、利用者の設定を読まない。変えても保存も登録もしない
+                cx.new(|cx| {
+                    let mut view = SettingsView::new(Default::default(), cx);
+                    view.run_script(steps, cx);
                     view
                 })
                 .into()
@@ -316,11 +336,14 @@ fn run_resident(screen: Option<&str>) {
     let library = Rc::new(RequestStore::new(&data_dir));
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let apps: Rc<dyn AppSource> = Rc::new(DirSource::standard(home.as_deref()));
+    // 壊れていたら既定で起動する（FileShortcutStore::load）
+    let shortcut_store: Rc<dyn ShortcutStore> = Rc::new(FileShortcutStore::new(&data_dir));
 
     Application::new().run(move |cx: &mut App| {
         crate::composer::bind_keys(cx);
         launcher::bind_keys(cx);
         clipboard::bind_keys(cx);
+        settings::bind_keys(cx);
         let now: Clock = Rc::new(SystemTime::now);
         let pasteboard = clipboard::system_pasteboard();
         let screens = Screens {
@@ -355,6 +378,7 @@ fn run_resident(screen: Option<&str>) {
                 view.set_home(home);
                 view
             }),
+            settings: cx.new(|cx| SettingsView::new(shortcut_store.load(), cx)),
             apps,
         };
         let shell = Shell {
@@ -362,6 +386,7 @@ fn run_resident(screen: Option<&str>) {
             hotkey: Box::new(::resident::macos::Hotkey::default()),
             presence: Rc::new(::resident::macos::App::new().expect("メインスレッドの外にいる")),
             places: Rc::new(FilePlaceStore::new(&data_dir)),
+            shortcuts: shortcut_store,
         };
         resident::start(cx, shell, screens, first);
     });

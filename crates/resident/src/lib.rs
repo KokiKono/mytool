@@ -4,12 +4,17 @@
 //! - メニューバーのメニューとグローバルショートカットの登録（[`StatusMenu`] と [`GlobalHotkey`] の向こう）
 //! - アプリを Dock から外す・前面に出す・隠す（[`Presence`] の向こう）
 //! - 画面ごとの位置と大きさを決め、覚える（[`place`]）
+//! - ショートカットの組み合わせの検査と保存（[`shortcuts`]）、設定画面で変える操作（[`settings`]）
 //!
 //! OS に触る本物は [`macos`] にある。テストでは偽物に差し替える。
 
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod place;
+pub mod settings;
+pub mod shortcuts;
+
+pub use shortcuts::{Key, Modifier, Shortcut, Shortcuts};
 
 use std::sync::Arc;
 
@@ -22,11 +27,20 @@ pub enum Screen {
     Clipboard,
     /// アプリを名前で探して開くランチャー
     Launcher,
+    /// ショートカットを変える設定画面。メニューの「設定…」と ⌘, から開き、グローバルショートカットは持たない
+    Settings,
 }
 
 impl Screen {
-    /// メニューに並べる順。
-    pub const ALL: [Screen; 3] = [Screen::Compose, Screen::Clipboard, Screen::Launcher];
+    pub const ALL: [Screen; 4] = [
+        Screen::Compose,
+        Screen::Clipboard,
+        Screen::Launcher,
+        Screen::Settings,
+    ];
+
+    /// グローバルショートカットを持つ画面。メニューと設定画面に並べる順
+    pub const WITH_SHORTCUT: [Screen; 3] = [Screen::Compose, Screen::Clipboard, Screen::Launcher];
 
     /// メニューの行の名前。
     pub fn label(self) -> &'static str {
@@ -34,15 +48,26 @@ impl Screen {
             Screen::Compose => "要望を書く",
             Screen::Clipboard => "クリップボード履歴",
             Screen::Launcher => "アプリを開く",
+            Screen::Settings => "設定",
         }
     }
 
     /// 既定のショートカット。クリップボード履歴は ⌥⌘V が Finder の「項目をここに移動」と重なるので ⌃⌘V にする
-    pub fn shortcut(self) -> Shortcut {
+    pub fn default_shortcut(self) -> Option<Shortcut> {
         match self {
-            Screen::Compose => Shortcut::new(&[Modifier::Option, Modifier::Command], Key::Space),
-            Screen::Clipboard => Shortcut::new(&[Modifier::Control, Modifier::Command], Key::V),
-            Screen::Launcher => Shortcut::new(&[Modifier::Option, Modifier::Command], Key::O),
+            Screen::Compose => Some(Shortcut::new(
+                &[Modifier::Option, Modifier::Command],
+                Key::Space,
+            )),
+            Screen::Clipboard => Some(Shortcut::new(
+                &[Modifier::Control, Modifier::Command],
+                Key::V,
+            )),
+            Screen::Launcher => Some(Shortcut::new(
+                &[Modifier::Option, Modifier::Command],
+                Key::O,
+            )),
+            Screen::Settings => None,
         }
     }
 
@@ -51,7 +76,18 @@ impl Screen {
         match name {
             "clipboard" => Some(Screen::Clipboard),
             "launcher" => Some(Screen::Launcher),
+            "settings" => Some(Screen::Settings),
             _ => None,
+        }
+    }
+
+    /// 保存ファイルに書く名前。
+    pub fn file_name(self) -> &'static str {
+        match self {
+            Screen::Compose => "compose",
+            Screen::Clipboard => "clipboard",
+            Screen::Launcher => "launcher",
+            Screen::Settings => "settings",
         }
     }
 
@@ -134,7 +170,7 @@ struct Slot {
 /// 貼り付けられるよう、元のアプリ（または元の mytool の画面）へ返す。
 #[derive(Debug)]
 pub struct Resident {
-    slots: [Slot; 3],
+    slots: [Slot; 4],
 }
 
 impl Resident {
@@ -144,7 +180,7 @@ impl Resident {
             slots: [Slot {
                 visibility: Visibility::Hidden,
                 came_from: None,
-            }; 3],
+            }; 4],
         }
     }
 
@@ -238,75 +274,6 @@ impl Default for Resident {
     }
 }
 
-/// グローバルショートカットのキー（変える設定画面は作らないので、既定で使うものだけ）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Key {
-    Space,
-    V,
-    O,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Modifier {
-    Control,
-    Option,
-    Shift,
-    Command,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Shortcut {
-    pub control: bool,
-    pub option: bool,
-    pub shift: bool,
-    pub command: bool,
-    pub key: Key,
-}
-
-impl Shortcut {
-    pub const fn new(modifiers: &[Modifier], key: Key) -> Self {
-        let mut s = Self {
-            control: false,
-            option: false,
-            shift: false,
-            command: false,
-            key,
-        };
-        let mut i = 0;
-        while i < modifiers.len() {
-            match modifiers[i] {
-                Modifier::Control => s.control = true,
-                Modifier::Option => s.option = true,
-                Modifier::Shift => s.shift = true,
-                Modifier::Command => s.command = true,
-            }
-            i += 1;
-        }
-        s
-    }
-
-    /// メニューや案内に出す表記。macOS のメニューと同じ ⌃⌥⇧⌘ の順に並べる。
-    pub fn label(&self) -> String {
-        let mut s = String::new();
-        for (on, mark) in [
-            (self.control, "⌃"),
-            (self.option, "⌥"),
-            (self.shift, "⇧"),
-            (self.command, "⌘"),
-        ] {
-            if on {
-                s.push_str(mark);
-            }
-        }
-        s.push_str(match self.key {
-            Key::Space => "Space",
-            Key::V => "V",
-            Key::O => "O",
-        });
-        s
-    }
-}
-
 /// メニューバーのメニューの 1 行。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MenuEntry {
@@ -333,7 +300,8 @@ pub trait StatusMenu {
 
 /// 他のアプリが前面でも効くショートカットを登録する。押すたびに、組にした出来事を届ける。
 pub trait GlobalHotkey {
-    /// 登録の結果を `bindings` と同じ順に返す。1 つが登録できなくても、残りは登録する
+    /// 前に登録したものを外してから `bindings` を登録し、結果を `bindings` と同じ順に返す。
+    /// 1 つが登録できなくても、残りは登録する。空を渡すと全部外す
     fn register(&mut self, bindings: &[(Shortcut, Event)], emit: Emit) -> Vec<Result<(), String>>;
 }
 
@@ -356,16 +324,17 @@ pub struct Installed {
     pub hotkeys: Vec<(Screen, Result<(), String>)>,
 }
 
-/// 各画面のショートカットを登録し、その結果を反映したメニューを出す。
+/// 各画面のショートカットを登録し、その結果を反映したメニューを出す。設定を変えたときも、これで出し直す。
 ///
 /// ショートカットが他のアプリと重なって登録できなくても止めない。メニューの行からは使えるので、
 /// 登録できなかったことをメニューの中に書いて知らせる。
 pub fn install(
     menu: &mut dyn StatusMenu,
     hotkey: &mut dyn GlobalHotkey,
-    screens: &[(Screen, Shortcut)],
+    shortcuts: &Shortcuts,
     emit: Emit,
 ) -> Installed {
+    let screens = shortcuts.bindings();
     let bindings: Vec<_> = screens
         .iter()
         .map(|(screen, shortcut)| (*shortcut, Event::Toggle(*screen)))
@@ -374,10 +343,15 @@ pub fn install(
     // 偽物や本物が数を間違えても、足りない分は登録できなかったことにする
     results.resize_with(screens.len(), || Err("登録の結果が返らなかった".into()));
     let hotkeys: Vec<_> = screens.iter().map(|(s, _)| *s).zip(results).collect();
-    let rows: Vec<_> = screens
+    let rows: Vec<_> = Screen::WITH_SHORTCUT
         .iter()
-        .zip(&hotkeys)
-        .map(|((screen, shortcut), (_, result))| (*screen, *shortcut, result.is_ok()))
+        .map(|screen| {
+            let registered = hotkeys
+                .iter()
+                .find(|(s, _)| s == screen)
+                .map(|(_, r)| r.is_ok());
+            (*screen, shortcuts.get(*screen), registered.unwrap_or(false))
+        })
         .collect();
     Installed {
         menu: menu.install(&menu_entries(&rows), emit),
@@ -385,22 +359,20 @@ pub fn install(
     }
 }
 
-/// 既定のショートカットの組。
-pub fn default_shortcuts() -> Vec<(Screen, Shortcut)> {
-    Screen::ALL.iter().map(|s| (*s, s.shortcut())).collect()
-}
+/// 「設定…」の行に出す ⌘,。押して効くのは、mytool の画面が前面にあるときとメニューを開いているとき
+pub const SETTINGS_SHORTCUT: Shortcut = Shortcut::new(&[Modifier::Command], Key::Comma);
 
 /// メニューの中身。ショートカットを登録できた画面だけ、行の右にその表記を出す。
-/// `rows` は (画面, ショートカット, 登録できたか)
-pub fn menu_entries(rows: &[(Screen, Shortcut, bool)]) -> Vec<MenuEntry> {
+/// `rows` は (画面, ショートカット（なしなら `None`）, 登録できたか)
+pub fn menu_entries(rows: &[(Screen, Option<Shortcut>, bool)]) -> Vec<MenuEntry> {
     let mut entries = Vec::new();
     for (screen, shortcut, registered) in rows {
         entries.push(MenuEntry::Item {
             label: screen.label().into(),
-            shortcut: registered.then_some(*shortcut),
+            shortcut: shortcut.filter(|_| *registered),
             event: Event::Open(*screen),
         });
-        if !registered {
+        if let Some(shortcut) = shortcut.filter(|_| !*registered) {
             entries.push(MenuEntry::Note(format!(
                 "{} は他のアプリが使っていて登録できなかった",
                 shortcut.label()
@@ -408,6 +380,11 @@ pub fn menu_entries(rows: &[(Screen, Shortcut, bool)]) -> Vec<MenuEntry> {
         }
     }
     entries.push(MenuEntry::Separator);
+    entries.push(MenuEntry::Item {
+        label: "設定…".into(),
+        shortcut: Some(SETTINGS_SHORTCUT),
+        event: Event::Open(Screen::Settings),
+    });
     entries.push(MenuEntry::Item {
         label: "終了".into(),
         shortcut: None,

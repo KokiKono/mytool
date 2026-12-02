@@ -19,7 +19,7 @@ use crate::{
     Emit, Event, GlobalHotkey, ICON_SIZE, Key, MenuEntry, Presence, Shortcut, StatusMenu, icon_rgba,
 };
 
-/// メニューバーのアイコン。捨てるとメニューバーから消える。
+/// メニューバーのアイコン。捨てるとメニューバーから消える。2 回目からの `install` はメニューだけを差し替える
 #[derive(Default)]
 pub struct Tray {
     icon: Option<TrayIcon>,
@@ -39,8 +39,9 @@ impl StatusMenu for Tray {
                     let id = format!("mytool-{n}");
                     events.insert(id.clone(), *event);
                     // ここで付けるキーはメニューの右に表記を出すためのもの。押して効くのは global-hotkey の登録
-                    let accelerator = shortcut.map(|s| {
-                        menu::accelerator::Accelerator::new(menu_modifiers(s), menu_code(s.key))
+                    let accelerator = shortcut.and_then(|s| {
+                        let code = hotkey_code(s.key)?;
+                        Some(menu::accelerator::Accelerator::new(menu_modifiers(s), code))
                     });
                     menu.append(&MenuItem::with_id(id, label, true, accelerator))
                 }
@@ -54,6 +55,12 @@ impl StatusMenu for Tray {
                 emit(*event);
             }
         })));
+        // 設定でショートカットを変えたときは、アイコンを残したままメニューだけ差し替える。
+        // アイコンを作り直すと、メニューバーの中で位置が動いてしまう
+        if let Some(tray) = &self.icon {
+            tray.set_menu(Some(Box::new(menu)));
+            return Ok(());
+        }
         let icon = Icon::from_rgba_with_scale(icon_rgba(), ICON_SIZE, ICON_SIZE, 2.0)
             .map_err(|e| format!("アイコンを作れなかった: {e}"))?;
         let tray = TrayIconBuilder::new()
@@ -71,26 +78,40 @@ impl StatusMenu for Tray {
 #[derive(Default)]
 pub struct Hotkey {
     manager: Option<GlobalHotKeyManager>,
+    /// 今登録しているもの。登録し直すときに外す
+    registered: Vec<HotKey>,
 }
 
 impl GlobalHotkey for Hotkey {
     fn register(&mut self, bindings: &[(Shortcut, Event)], emit: Emit) -> Vec<Result<(), String>> {
-        let manager = match GlobalHotKeyManager::new() {
-            Ok(m) => m,
-            Err(e) => {
-                let e = format!("ショートカットを扱えなかった: {e}");
-                return bindings.iter().map(|_| Err(e.clone())).collect();
-            }
+        // 登録の受け口（manager）は 1 つを使い回す。作り直すと、捨てた側の後始末と新しい登録が入り混じる
+        let manager = match &self.manager {
+            Some(m) => m,
+            None => match GlobalHotKeyManager::new() {
+                Ok(m) => self.manager.insert(m),
+                Err(e) => {
+                    let e = format!("ショートカットを扱えなかった: {e}");
+                    return bindings.iter().map(|_| Err(e.clone())).collect();
+                }
+            },
         };
+        // 前の組み合わせを外してから登録する。外さないと、同じ組み合わせを別の画面へ付け替えたときに重なって失敗する
+        for old in self.registered.drain(..) {
+            if let Err(e) = manager.unregister(old) {
+                eprintln!("mytool: ショートカットを外せなかった: {e}");
+            }
+        }
         let mut events = HashMap::new();
         let results = bindings
             .iter()
             .map(|(shortcut, event)| {
-                let hotkey =
-                    HotKey::new(Some(hotkey_modifiers(*shortcut)), hotkey_code(shortcut.key));
+                let code = hotkey_code(shortcut.key)
+                    .ok_or_else(|| format!("{} は登録できないキー", shortcut.label()))?;
+                let hotkey = HotKey::new(Some(hotkey_modifiers(*shortcut)), code);
                 manager
                     .register(hotkey)
                     .map_err(|e| format!("{} を登録できなかった: {e}", shortcut.label()))?;
+                self.registered.push(hotkey);
                 events.insert(hotkey.id(), *event);
                 Ok(())
             })
@@ -104,7 +125,6 @@ impl GlobalHotkey for Hotkey {
                 emit(*event);
             }
         }));
-        self.manager = Some(manager);
         results
     }
 }
@@ -118,12 +138,26 @@ fn hotkey_modifiers(s: Shortcut) -> Modifiers {
     m
 }
 
-fn hotkey_code(key: Key) -> Code {
-    match key {
-        Key::Space => Code::Space,
-        Key::V => Code::KeyV,
-        Key::O => Code::KeyO,
-    }
+/// キーを、global-hotkey と muda が使うキーの位置（W3C の KeyboardEvent.code）にする。どちらも同じ型を使う
+fn hotkey_code(key: Key) -> Option<Code> {
+    let name = match key {
+        Key::Letter(c) => format!("Key{c}"),
+        Key::Digit(d) => format!("Digit{d}"),
+        Key::F(n) => format!("F{n}"),
+        Key::Space => "Space".into(),
+        Key::Return => "Enter".into(),
+        Key::Tab => "Tab".into(),
+        Key::Left => "ArrowLeft".into(),
+        Key::Right => "ArrowRight".into(),
+        Key::Up => "ArrowUp".into(),
+        Key::Down => "ArrowDown".into(),
+        Key::Comma => "Comma".into(),
+        Key::Period => "Period".into(),
+        Key::Slash => "Slash".into(),
+        Key::Minus => "Minus".into(),
+        Key::Semicolon => "Semicolon".into(),
+    };
+    name.parse().ok()
 }
 
 fn menu_modifiers(s: Shortcut) -> menu::accelerator::Modifiers {
@@ -134,14 +168,6 @@ fn menu_modifiers(s: Shortcut) -> menu::accelerator::Modifiers {
     m.set(M::SHIFT, s.shift);
     m.set(M::META, s.command);
     m
-}
-
-fn menu_code(key: Key) -> menu::accelerator::Code {
-    match key {
-        Key::Space => menu::accelerator::Code::Space,
-        Key::V => menu::accelerator::Code::KeyV,
-        Key::O => menu::accelerator::Code::KeyO,
-    }
 }
 
 /// NSApplication を通してアプリの見え方を変える。

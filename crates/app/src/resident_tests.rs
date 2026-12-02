@@ -10,7 +10,11 @@ use gpui::{AnyWindowHandle, AppContext, Entity, Focusable, TestAppContext};
 use launcher::AppSource;
 use request::store::RequestStore;
 use resident::place::{MemoryPlaceStore, Rect};
-use resident::{Emit, Event, GlobalHotkey, MenuEntry, Presence, Screen, Shortcut, StatusMenu};
+use resident::shortcuts::{MemoryShortcutStore, ShortcutStore};
+use resident::{
+    Emit, Event, GlobalHotkey, Key, MenuEntry, Modifier, Presence, Screen, Shortcut, Shortcuts,
+    StatusMenu,
+};
 
 use crate::clipboard::{self, ClipboardScreen, POLL_INTERVAL};
 use crate::composer::Composer;
@@ -19,6 +23,7 @@ use crate::launcher::{self as launcher_view, LauncherView};
 use crate::launcher_demo::{FakeApps, FakeOpener};
 use crate::resident::{Running, Screens, Shell, start};
 use crate::resident_demo::{Layer, PLACE_TOUR, ResidentDemo, TOUR, TourStep};
+use crate::settings::{self as settings_view, SettingsView};
 
 use Screen::{Clipboard, Compose, Launcher};
 
@@ -31,14 +36,28 @@ impl StatusMenu for FakeMenu {
     }
 }
 
-struct FakeHotkey(Rc<RefCell<Vec<Shortcut>>>);
+/// 今登録しているショートカットを覚える偽物。本物と同じく、登録し直すたびに前のものを外す。
+/// `taken` の組み合わせは他のアプリが使っていて登録できない
+#[derive(Clone, Default)]
+struct FakeHotkey {
+    registered: Rc<RefCell<Vec<Shortcut>>>,
+    taken: Rc<RefCell<Vec<Shortcut>>>,
+}
 
 impl GlobalHotkey for FakeHotkey {
     fn register(&mut self, bindings: &[(Shortcut, Event)], _: Emit) -> Vec<Result<(), String>> {
-        self.0
-            .borrow_mut()
-            .extend(bindings.iter().map(|(shortcut, _)| *shortcut));
-        bindings.iter().map(|_| Ok(())).collect()
+        let mut registered = self.registered.borrow_mut();
+        registered.clear();
+        bindings
+            .iter()
+            .map(|(shortcut, _)| {
+                if self.taken.borrow().contains(shortcut) {
+                    return Err("他のアプリが使っている".into());
+                }
+                registered.push(*shortcut);
+                Ok(())
+            })
+            .collect()
     }
 }
 
@@ -73,11 +92,13 @@ struct Started<'a> {
     compose: Entity<Composer>,
     clipboard: Entity<ClipboardScreen>,
     launcher: Entity<LauncherView>,
+    settings: Entity<SettingsView>,
+    shortcut_store: Rc<MemoryShortcutStore>,
+    hotkey: FakeHotkey,
     fake_clipboard: Rc<FakePasteboard>,
     opener: Rc<FakeOpener>,
     presence: Rc<FakePresence>,
     entries: Rc<RefCell<Vec<MenuEntry>>>,
-    registered: Rc<RefCell<Vec<Shortcut>>>,
     _tmp: tempfile::TempDir,
 }
 
@@ -111,10 +132,56 @@ impl Started<'_> {
             Compose => self.compose.read(cx).input().focus_handle(cx),
             Clipboard => self.clipboard.read(cx).search().focus_handle(cx),
             Launcher => self.launcher.read(cx).input().focus_handle(cx),
+            Screen::Settings => self.settings.read(cx).focus_handle(cx),
         });
         window
             .update(self.cx, |_, window, _| handle.is_focused(window))
             .unwrap()
+    }
+
+    /// 今登録しているグローバルショートカットの表記。
+    fn registered(&self) -> Vec<String> {
+        self.hotkey
+            .registered
+            .borrow()
+            .iter()
+            .map(|s| s.label())
+            .collect()
+    }
+
+    /// メニューの行。ショートカットの表記は行の右に、登録できなかった知らせは（）で囲む
+    fn menu_rows(&self) -> Vec<String> {
+        self.entries
+            .borrow()
+            .iter()
+            .map(|e| match e {
+                MenuEntry::Item {
+                    label, shortcut, ..
+                } => match shortcut {
+                    Some(s) => format!("{label} {}", s.label()),
+                    None => label.clone(),
+                },
+                MenuEntry::Note(text) => format!("（{text}）"),
+                MenuEntry::Separator => "---".into(),
+            })
+            .collect()
+    }
+
+    /// 開いている設定画面のウィンドウへキーを送る（gpui のキーの書き方。例: "ctrl-alt-l"）
+    fn press_in_settings(&mut self, keys: &str) {
+        let window = self
+            .window(Screen::Settings)
+            .expect("設定画面は開いていない");
+        for k in keys.split(' ') {
+            self.cx
+                .dispatch_keystroke(window, gpui::Keystroke::parse(k).unwrap());
+        }
+        self.cx.run_until_parked();
+    }
+
+    fn click_field(&mut self, screen: Screen) {
+        self.settings.update(self.cx, |v, cx| v.click(screen, cx));
+        self.cx.run_until_parked();
     }
 
     /// その画面のウィンドウを前面にしてから、他のアプリをクリックしたことにする。
@@ -130,23 +197,39 @@ fn start_with_fakes(cx: &mut TestAppContext) -> Started<'_> {
 
 /// 位置と大きさの保存先を渡して起動する。`places` は前の起動で保存した中身のつもり
 fn start_with_places(cx: &mut TestAppContext, places: Rc<MemoryPlaceStore>) -> Started<'_> {
+    start_with(
+        cx,
+        places,
+        Rc::new(MemoryShortcutStore::default()),
+        FakeHotkey::default(),
+    )
+}
+
+/// 保存先と、ショートカットの登録口を渡して起動する。`shortcuts` は前の起動で保存した中身のつもり
+fn start_with(
+    cx: &mut TestAppContext,
+    places: Rc<MemoryPlaceStore>,
+    shortcuts: Rc<MemoryShortcutStore>,
+    hotkey: FakeHotkey,
+) -> Started<'_> {
     let tmp = tempfile::tempdir().unwrap();
     let presence = Rc::new(FakePresence::default());
     let entries = Rc::new(RefCell::new(Vec::new()));
-    let registered = Rc::new(RefCell::new(Vec::new()));
     let fake_clipboard = Rc::new(FakePasteboard::new(None));
     let opener = Rc::new(FakeOpener::default());
     let shell = Shell {
         menu: Box::new(FakeMenu(entries.clone())),
-        hotkey: Box::new(FakeHotkey(registered.clone())),
+        hotkey: Box::new(hotkey.clone()),
         presence: presence.clone(),
         places,
+        shortcuts: shortcuts.clone(),
     };
     let store = Box::new(RequestStore::new(tmp.path()));
-    let (running, compose, clipboard, launcher) = cx.update(|cx| {
+    let (running, compose, clipboard, launcher, settings) = cx.update(|cx| {
         crate::composer::bind_keys(cx);
         launcher_view::bind_keys(cx);
         clipboard::bind_keys(cx);
+        settings_view::bind_keys(cx);
         let asker = Rc::new(ScriptedAssistant::new(vec![]));
         let screens = Screens {
             compose: cx.new(|cx| Composer::new(asker, store, cx)),
@@ -163,18 +246,21 @@ fn start_with_places(cx: &mut TestAppContext, places: Rc<MemoryPlaceStore>) -> S
             launcher: cx.new(|cx| {
                 LauncherView::new(FakeApps.apps(), opener.clone(), fake_clipboard.clone(), cx)
             }),
+            settings: cx.new(|cx| SettingsView::new(shortcuts.load(), cx)),
             apps: Rc::new(FakeApps),
         };
-        let (compose, clipboard, launcher) = (
+        let (compose, clipboard, launcher, settings) = (
             screens.compose.clone(),
             screens.clipboard.clone(),
             screens.launcher.clone(),
+            screens.settings.clone(),
         );
         (
             start(cx, shell, screens, Compose),
             compose,
             clipboard,
             launcher,
+            settings,
         )
     });
     cx.run_until_parked();
@@ -184,11 +270,13 @@ fn start_with_places(cx: &mut TestAppContext, places: Rc<MemoryPlaceStore>) -> S
         compose,
         clipboard,
         launcher,
+        settings,
+        shortcut_store: shortcuts,
+        hotkey,
         fake_clipboard,
         opener,
         presence,
         entries,
-        registered,
         _tmp: tmp,
     }
 }
@@ -315,35 +403,15 @@ fn starts_out_of_the_dock_with_three_menu_rows_and_shortcuts(cx: &mut TestAppCon
     let mut s = start_with_fakes(cx);
 
     assert_eq!(s.presence.take(), ["hide_from_dock", "bring_to_front"]);
-    let labels: Vec<_> = s
-        .registered
-        .borrow()
-        .iter()
-        .map(|shortcut| shortcut.label())
-        .collect();
-    assert_eq!(labels, ["⌥⌘Space", "⌃⌘V", "⌥⌘O"]);
-    let rows: Vec<_> = s
-        .entries
-        .borrow()
-        .iter()
-        .filter_map(|e| match e {
-            MenuEntry::Item {
-                label, shortcut, ..
-            } => Some(format!(
-                "{label}{}",
-                shortcut
-                    .map(|s| format!(" {}", s.label()))
-                    .unwrap_or_default()
-            )),
-            _ => None,
-        })
-        .collect();
+    assert_eq!(s.registered(), ["⌥⌘Space", "⌃⌘V", "⌥⌘O"]);
     assert_eq!(
-        rows,
+        s.menu_rows(),
         [
             "要望を書く ⌥⌘Space",
             "クリップボード履歴 ⌃⌘V",
             "アプリを開く ⌥⌘O",
+            "---",
+            "設定… ⌘,",
             "終了"
         ]
     );
@@ -806,9 +874,201 @@ fn demo_tour_names_the_real_shortcuts() {
         if let TourStep::Event(Event::Toggle(screen), what) = step {
             assert_eq!(
                 *what,
-                format!("{} を押した", screen.shortcut().label()),
+                format!("{} を押した", screen.default_shortcut().unwrap().label()),
                 "{screen:?}"
             );
         }
     }
+}
+
+// ---- 設定画面でショートカットを変える ----
+
+fn combo(modifiers: &[Modifier], key: Key) -> Shortcut {
+    Shortcut::new(modifiers, key)
+}
+
+#[gpui::test]
+fn settings_opens_from_the_menu_and_with_cmd_comma(cx: &mut TestAppContext) {
+    let mut s = start_with_fakes(cx);
+    s.send(Event::Open(Screen::Settings));
+    assert_eq!(s.open_screens(), [Compose, Screen::Settings]);
+    assert!(s.focused(Screen::Settings));
+
+    s.send(Event::Close(Screen::Settings));
+    assert_eq!(s.open_screens(), [Compose]);
+
+    // 要望入力画面が前面にあるときに ⌘, を押した
+    let compose = s.window(Compose).unwrap();
+    s.cx.dispatch_keystroke(compose, gpui::Keystroke::parse("cmd-,").unwrap());
+    s.cx.run_until_parked();
+    assert_eq!(s.open_screens(), [Compose, Screen::Settings]);
+}
+
+#[gpui::test]
+fn changing_a_shortcut_registers_it_at_once_saves_it_and_updates_the_menu(cx: &mut TestAppContext) {
+    let mut s = start_with_fakes(cx);
+    s.send(Event::Open(Screen::Settings));
+
+    s.click_field(Launcher);
+    assert_eq!(
+        s.registered(),
+        Vec::<String>::new(),
+        "キーを待つあいだは、押した組み合わせを横取りしないよう全部外す"
+    );
+
+    s.press_in_settings("ctrl-alt-l");
+    assert_eq!(s.registered(), ["⌥⌘Space", "⌃⌘V", "⌃⌥L"]);
+    assert_eq!(s.menu_rows()[2], "アプリを開く ⌃⌥L");
+    assert!(
+        s.shortcut_store
+            .text()
+            .contains("launcher\tcontrol+option+l")
+    );
+    assert_eq!(
+        s.open_screens(),
+        [Compose, Screen::Settings],
+        "設定画面は出したまま"
+    );
+}
+
+#[gpui::test]
+fn removing_a_shortcut_keeps_the_menu_row_without_a_key(cx: &mut TestAppContext) {
+    let mut s = start_with_fakes(cx);
+    s.send(Event::Open(Screen::Settings));
+    s.click_field(Clipboard);
+    s.press_in_settings("backspace");
+
+    assert_eq!(s.registered(), ["⌥⌘Space", "⌥⌘O"]);
+    assert_eq!(s.menu_rows()[1], "クリップボード履歴");
+    assert_eq!(s.menu_rows()[2], "アプリを開く ⌥⌘O", "知らせの行は出さない");
+    assert!(s.shortcut_store.text().contains("clipboard\tnone"));
+}
+
+#[gpui::test]
+fn rejected_combination_is_not_registered_or_saved(cx: &mut TestAppContext) {
+    let mut s = start_with_fakes(cx);
+    s.send(Event::Open(Screen::Settings));
+    s.click_field(Compose);
+
+    // ランチャーが使っている組み合わせ、修飾キーなし
+    s.press_in_settings("alt-cmd-o k");
+    s.settings.read_with(s.cx, |v, _| {
+        let e = v.editor();
+        assert_eq!(e.recording(), Some(Compose), "待ったまま");
+        assert_eq!(
+            e.rejected().map(|r| r.message()).as_deref(),
+            Some("K だけでは使えません。⌘ ⌥ ⌃ ⇧ のどれかと一緒に押してください")
+        );
+        assert_eq!(*e.shortcuts(), Shortcuts::default());
+    });
+    assert_eq!(s.shortcut_store.text(), "", "保存していない");
+
+    // Esc は取りやめで、画面は閉じない。外していたショートカットは元に戻す
+    s.press_in_settings("escape");
+    assert_eq!(s.registered(), ["⌥⌘Space", "⌃⌘V", "⌥⌘O"]);
+    assert_eq!(s.open_screens(), [Compose, Screen::Settings]);
+    // 待っていないときの Esc は、ほかの画面と同じく設定画面を隠す
+    s.press_in_settings("escape");
+    assert_eq!(s.open_screens(), [Compose]);
+}
+
+#[gpui::test]
+fn shortcut_taken_by_another_app_is_shown_in_the_field_and_the_menu(cx: &mut TestAppContext) {
+    let hotkey = FakeHotkey::default();
+    hotkey.taken.borrow_mut().push(combo(
+        &[Modifier::Control, Modifier::Option],
+        Key::Letter('L'),
+    ));
+    let mut s = start_with(
+        cx,
+        Rc::new(MemoryPlaceStore::default()),
+        Rc::new(MemoryShortcutStore::default()),
+        hotkey,
+    );
+    s.send(Event::Open(Screen::Settings));
+    s.click_field(Launcher);
+    s.press_in_settings("ctrl-alt-l");
+
+    s.settings.read_with(s.cx, |v, _| {
+        assert_eq!(
+            v.editor().failure(Launcher).as_deref(),
+            Some("⌃⌥L は他のアプリが使っていて登録できませんでした。別の組み合わせにしてください")
+        );
+    });
+    assert_eq!(
+        &s.menu_rows()[2..4],
+        [
+            "アプリを開く",
+            "（⌃⌥L は他のアプリが使っていて登録できなかった）"
+        ]
+    );
+    assert_eq!(s.registered(), ["⌥⌘Space", "⌃⌘V"]);
+
+    // 既定に戻せば登録でき、知らせも消える
+    s.settings.update(s.cx, |v, cx| v.reset(cx));
+    s.cx.run_until_parked();
+    assert_eq!(s.registered(), ["⌥⌘Space", "⌃⌘V", "⌥⌘O"]);
+    s.settings
+        .read_with(s.cx, |v, _| assert_eq!(v.editor().failure(Launcher), None));
+    assert_eq!(s.menu_rows()[2], "アプリを開く ⌥⌘O");
+}
+
+#[gpui::test]
+fn starts_with_the_saved_shortcuts(cx: &mut TestAppContext) {
+    let store = Rc::new(MemoryShortcutStore::new(
+        "compose\tcontrol+option+space\nclipboard\tnone\n",
+    ));
+    let s = start_with(
+        cx,
+        Rc::new(MemoryPlaceStore::default()),
+        store,
+        FakeHotkey::default(),
+    );
+    assert_eq!(s.registered(), ["⌃⌥Space", "⌥⌘O"]);
+    assert_eq!(s.menu_rows()[0], "要望を書く ⌃⌥Space");
+}
+
+#[gpui::test]
+fn broken_saved_shortcuts_start_with_the_defaults(cx: &mut TestAppContext) {
+    let store = Rc::new(MemoryShortcutStore::new("compose\t???\n"));
+    let s = start_with(
+        cx,
+        Rc::new(MemoryPlaceStore::default()),
+        store,
+        FakeHotkey::default(),
+    );
+    assert_eq!(s.registered(), ["⌥⌘Space", "⌃⌘V", "⌥⌘O"]);
+}
+
+#[gpui::test]
+fn leaving_settings_while_waiting_for_keys_registers_the_shortcuts_again(cx: &mut TestAppContext) {
+    let mut s = start_with_fakes(cx);
+    s.send(Event::Open(Screen::Settings));
+
+    // 他のアプリへ移った
+    s.click_field(Launcher);
+    s.send(Event::Activated(Screen::Settings, false));
+    assert_eq!(s.registered(), ["⌥⌘Space", "⌃⌘V", "⌥⌘O"]);
+    s.settings
+        .read_with(s.cx, |v, _| assert_eq!(v.editor().recording(), None));
+
+    // 閉じるボタンで隠した
+    s.send(Event::Activated(Screen::Settings, true));
+    s.click_field(Launcher);
+    s.send(Event::Close(Screen::Settings));
+    assert_eq!(s.registered(), ["⌥⌘Space", "⌃⌘V", "⌥⌘O"]);
+}
+
+#[gpui::test]
+fn cmd_comma_while_waiting_is_taken_as_the_pressed_combination(cx: &mut TestAppContext) {
+    let mut s = start_with_fakes(cx);
+    s.send(Event::Open(Screen::Settings));
+    s.click_field(Launcher);
+    s.press_in_settings("cmd-,");
+    s.settings.read_with(s.cx, |v, _| {
+        assert_eq!(
+            v.editor().rejected().map(|r| r.message()).as_deref(),
+            Some("⌘, はどのアプリでも使う操作なので使えません")
+        );
+    });
 }

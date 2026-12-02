@@ -15,8 +15,9 @@ fn run(events: &[Event]) -> (Vec<Action>, Resident) {
     (actions, resident)
 }
 
+/// ショートカットのある 3 画面の見え方。設定画面の出し入れは `settings_*` のテストで見る
 fn views(r: &Resident) -> [Visibility; 3] {
-    Screen::ALL.map(|s| r.visibility(s))
+    Screen::WITH_SHORTCUT.map(|s| r.visibility(s))
 }
 
 fn show(screen: Screen, fresh: bool) -> Action {
@@ -227,7 +228,10 @@ fn quit_menu_quits_from_any_state() {
 
 #[test]
 fn default_shortcuts_do_not_overlap_and_read_like_the_menu() {
-    let labels: Vec<_> = Screen::ALL.iter().map(|s| s.shortcut().label()).collect();
+    let labels: Vec<_> = Screen::WITH_SHORTCUT
+        .iter()
+        .map(|s| s.default_shortcut().unwrap().label())
+        .collect();
     assert_eq!(labels, ["⌥⌘Space", "⌃⌘V", "⌥⌘O"]);
     let all = Shortcut::new(
         &[
@@ -249,6 +253,7 @@ fn default_shortcuts_do_not_overlap_and_read_like_the_menu() {
 fn screen_names_for_the_env_variable() {
     assert_eq!(Screen::from_env_name("clipboard"), Some(Clipboard));
     assert_eq!(Screen::from_env_name("launcher"), Some(Launcher));
+    assert_eq!(Screen::from_env_name("settings"), Some(Screen::Settings));
     assert_eq!(Screen::from_env_name("resident"), None);
 }
 
@@ -326,6 +331,8 @@ impl FakeHotkey {
 impl GlobalHotkey for FakeHotkey {
     fn register(&mut self, bindings: &[(Shortcut, Event)], emit: Emit) -> Vec<Result<(), String>> {
         self.emit = Some(emit);
+        // 本物と同じく、前に登録したものを外してから登録する
+        self.registered.clear();
         bindings
             .iter()
             .map(|(shortcut, event)| {
@@ -350,7 +357,7 @@ fn installs_a_menu_row_and_a_shortcut_for_each_screen() {
     let (mut menu, mut hotkey) = (FakeMenu::default(), FakeHotkey::default());
     let (emit, got) = recorder();
 
-    let installed = install(&mut menu, &mut hotkey, &default_shortcuts(), emit);
+    let installed = install(&mut menu, &mut hotkey, &Shortcuts::default(), emit);
 
     assert_eq!(installed.menu, Ok(()));
     assert_eq!(
@@ -364,6 +371,7 @@ fn installs_a_menu_row_and_a_shortcut_for_each_screen() {
             "クリップボード履歴 ⌃⌘V",
             "アプリを開く ⌥⌘O",
             "---",
+            "設定… ⌘,",
             "終了"
         ]
     );
@@ -371,6 +379,7 @@ fn installs_a_menu_row_and_a_shortcut_for_each_screen() {
     menu.select("クリップボード履歴");
     hotkey.press(Key::O);
     hotkey.press(Key::Space);
+    menu.select("設定…");
     menu.select("終了");
     assert_eq!(
         *got.lock().unwrap(),
@@ -378,6 +387,7 @@ fn installs_a_menu_row_and_a_shortcut_for_each_screen() {
             Event::Open(Clipboard),
             Event::Toggle(Launcher),
             Event::Toggle(Compose),
+            Event::Open(Screen::Settings),
             Event::Quit
         ]
     );
@@ -392,7 +402,7 @@ fn shortcut_taken_by_another_app_is_explained_under_its_row() {
     };
     let (emit, got) = recorder();
 
-    let installed = install(&mut menu, &mut hotkey, &default_shortcuts(), emit);
+    let installed = install(&mut menu, &mut hotkey, &Shortcuts::default(), emit);
 
     assert!(installed.hotkeys[1].1.is_err());
     assert_eq!(installed.menu, Ok(()));
@@ -404,6 +414,7 @@ fn shortcut_taken_by_another_app_is_explained_under_its_row() {
             "（⌃⌘V は他のアプリが使っていて登録できなかった）",
             "アプリを開く ⌥⌘O",
             "---",
+            "設定… ⌘,",
             "終了"
         ]
     );
@@ -425,7 +436,7 @@ fn menu_failure_is_reported_but_the_shortcuts_still_work() {
     let mut hotkey = FakeHotkey::default();
     let (emit, got) = recorder();
 
-    let installed = install(&mut menu, &mut hotkey, &default_shortcuts(), emit);
+    let installed = install(&mut menu, &mut hotkey, &Shortcuts::default(), emit);
 
     assert!(installed.menu.is_err());
     hotkey.press(Key::V);
@@ -443,4 +454,59 @@ fn icon_is_a_template_image_with_dots_cut_out() {
     assert_eq!(alpha(6, 18), 255, "吹き出しの中は塗る");
     assert_eq!(alpha(16, 14), 0, "真ん中の点は抜く");
     assert_eq!(alpha(8, 26), 255, "尾がある");
+}
+
+#[test]
+fn settings_window_opens_from_the_menu_and_hides_like_the_others() {
+    let (actions, r) = run(&[
+        Event::Toggle(Compose),
+        Event::Open(Screen::Settings),
+        Event::Close(Screen::Settings),
+    ]);
+    assert_eq!(
+        actions,
+        [
+            show(Compose, true),
+            show(Screen::Settings, true),
+            hide(Screen::Settings, Focus::Screen(Compose))
+        ]
+    );
+    assert_eq!(r.visibility(Screen::Settings), HIDDEN);
+    assert_eq!(r.visibility(Compose), ACTIVE);
+}
+
+#[test]
+fn installing_again_replaces_the_shortcuts_and_the_menu() {
+    let (mut menu, mut hotkey) = (FakeMenu::default(), FakeHotkey::default());
+    let (emit, got) = recorder();
+    install(&mut menu, &mut hotkey, &Shortcuts::default(), emit.clone());
+
+    // ランチャーを ⌃⌥L に変え、クリップボード履歴のショートカットを外した
+    let mut changed = Shortcuts::default();
+    changed.set(
+        Launcher,
+        Some(Shortcut::new(
+            &[Modifier::Control, Modifier::Option],
+            Key::Letter('L'),
+        )),
+    );
+    changed.set(Clipboard, None);
+    let installed = install(&mut menu, &mut hotkey, &changed, emit);
+
+    assert_eq!(installed.hotkeys, [(Compose, Ok(())), (Launcher, Ok(()))]);
+    assert_eq!(
+        menu.labels(),
+        [
+            "要望を書く ⌥⌘Space",
+            "クリップボード履歴",
+            "アプリを開く ⌃⌥L",
+            "---",
+            "設定… ⌘,",
+            "終了"
+        ],
+        "外した画面は表記も知らせも出さない"
+    );
+    assert_eq!(hotkey.registered.len(), 2, "前の登録は残さない");
+    hotkey.press(Key::Letter('L'));
+    assert_eq!(*got.lock().unwrap(), [Event::Toggle(Launcher)]);
 }
