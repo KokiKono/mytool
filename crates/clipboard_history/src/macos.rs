@@ -7,7 +7,8 @@ use objc2_foundation::{NSData, NSString};
 use crate::image::ImageFormat;
 use crate::pasteboard::{ChangeCount, Pasteboard};
 
-/// `format` のクリップボードの型。AppKit の定数ではなく同じ値の文字列から作る（定数と値は [`ImageFormat::pasteboard_type`] の注記のとおり）
+/// `format` のクリップボードの型。AppKit の `NSPasteboardTypePNG`・`NSPasteboardTypeTIFF` と同じ値（[`crate::PNG_TYPE`]・[`crate::TIFF_TYPE`]）から作り、
+/// 型の名前を [`ImageFormat`] の 1 か所にまとめる
 fn image_type(format: ImageFormat) -> objc2::rc::Retained<NSPasteboardType> {
     NSString::from_str(format.pasteboard_type())
 }
