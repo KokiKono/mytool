@@ -138,7 +138,8 @@ fn hotkey_modifiers(s: Shortcut) -> Modifiers {
     m
 }
 
-/// キーを、global-hotkey と muda が使うキーの位置（テストで全部のキーが変換できることを確かめている）（W3C の KeyboardEvent.code）にする。どちらも同じ型を使う
+/// キーを、global-hotkey と muda が使うキーの位置（W3C の KeyboardEvent.code）にする。どちらも同じ型を使う。
+/// 全部のキーを変えられることはテストで確かめている
 fn hotkey_code(key: Key) -> Option<Code> {
     let name = match key {
         Key::Letter(c) => format!("Key{c}"),
@@ -238,6 +239,24 @@ mod tests {
             Key::Semicolon,
         ]);
         for key in keys {
+            // 種類ごとに 1 つ数える。`Key` に種類を足すと、ここが網羅されずに組み立てで止まるので、上の一覧への足し忘れに気づける
+            match key {
+                Key::Letter(_)
+                | Key::Digit(_)
+                | Key::F(_)
+                | Key::Space
+                | Key::Return
+                | Key::Tab
+                | Key::Left
+                | Key::Right
+                | Key::Up
+                | Key::Down
+                | Key::Comma
+                | Key::Period
+                | Key::Slash
+                | Key::Minus
+                | Key::Semicolon => {}
+            }
             assert!(hotkey_code(key).is_some(), "{key:?}");
         }
         assert_eq!(hotkey_code(Key::Letter('L')), Some(Code::KeyL));
