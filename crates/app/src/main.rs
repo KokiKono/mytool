@@ -11,6 +11,10 @@ use request::claude::ClaudeCli;
 use request::store::{self, RequestStore};
 
 fn main() {
+    // MYTOOL_SCREEN で開く画面を選ぶ。無ければ要望入力画面
+    if std::env::var("MYTOOL_SCREEN").as_deref() == Ok("launcher") {
+        return mytool::launcher::run(std::env::var("MYTOOL_DEMO").ok());
+    }
     let demo = std::env::var("MYTOOL_DEMO").ok();
     // デモはスクリーンショットを撮るための起動で、HOOTL が裏で何度も行う。人の作業中にキー入力を奪わないよう、
     // アプリを前面にしないパネルにする。ただの背面のウィンドウだと他のアプリに隠れ、macOS が描き直さなくなる

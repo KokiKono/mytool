@@ -2920,6 +2920,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "launcher"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3273,6 +3280,7 @@ version = "0.1.0"
 dependencies = [
  "futures",
  "gpui",
+ "launcher",
  "request",
  "tempfile",
  "text_buffer",
