@@ -99,6 +99,12 @@ const AI_4: &str = "了解です。今回の受け入れ基準をまとめ直し
 const USER_5: &str = "それでお願いします。";
 const AI_5: &str = "はい。下の「条件書にする」を押してください。";
 
+/// 見出し・いろいろな記号の箇条書き・入れ子・「`コード`」を混ぜた返答と条件書。書き方の幅を見せる台本で使う
+const FORMAT_USER: &str = "ランチャーで計算もしたい。";
+const FORMAT_REPLY: &str = "## 確かめたいこと\n\n次の 3 点を教えてください。\n1) 計算式はどこに打ちますか\n   ・今の検索欄にそのまま打つ\n   ・`=` で始めたときだけ計算にする\n2) 結果をどう使いますか\n3) 対応する記号の範囲\n\n### 今の案\n\n・`1+2*3` のような四則演算だけを扱う\n  • 括弧は入れ子にできる\n  • 割り切れないときは小数 6 桁まで出す\n・Enter で結果を `クリップボード` に入れる\n\n閉じていない `記号 や **太字** はそのまま出します。";
+const FORMAT_SHORT_REPLY: &str = "分かりました。`=` で始まる入力だけを計算にします。";
+const FORMAT_DRAFT: &str = "# 今回の条件: ランチャーで計算する\n\n## ゴール\n\nランチャーの検索欄に `=1+2` と打つと、候補の先頭に計算の結果が出る。\n\n## 受け入れ基準\n\n1．`=` で始まる入力を計算式として解釈し、結果を候補の先頭に出す\n  - 四則演算と括弧を扱う\n  - 解釈できない式は候補を出さない\n2．結果の候補で Enter を押すと、結果がクリップボードに入る\n3．計算の解釈は GPUI に依存しない `crates/calc` にあり、テストで確かめている\n\n### 確かめ方\n\n* `scripts/verify.sh` が全部通る\n* デモで `=12/5` を打った画面を撮る\n\n## やらないこと\n\n- 関数（`sqrt` など）と単位の換算\n\n## 上限\n\n- 2 時間、または `scripts/verify.sh` の実行 40 回\n";
+
 /// 「新しい要望」を押す前に、入力欄に書きかけておく文
 const TYPING: &str = "やっぱり話を変えて";
 /// 片付けた後に書き始める次の要望
@@ -155,6 +161,28 @@ pub fn scenario(name: &str) -> Option<(ScriptedAssistant, Vec<Step>)> {
                 steps,
             )
         }
+        // 書き方の幅。`formats` は返答だけ、`formats-saved` は条件書にした後（返答は上へ送られる）
+        "formats" => (
+            vec![Behavior::Reply(FORMAT_REPLY)],
+            vec![Step::Send(FORMAT_USER.into())],
+        ),
+        "formats-saved" => (
+            vec![Behavior::Reply(FORMAT_REPLY), Behavior::Reply(FORMAT_DRAFT)],
+            vec![Step::Send(FORMAT_USER.into()), Step::Draft],
+        ),
+        // 条件書の先頭の「# 」の見出しまで見えるよう、返答を短くして一覧を上へ戻す
+        "formats-draft-top" => (
+            vec![
+                Behavior::Reply(FORMAT_SHORT_REPLY),
+                Behavior::Reply(FORMAT_DRAFT),
+            ],
+            vec![
+                Step::Send(FORMAT_USER.into()),
+                Step::Draft,
+                Step::Wait(READ),
+                Step::ScrollToTop,
+            ],
+        ),
         // 「新しい要望」。条件書にしていない会話で押し、片付ける前に確かめる表示が出た状態
         "new-request-confirm" => {
             let mut steps = two_sends();

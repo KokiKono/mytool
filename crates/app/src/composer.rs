@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 
 use chat_view::Line;
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Focusable, IntoElement, KeyBinding,
-    Render, ScrollHandle, SharedString, Task, Window, actions, div, linear_color_stop,
-    linear_gradient, point, prelude::*, px, rgb, rgba,
+    AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight,
+    HighlightStyle, IntoElement, KeyBinding, Render, ScrollHandle, SharedString, StyledText, Task,
+    Window, actions, div, linear_color_stop, linear_gradient, point, prelude::*, px, rgb, rgba,
 };
 use request::place::{FileOpener, OpenCommand, Place};
 use request::{
@@ -497,7 +497,7 @@ impl Composer {
             .into_any_element()
     }
 
-    /// AI の返答は箇条書きを字下げして並べる。利用者の発言は書いたとおりに出す
+    /// AI の返答と条件書は、見出しを太字にし、箇条書きを字下げして並べる。利用者の発言は書いたとおりに出す
     fn render_body(role: Role, text: &str) -> AnyElement {
         if role == Role::User {
             return div()
@@ -507,24 +507,46 @@ impl Composer {
         div()
             .flex()
             .flex_col()
-            .children(chat_view::lines(text).into_iter().map(|line| {
-                match line {
-                    Line::Blank => div().h(px(LINE_HEIGHT)),
-                    Line::Text(text) => div().child(text.to_string()),
-                    Line::Hanging { prefix, body } => div()
-                        .flex()
-                        .flex_row()
-                        .child(
-                            div()
-                                .flex_none()
-                                .whitespace_nowrap()
-                                .text_color(rgb(0x9fd39a))
-                                .child(prefix),
-                        )
-                        .child(div().flex_1().min_w_0().child(body.to_string())),
-                }
-            }))
+            .children(
+                chat_view::lines(text)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ix, line)| match line {
+                        Line::Blank => div().h(px(LINE_HEIGHT)),
+                        // 見出しの上は空行より少し狭く空けて、下の本文と組に見えるようにする。
+                        // 返答の先頭の見出しは、名札のすぐ下なので空けない
+                        Line::Heading { text, .. } => div()
+                            .when(ix > 0, |heading| heading.pt(px(LINE_HEIGHT * 0.75)))
+                            .pb(px(LINE_HEIGHT * 0.25))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0xffffff))
+                            .child(Self::styled_inline(text)),
+                        Line::Text(text) => div().child(Self::styled_inline(text)),
+                        Line::Hanging { prefix, body } => div()
+                            .flex()
+                            .flex_row()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .whitespace_nowrap()
+                                    .text_color(rgb(0x9fd39a))
+                                    .child(prefix),
+                            )
+                            .child(div().flex_1().min_w_0().child(Self::styled_inline(body))),
+                    }),
+            )
             .into_any_element()
+    }
+
+    /// 「`コード`」の部分に背景を敷いて、まわりの文と見分けられるようにする。
+    /// 画面全体が等幅の字体なので、字体は変えずに背景と色だけを変える
+    fn styled_inline(inline: chat_view::Inline) -> StyledText {
+        let code = HighlightStyle {
+            color: Some(rgb(0xe6c07b).into()),
+            background_color: Some(rgb(0x3a3a3a).into()),
+            ..Default::default()
+        };
+        StyledText::new(inline.text).with_highlights(inline.code.into_iter().map(|r| (r, code)))
     }
 
     fn render_message(ix: usize, role: Role, text: &str) -> AnyElement {
