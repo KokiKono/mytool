@@ -1,16 +1,18 @@
 //! アプリを名前で探して開くランチャーの画面。絞り込みと並べ方は `launcher` crate に任せ、ここは描くこととキーの受け取りだけにする。
 
-use std::path::PathBuf;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
     AnyElement, App, Application, Bounds, ClickEvent, Context, Entity, FocusHandle, Focusable,
-    FontWeight, HighlightStyle, IntoElement, KeyBinding, Render, ScrollHandle, SharedString,
-    StyledText, Subscription, Task, Window, WindowBounds, WindowKind, WindowOptions, actions, div,
-    point, prelude::*, px, rgb, size,
+    FontWeight, HighlightStyle, Hsla, IntoElement, KeyBinding, Pixels, Render, ScrollHandle,
+    SharedString, StyledText, Subscription, Task, TextRun, Window, WindowBounds, WindowKind,
+    WindowOptions, actions, div, font, point, prelude::*, px, rgb, size,
 };
-use launcher::{AppEntry, AppSource, DirSource, Launcher, OpenCommand, Opener};
+use launcher::fit::{self, ELLIPSIS};
+use launcher::{AppEntry, AppSource, DirSource, Hit, Launcher, MatchedName, OpenCommand, Opener};
 
 use crate::launcher_demo::{self, FakeApps, FakeOpener};
 use crate::text_area::{self, TextArea};
@@ -55,6 +57,100 @@ pub enum Step {
     Enter,
 }
 
+/// 候補の行に出す文字と、強調するバイトの範囲。
+/// - 表示名は常に出す。ファイル名で一致したときだけ「Calculator.app」のようにファイル名を添え、強調はファイル名の側に付ける
+/// - フォルダは `/Applications`・`/System/Applications` の直下でないアプリにだけ出す（[`AppEntry::folder_label`]）
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowText {
+    pub name: (String, Vec<Range<usize>>),
+    pub file_name: Option<(String, Vec<Range<usize>>)>,
+    pub folder: Option<String>,
+}
+
+impl RowText {
+    pub fn new(app: &AppEntry, hit: &Hit, home: Option<&Path>) -> Self {
+        let (name, file_name) = match hit.matched {
+            MatchedName::Name => ((app.name.clone(), hit.highlights.clone()), None),
+            MatchedName::FileName => (
+                (app.name.clone(), vec![]),
+                // 強調の範囲はファイル名の先頭からなので、後ろに「.app」を足してもずれない
+                Some((format!("{}.app", app.file_name), hit.highlights.clone())),
+            ),
+        };
+        Self {
+            name,
+            file_name,
+            folder: app.folder_label(home),
+        }
+    }
+
+    /// 表示名を先頭 `cut` バイトで切り、末尾に「…」を付ける。切った後ろの強調は捨てる
+    pub fn cut_name(&mut self, cut: usize) {
+        let (text, ranges) = &mut self.name;
+        *ranges = fit::clip_ranges(ranges, cut);
+        text.truncate(cut);
+        text.push_str(ELLIPSIS);
+    }
+}
+
+/// 候補の行の並べ方の寸法（px）。表示名に使える幅を計算するのに使うので、`render_hit` の指定と合わせる
+mod row_metrics {
+    /// 一覧の左右の余白（`p_2`）
+    pub const LIST_PADDING: f32 = 8.;
+    /// 行の左右の余白（`px_3`）
+    pub const ROW_PADDING: f32 = 12.;
+    /// 名前とフォルダの間（`gap_3`）
+    pub const FOLDER_GAP: f32 = 12.;
+    /// 表示名と添えたファイル名の間（`gap_2`）
+    pub const FILE_NAME_GAP: f32 = 8.;
+    /// 測った幅と描いた幅の丸めの差で、切った後もはみ出さないための余裕
+    pub const SLACK: f32 = 2.;
+}
+
+/// 行の文字の大きさ。画面全体の `text_size(px(14.))` と、添える文字の `text_xs()`（0.75rem）
+const NAME_SIZE: f32 = 14.;
+const SMALL_REM: f32 = 0.75;
+const FONT_FAMILY: &str = "Menlo";
+
+/// `text` を描いたときの幅。`bold` の範囲は強調（太字）で測る
+fn text_width(window: &Window, text: &str, bold: &[Range<usize>], size: Pixels) -> f32 {
+    if text.is_empty() {
+        return 0.;
+    }
+    let run = |len: usize, bold: bool| TextRun {
+        len,
+        font: gpui::Font {
+            weight: if bold {
+                FontWeight::BOLD
+            } else {
+                FontWeight::NORMAL
+            },
+            ..font(FONT_FAMILY)
+        },
+        color: Hsla::default(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let mut runs = Vec::new();
+    let mut pos = 0;
+    for r in bold {
+        if r.start > pos {
+            runs.push(run(r.start - pos, false));
+        }
+        runs.push(run(r.end - r.start, true));
+        pos = r.end;
+    }
+    if pos < text.len() {
+        runs.push(run(text.len() - pos, false));
+    }
+    let shaped =
+        window
+            .text_system()
+            .shape_line(SharedString::new(text.to_string()), size, &runs, None);
+    f32::from(shaped.width)
+}
+
 pub struct LauncherView {
     state: Launcher,
     opener: Rc<dyn Opener>,
@@ -62,6 +158,8 @@ pub struct LauncherView {
     list: ScrollHandle,
     focus_handle: FocusHandle,
     notice: Option<Notice>,
+    /// フォルダを `~` で書くためのホーム。デモでは作り物のホーム
+    home: Option<PathBuf>,
     /// 開いたあとにウィンドウを閉じるか。デモでは開いた知らせを撮るために閉じない
     close_after_open: bool,
     _observe: Subscription,
@@ -88,6 +186,7 @@ impl LauncherView {
             list: ScrollHandle::new(),
             focus_handle: cx.focus_handle(),
             notice: None,
+            home: None,
             close_after_open: true,
             _observe: observe,
             _script: None,
@@ -104,6 +203,10 @@ impl LauncherView {
 
     pub fn notice(&self) -> Option<&Notice> {
         self.notice.as_ref()
+    }
+
+    pub fn set_home(&mut self, home: Option<PathBuf>) {
+        self.home = home;
     }
 
     pub fn keep_open_after_opening(&mut self) {
@@ -221,22 +324,93 @@ impl LauncherView {
         window.remove_window();
     }
 
-    fn render_hit(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+    /// 候補の行に出す文字。表示名が行の幅に収まらないときは、末尾を「…」にして切る。
+    /// gpui 0.2.2 の `text_ellipsis` は、縮められた幅で測り直さないので「…」が出ない。そのため幅を自分で測って切る
+    pub fn row_text(&self, index: usize, window: &Window) -> RowText {
+        use row_metrics::*;
         let hit = &self.state.hits()[index];
-        let app = self.state.app(hit);
+        let mut row = RowText::new(self.state.app(hit), hit, self.home.as_deref());
+        let name_size = px(NAME_SIZE);
+        let small = window.rem_size() * SMALL_REM;
+        let mut available =
+            f32::from(window.viewport_size().width) - 2. * (LIST_PADDING + ROW_PADDING) - SLACK;
+        if let Some(folder) = &row.folder {
+            available -= text_width(window, folder, &[], small) + FOLDER_GAP;
+        }
+        if let Some((file, bold)) = &row.file_name {
+            available -= text_width(window, file, bold, small) + FILE_NAME_GAP;
+        }
+        let (name, bold) = &row.name;
+        let ellipsis = text_width(window, ELLIPSIS, &[], name_size);
+        let cut = fit::cut_point(name, available, ellipsis, |end| {
+            text_width(
+                window,
+                &name[..end],
+                &fit::clip_ranges(bold, end),
+                name_size,
+            )
+        });
+        if let Some(cut) = cut {
+            row.cut_name(cut);
+        }
+        row
+    }
+
+    /// 行を描いたときの、左右の余白と間を含めた幅。`row_text` で切った行が窓に収まるかを確かめるのに使う
+    pub fn row_width(row: &RowText, window: &Window) -> f32 {
+        use row_metrics::*;
+        let small = window.rem_size() * SMALL_REM;
+        let (name, bold) = &row.name;
+        let mut width =
+            2. * (LIST_PADDING + ROW_PADDING) + text_width(window, name, bold, px(NAME_SIZE));
+        if let Some(folder) = &row.folder {
+            width += FOLDER_GAP + text_width(window, folder, &[], small);
+        }
+        if let Some((file, bold)) = &row.file_name {
+            width += FILE_NAME_GAP + text_width(window, file, bold, small);
+        }
+        width
+    }
+
+    fn render_hit(&self, index: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let selected = self.state.selected_index() == Some(index);
         let emphasis = HighlightStyle {
             color: Some(rgb(0xffd166).into()),
             font_weight: Some(FontWeight::BOLD),
             ..Default::default()
         };
-        let name = StyledText::new(SharedString::new(app.name.clone()))
-            .with_highlights(hit.highlights.iter().map(|r| (r.clone(), emphasis)));
-        let folder = app
-            .path
-            .parent()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
+        let row = self.row_text(index, window);
+        let styled = |(text, ranges): (String, Vec<Range<usize>>)| {
+            StyledText::new(SharedString::new(text))
+                .with_highlights(ranges.into_iter().map(move |r| (r, emphasis)))
+        };
+        let name = styled(row.name);
+        let file_name = row.file_name.map(|file| {
+            div()
+                .debug_selector(move || format!("hit-{index}-file-name"))
+                .flex_none()
+                .whitespace_nowrap()
+                .text_xs()
+                .text_color(if selected {
+                    rgb(0xc5d4ee)
+                } else {
+                    rgb(0x9a9a9a)
+                })
+                .child(styled(file))
+        });
+        let folder = row.folder.map(|folder| {
+            div()
+                .debug_selector(move || format!("hit-{index}-folder"))
+                .flex_none()
+                .whitespace_nowrap()
+                .text_xs()
+                .text_color(if selected {
+                    rgb(0xc5d4ee)
+                } else {
+                    rgb(0x8a8a8a)
+                })
+                .child(folder)
+        });
         div()
             .id(("hit", index))
             .debug_selector(move || format!("hit-{index}"))
@@ -254,18 +428,27 @@ impl LauncherView {
                 this.state.select(index);
                 this.open_selected(window, cx);
             }))
-            .child(div().flex_1().min_w_0().overflow_hidden().child(name))
             .child(
                 div()
-                    .flex_none()
-                    .text_xs()
-                    .text_color(if selected {
-                        rgb(0xc5d4ee)
-                    } else {
-                        rgb(0x7a7a7a)
-                    })
-                    .child(folder),
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_row()
+                    .items_baseline()
+                    .gap_2()
+                    // 表示名は row_text で幅に合わせて切ってある。測った幅と描いた幅がずれても、添えたファイル名を押し出さないよう表示名のほうを縮める
+                    .child(
+                        div()
+                            .flex_shrink()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(name),
+                    )
+                    .children(file_name),
             )
+            .children(folder)
             .into_any_element()
     }
 
@@ -292,7 +475,7 @@ impl LauncherView {
                 div()
                     .text_xs()
                     .text_color(rgb(0x7a7a7a))
-                    .child("名前の一部や、単語の頭文字（例: vsc）でも探せます"),
+                    .child("表示名・ファイル名の一部や、単語の頭文字（例: vsc）でも探せます"),
             )
             .into_any_element()
     }
@@ -319,9 +502,9 @@ impl LauncherView {
 }
 
 impl Render for LauncherView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.state.hits().len();
-        let rows: Vec<AnyElement> = (0..count).map(|i| self.render_hit(i, cx)).collect();
+        let rows: Vec<AnyElement> = (0..count).map(|i| self.render_hit(i, window, cx)).collect();
 
         div()
             .key_context(CONTEXT)
@@ -335,8 +518,8 @@ impl Render for LauncherView {
             .flex_col()
             .bg(rgb(0x1e1e1e))
             .text_color(rgb(0xe6e6e6))
-            .font_family("Menlo")
-            .text_size(px(14.))
+            .font_family(FONT_FAMILY)
+            .text_size(px(NAME_SIZE))
             .line_height(px(20.))
             .child(
                 div().p_3().border_b_1().border_color(rgb(0x333333)).child(
@@ -391,6 +574,10 @@ impl Focusable for LauncherView {
     }
 }
 
+fn real_home() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
 /// `MYTOOL_SCREEN=launcher` で起動したときの入口。
 /// `demo` があれば作り物のアプリ一覧と開いたふりをする偽物で動かし、台本の操作を流す（スクリーンショット用）。
 pub fn run(demo: Option<String>) {
@@ -401,10 +588,13 @@ pub fn run(demo: Option<String>) {
             (FakeApps.apps(), Rc::new(FakeOpener::default()), steps)
         }
         None => {
-            let home = std::env::var_os("HOME").map(PathBuf::from);
-            let apps = DirSource::standard(home.as_deref()).apps();
+            let apps = DirSource::standard(real_home().as_deref()).apps();
             (apps, Rc::new(OpenCommand), vec![])
         }
+    };
+    let home = match &demo {
+        Some(_) => Some(PathBuf::from(launcher_demo::HOME)),
+        None => real_home(),
     };
     // 窓の置き方は要望入力画面（main.rs）と同じ。デモは前面に出ないパネルにし、人の作業の上に出ないよう画面の外に置く
     let foreground = demo.is_none();
@@ -429,6 +619,7 @@ pub fn run(demo: Option<String>) {
             |window, cx| {
                 cx.new(|cx| {
                     let mut view = LauncherView::new(apps, opener, cx);
+                    view.set_home(home);
                     if !foreground {
                         view.keep_open_after_opening();
                     }

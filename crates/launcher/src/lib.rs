@@ -3,10 +3,14 @@
 //! - [`matcher`] — 打った文字で名前を絞り込み、並べる順を決める
 //! - [`Launcher`] — 検索語・候補・選択位置の状態
 //! - [`AppSource`] / [`Opener`] — アプリの一覧を集める部分と、アプリを開く部分。OS に触るので trait の向こうに置く
+//! - [`bundle`] — `.app` の中から、Finder に出る表示名を読む
+//! - [`fit`] — 行の幅に収まらない名前を、末尾を「…」にして切る
 
+pub mod bundle;
+pub mod fit;
 pub mod matcher;
 mod source;
 mod state;
 
 pub use source::{AppEntry, AppSource, DirSource, OpenCommand, Opener};
-pub use state::{Hit, Launcher};
+pub use state::{Hit, Launcher, MatchedName};

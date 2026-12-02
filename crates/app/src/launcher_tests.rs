@@ -3,7 +3,7 @@ use std::rc::Rc;
 use ::launcher::AppSource;
 use gpui::{Entity, EntityInputHandler, TestAppContext, VisualTestContext};
 
-use crate::launcher::{self, LauncherView, Notice};
+use crate::launcher::{self, LauncherView, Notice, RowText};
 use crate::launcher_demo::{self, FakeApps, FakeOpener};
 
 fn open(
@@ -45,7 +45,8 @@ fn lists_every_app_before_typing(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, Rc::default());
 
     assert_eq!(shown(&view, cx).len(), FakeApps.apps().len());
-    assert_eq!(selected(&view, cx).as_deref(), Some("Calculator"));
+    // 表示名の順。英字の名前が先、日本語の表示名が後
+    assert_eq!(selected(&view, cx).as_deref(), Some("Clock Face"));
     assert!(shows(cx, "hit-0"));
     assert!(!shows(cx, "no-hits"));
 }
@@ -71,14 +72,14 @@ fn arrows_move_the_selection_and_enter_opens_it(cx: &mut TestAppContext) {
     cx.simulate_input("so");
     assert_eq!(
         shown(&view, cx)[..2],
-        ["Sound Mixer".to_string(), "Stopwatch".to_string()]
+        ["Sound Mixer".to_string(), "ストップウォッチ".to_string()]
     );
     cx.simulate_keystrokes("down down up");
-    assert_eq!(selected(&view, cx).as_deref(), Some("Stopwatch"));
+    assert_eq!(selected(&view, cx).as_deref(), Some("ストップウォッチ"));
 
     cx.simulate_keystrokes("enter");
 
-    assert_eq!(opener.opened(), ["Stopwatch"]);
+    assert_eq!(opener.opened(), ["ストップウォッチ"]);
     // Enter は入力欄に改行を入れない
     assert_eq!(input_text(&view, cx), "so");
     // 開いたら閉じる
@@ -163,7 +164,7 @@ fn failing_to_open_keeps_the_window_and_says_why(cx: &mut TestAppContext) {
     assert_eq!(cx.windows().len(), 1);
     view.read_with(cx, |v, _| {
         assert!(
-            matches!(v.notice(), Some(Notice::Failed(m)) if m.contains("「Mail」を開けなかった"))
+            matches!(v.notice(), Some(Notice::Failed(m)) if m.contains("「メール」を開けなかった"))
         );
     });
     assert!(shows(cx, "launcher-notice"));
@@ -181,7 +182,153 @@ fn clicking_a_row_opens_that_app(cx: &mut TestAppContext) {
     let row = cx.debug_bounds("hit-2").unwrap();
     cx.simulate_click(row.center(), gpui::Modifiers::none());
 
-    assert_eq!(opener.opened(), ["Clock Face"]);
+    assert_eq!(opener.opened(), ["Comic Reader"]);
+}
+
+#[gpui::test]
+fn rows_matched_by_file_name_show_the_file_name(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, Rc::default());
+
+    // 「calc」は「計算機」のファイル名「Calculator」に一致する
+    cx.simulate_input("calc");
+
+    assert_eq!(shown(&view, cx), ["計算機"]);
+    view.read_with(cx, |v, _| {
+        let s = v.state();
+        let hit = &s.hits()[0];
+        assert_eq!(hit.matched, ::launcher::MatchedName::FileName);
+        // 表示名は強調せず、添えた「Calculator.app」の「Calc」を強調する
+        assert_eq!(
+            RowText::new(s.app(hit), hit, None),
+            RowText {
+                name: ("計算機".into(), vec![]),
+                file_name: Some(("Calculator.app".into(), std::iter::once(0..4).collect())),
+                folder: None,
+            }
+        );
+    });
+    assert!(shows(cx, "hit-0-file-name"));
+}
+
+#[gpui::test]
+fn rows_matched_by_display_name_do_not_show_the_file_name(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, Rc::default());
+
+    cx.simulate_input("けいさん");
+    assert!(shown(&view, cx).is_empty());
+
+    cx.simulate_keystrokes("backspace backspace backspace backspace");
+    cx.simulate_input("計算");
+    assert_eq!(shown(&view, cx), ["計算機"]);
+    view.read_with(cx, |v, _| {
+        let s = v.state();
+        let hit = &s.hits()[0];
+        assert_eq!(hit.matched, ::launcher::MatchedName::Name);
+        // 「計算」の 6 バイトを表示名の側で強調し、ファイル名は添えない
+        assert_eq!(
+            RowText::new(s.app(hit), hit, None),
+            RowText {
+                name: ("計算機".into(), std::iter::once(0..6).collect()),
+                file_name: None,
+                folder: None,
+            }
+        );
+    });
+    // 何も打っていない間も、表示名で一致したことになるので、ファイル名は一度も描かない
+    assert!(!shows(cx, "hit-0-file-name"));
+}
+
+#[gpui::test]
+fn folders_are_shown_only_outside_the_common_folders(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, Rc::default());
+    view.update(cx, |v, _| v.set_home(Some(launcher_demo::HOME.into())));
+
+    // 「co」の候補のうち、カラーピッカー（/System/Applications/Utilities）と Comic Reader（~/Applications）だけにフォルダを出す
+    cx.simulate_input("co");
+
+    let folders: Vec<(String, Option<String>)> = view.update_in(cx, |v, window, _| {
+        let s = v.state();
+        (0..s.hits().len())
+            .map(|i| {
+                (
+                    s.app(&s.hits()[i]).name.clone(),
+                    v.row_text(i, window).folder,
+                )
+            })
+            .filter(|(_, f)| f.is_some())
+            .collect()
+    });
+    assert_eq!(
+        folders,
+        [
+            (
+                "カラーピッカー".to_string(),
+                Some("/System/Applications/Utilities".to_string())
+            ),
+            (
+                "Comic Reader".to_string(),
+                Some("~/Applications".to_string())
+            ),
+        ]
+    );
+    // 一番上の Code Studio は /Applications の直下なので出さない
+    cx.run_until_parked();
+    assert!(shows(cx, "hit-1-folder"));
+    assert!(!shows(cx, "hit-0-folder"));
+}
+
+#[gpui::test]
+fn long_display_names_end_with_an_ellipsis_and_keep_the_file_name(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, Rc::default());
+    // 本物の起動と同じ幅にする（テストの窓は広い）
+    cx.simulate_resize(gpui::size(gpui::px(640.), gpui::px(440.)));
+
+    cx.simulate_input("resizer");
+
+    let (row, width, viewport) = view.update_in(cx, |v, window, _| {
+        let row = v.row_text(0, window);
+        let width = LauncherView::row_width(&row, window);
+        (row, width, f32::from(window.viewport_size().width))
+    });
+    // 切った後の行（表示名・添えたファイル名・フォルダと、余白・間）が窓の幅に収まる
+    assert!(width <= viewport, "{width} > {viewport}");
+    let (name, highlights) = &row.name;
+    assert!(name.ends_with('…'), "{name}");
+    assert!(name.starts_with("画像をまとめて"), "{name}");
+    // 強調は添えたファイル名の側に残る
+    assert!(highlights.is_empty());
+    assert_eq!(
+        row.file_name,
+        Some((
+            "Batch Image Resizer.app".into(),
+            std::iter::once(12..19).collect()
+        ))
+    );
+    assert_eq!(row.folder.as_deref(), Some("/Applications/Graphics Tools"));
+}
+
+#[gpui::test]
+fn short_display_names_are_not_cut(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, Rc::default());
+    cx.simulate_resize(gpui::size(gpui::px(640.), gpui::px(440.)));
+
+    cx.simulate_input("cal");
+
+    let names: Vec<String> = view.update_in(cx, |v, window, _| {
+        (0..v.state().hits().len())
+            .map(|i| v.row_text(i, window).name.0)
+            .collect()
+    });
+    assert_eq!(names, ["カレンダー", "計算機"]);
+}
+
+#[gpui::test]
+fn hiragana_finds_katakana_names(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, Rc::default());
+
+    cx.simulate_input("かれんだー");
+
+    assert_eq!(shown(&view, cx), ["カレンダー"]);
 }
 
 #[gpui::test]
@@ -191,7 +338,11 @@ fn demo_scenarios_reach_their_screens(cx: &mut TestAppContext) {
         ("filtered", "co", 0, None),
         ("initials", "vsc", 1, None),
         ("no-hits", "xyz", 0, None),
-        ("pick", "so", 0, Some("Stopwatch")),
+        ("pick", "so", 0, Some("ストップウォッチ")),
+        ("kana", "すと", 0, None),
+        ("japanese", "写真", 0, None),
+        ("file-name", "cal", 0, None),
+        ("long-name", "resizer", 1, None),
     ] {
         let opener = Rc::new(FakeOpener::default());
         let steps = launcher_demo::scenario(name).unwrap();
@@ -207,26 +358,31 @@ fn demo_scenarios_reach_their_screens(cx: &mut TestAppContext) {
         assert_eq!(input_text(&view, vcx), query, "{name}");
         let names = shown(&view, vcx);
         match name {
-            // PR に載せる画面の並び。名前の先頭 → 単語の先頭 → 途中
+            // PR に載せる画面の並び。名前の先頭 → 単語の先頭 → 途中。
+            // 「カラーピッカー」「計算機」「辞書」はファイル名（Color Picker・Calculator・Dictionary）で一致している
             "filtered" => assert_eq!(
                 names,
                 [
                     "Code Studio",
-                    "Color Picker",
+                    "カラーピッカー",
                     "Comic Reader",
-                    "Calculator",
+                    "計算機",
                     "Clock Face",
                     "Music Composer",
                     "Vivid Slide Creator",
-                    "Dictionary",
+                    "辞書",
                     "Voice Memo Studio",
                 ]
             ),
+            // ひらがなの「すと」で、カタカナの名前の先頭 → 途中
+            "kana" => assert_eq!(names, ["ストップウォッチ", "テキストエディット"]),
+            "japanese" => assert_eq!(names, ["写真アルバム", "写真ビューア"]),
+            "file-name" => assert_eq!(names, ["カレンダー", "計算機"]),
             "pick" => assert_eq!(
                 names,
                 [
                     "Sound Mixer",
-                    "Stopwatch",
+                    "ストップウォッチ",
                     "Code Studio",
                     "Voice Memo Studio",
                     "Vivid Slide Creator",
