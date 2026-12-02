@@ -9,6 +9,9 @@
 # 初回だけ、HOOTL 専用の claude の設定ディレクトリにログインしておく:
 #   CLAUDE_CONFIG_DIR=~/.config/mytool/claude claude auth login
 set -Eeuo pipefail
+# 本体を { } で囲み、実行の前に最後まで読み込ませる。bash は実行しながらファイルを読み進めるので、
+# 回が走っている間にこのファイルを書き換えると、終わった後にずれた位置から読んで別の行を実行してしまう
+{
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo"
@@ -37,7 +40,7 @@ run_claude() { # <回の記録> <会話の扱い（--session-id か --resume）>
   source "$run_dir/hootl.env"
   # 上限は 1 回の起動ごとに数える。resume では、それまでの verify の回数に 1 回分の上限を足す
   done_runs="$({ wc -l <"$run_dir/verify-history.jsonl"; } 2>/dev/null || echo 0)"
-  export PATH CLAUDE_CONFIG_DIR="$config_dir" CARGO_TARGET_DIR="$repo/target"
+  export PATH CLAUDE_CONFIG_DIR="$config_dir" CARGO_TARGET_DIR="$work/target"
   export MYTOOL_HOOTL=1 MYTOOL_RUN_DIR="$run_dir" MYTOOL_BASE="$base" MYTOOL_LIMIT_SEC="$limit_sec"
   MYTOOL_STARTED_AT="$(date +%s)"
   export MYTOOL_LIMIT_VERIFY="$((done_runs + verify_per_round))" MYTOOL_STARTED_AT
@@ -110,6 +113,12 @@ run_dir="$repo/runs/$name"
 work="$(dirname "$repo")/$(basename "$repo").hootl-$name"
 session_id="$(uuidgen | tr '[:upper:]' '[:lower:]')"
 git worktree add --quiet -b "hootl/$name" "$work" "$base"
+# ビルドの置き場は回ごとに分ける。cargo は worktree が違っても同じ名前の crate の成果物を区別しないので、
+# 共有すると並べて走る回が互いの成果物を上書きし、古い成果物でビルドする。普段の置き場を APFS の複製で写して、
+# gpui を一から組む数分を省く
+if [[ -d "$repo/target" ]]; then
+  cp -cR "$repo/target" "$work/target" 2>/dev/null || echo "hootl: ビルドの置き場を写せなかった。一から組む" >&2
+fi
 mkdir -p "$run_dir/harness"
 cp "$conditions" "$run_dir/CONDITIONS.md"
 # hook と設定は開始時点の写しを使う。作業場所や普段のチェックアウトを書き換えても終わり方は変わらない
@@ -124,3 +133,5 @@ jq --arg p "$work" '.hasCompletedOnboarding = true | .projects[$p].hasTrustDialo
 mv "$claude_json.$$" "$claude_json"
 
 run_claude "$run_dir" --session-id "$run_dir/CONDITIONS.md を読み、今回の条件を確認してから作業を始めてください。記録は $run_dir に残してください。"
+exit 0
+}
