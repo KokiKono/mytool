@@ -5,13 +5,13 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::SystemTime;
 
-use clipboard_history::History;
+use clipboard_history::{FakePasteboard, History};
 use gpui::{AnyWindowHandle, AppContext, Entity, Focusable, TestAppContext};
 use launcher::AppSource;
 use request::store::RequestStore;
 use resident::{Emit, Event, GlobalHotkey, MenuEntry, Presence, Screen, Shortcut, StatusMenu};
 
-use crate::clipboard::{self, ClipboardScreen, FakeClipboard, POLL_INTERVAL};
+use crate::clipboard::{self, ClipboardScreen, POLL_INTERVAL};
 use crate::composer::Composer;
 use crate::demo::ScriptedAssistant;
 use crate::launcher::{self as launcher_view, LauncherView};
@@ -72,7 +72,7 @@ struct Started<'a> {
     compose: Entity<Composer>,
     clipboard: Entity<ClipboardScreen>,
     launcher: Entity<LauncherView>,
-    fake_clipboard: Rc<FakeClipboard>,
+    fake_clipboard: Rc<FakePasteboard>,
     opener: Rc<FakeOpener>,
     presence: Rc<FakePresence>,
     entries: Rc<RefCell<Vec<MenuEntry>>>,
@@ -128,7 +128,7 @@ fn start_with_fakes(cx: &mut TestAppContext) -> Started<'_> {
     let presence = Rc::new(FakePresence::default());
     let entries = Rc::new(RefCell::new(Vec::new()));
     let registered = Rc::new(RefCell::new(Vec::new()));
-    let fake_clipboard = Rc::new(FakeClipboard::new(None));
+    let fake_clipboard = Rc::new(FakePasteboard::new(None));
     let opener = Rc::new(FakeOpener::default());
     let shell = Shell {
         menu: Box::new(FakeMenu(entries.clone())),

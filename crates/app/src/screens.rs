@@ -21,7 +21,7 @@ use request::claude::ClaudeCli;
 use request::store::{self, RequestStore};
 
 use crate::asker::{Asker, OnThread};
-use crate::clipboard::{self, ClipboardScreen, Clock, SystemClipboard};
+use crate::clipboard::{self, ClipboardScreen, Clock};
 use crate::composer::Composer;
 use crate::launcher::LauncherView;
 use crate::launcher_demo::{FakeApps, FakeOpener};
@@ -154,13 +154,14 @@ pub fn open_demo(
         let root: AnyView = match screen {
             DemoScreen::Compose => demo_composer(name, data_dir, cx).into(),
             DemoScreen::Clipboard => {
-                let (history, clipboard, steps) = clipboard_demo::scenario(name, SystemTime::now())
+                let demo = clipboard_demo::scenario(name, SystemTime::now())
                     .unwrap_or_else(|| panic!("MYTOOL_DEMO={name} は知らない値"));
                 let now: Clock = Rc::new(SystemTime::now);
                 cx.new(|cx| {
-                    let mut screen = ClipboardScreen::new(history, clipboard, now, cx);
+                    let mut screen =
+                        ClipboardScreen::new(demo.history, demo.clipboard.clone(), now, cx);
                     screen.start_polling(cx);
-                    screen.run_script(steps, cx);
+                    screen.run_script(demo.steps, demo.clipboard, cx);
                     screen
                 })
                 .into()
@@ -229,8 +230,12 @@ fn run_resident(screen: Option<&str>) {
         let screens = Screens {
             compose: cx.new(|cx| Composer::new(asker, store, cx)),
             clipboard: cx.new(|cx| {
-                let mut screen =
-                    ClipboardScreen::new(History::default(), Rc::new(SystemClipboard), now, cx);
+                let mut screen = ClipboardScreen::new(
+                    History::default(),
+                    clipboard::system_pasteboard(),
+                    now,
+                    cx,
+                );
                 // 画面を隠しているあいだもコピーを覚え続ける
                 screen.start_polling(cx);
                 screen
