@@ -32,18 +32,24 @@ fi
 
 # claude を対話なしで走らせる。会話の ID を決めて渡し、resume で同じ会話の続きを始められるようにする
 # 対話なしなので、質問や権限の確認では止まらない（AskUserQuestion は設定で禁じ、auto モードは確認せず拒否する）
-run_claude() { # <会話の扱い（--session-id か --resume）> <指示文>
+# 回の状態（work・base・session_id・limit_sec・verify_per_round）は hootl.env だけに置き、ここで読む
+run_claude() { # <回の記録> <会話の扱い（--session-id か --resume）> <指示文>
+  local run_dir="$1" work base session_id limit_sec verify_per_round done_runs
+  # shellcheck source=/dev/null
+  source "$run_dir/hootl.env"
+  # 上限は 1 回の起動ごとに数える。resume では、それまでの verify の回数に 1 回分の上限を足す
+  done_runs="$({ wc -l <"$run_dir/verify-history.jsonl"; } 2>/dev/null || echo 0)"
   export PATH CLAUDE_CONFIG_DIR="$config_dir" CARGO_TARGET_DIR="$repo/target"
-  export MYTOOL_HOOTL=1 MYTOOL_RUN_DIR="$run_dir" MYTOOL_BASE="$base" MYTOOL_LIMIT_VERIFY="$max_verify"
+  export MYTOOL_HOOTL=1 MYTOOL_RUN_DIR="$run_dir" MYTOOL_BASE="$base" MYTOOL_LIMIT_SEC="$limit_sec"
   MYTOOL_STARTED_AT="$(date +%s)"
-  export MYTOOL_STARTED_AT MYTOOL_LIMIT_SEC="$limit_sec"
+  export MYTOOL_LIMIT_VERIFY="$((done_runs + verify_per_round))" MYTOOL_STARTED_AT
   rm -f "$run_dir/.notified" "$run_dir/.gate"
   cd "$work"
   echo "hootl: ${work}（ブランチ $(git branch --show-current)）で起動する。記録は $run_dir" >&2
   # 長い回の途中で Mac が眠ると止まるので、claude が動いているあいだはスリープさせない
   # --add-dir は値を複数取るので、後ろに別のオプションを置いて区切る
-  caffeinate -i claude -p "$2" \
-    "$1" "$session_id" \
+  caffeinate -i claude -p "$3" \
+    "$2" "$session_id" \
     --add-dir "$run_dir" \
     --permission-mode auto \
     --setting-sources project \
@@ -65,16 +71,10 @@ run_claude() { # <会話の扱い（--session-id か --resume）> <指示文>
 if [[ "${1:-}" == resume ]]; then
   run_dir="$(cd "${2:?runs/ の回を指定する}" && pwd)"
   note="${3:?渡す指示を書く}"
-  # 起動時に残した work・base・session_id・limit_sec・verify_per_round を読む
-  # shellcheck source=/dev/null
-  source "$run_dir/hootl.env"
-  : "${verify_per_round:?}"
-  # 直した後にもう一度監査させ、上限も今回の分として数え直す。前回の諦めの記録は残しておく
+  # 直した後にもう一度監査させる。前回の諦めの記録は残しておく
   rm -f "$run_dir/AUDIT.md"
   [[ -f "$run_dir/GIVEUP.md" ]] && mv "$run_dir/GIVEUP.md" "$run_dir/GIVEUP-$(date +%H%M%S).md"
-  done_runs="$({ wc -l <"$run_dir/verify-history.jsonl"; } 2>/dev/null || echo 0)"
-  max_verify=$((done_runs + verify_per_round))
-  run_claude --resume "前の作業への指示が届いた。指示に沿って直し、REPORT.md を更新し、auditor をもう一度前面で起動してから終わること。
+  run_claude "$run_dir" --resume "前の作業への指示が届いた。指示に沿って直し、REPORT.md を更新し、auditor をもう一度前面で起動してから終わること。
 
 $note"
   exit 0
@@ -88,9 +88,10 @@ base="$(git rev-parse "${2:-HEAD}^{commit}")" || die "分岐元 ${2:-HEAD} が�
 for cmd in cargo gitleaks jq git claude caffeinate uuidgen; do
   command -v "$cmd" >/dev/null 2>&1 || die "$cmd が見つからない"
 done
-if [[ $# -eq 0 ]]; then
+# HEAD から作るときだけ、手元の変更が worktree に入らずに消えないよう止める
+if [[ -z "${2:-}" ]]; then
   [[ -z "$(git status --porcelain)" ]] ||
-    die "未コミットの変更がある。worktree は HEAD から作るので、条件書を含めてコミットしてから起動する"
+    die "未コミットの変更がある。worktree は HEAD から作るので、コミットしてから起動する"
 fi
 deny="${MYTOOL_DENYLIST_FILE:-$HOME/.config/mytool/deny.txt}"
 grep -qvE '^[[:space:]]*(#|$)' "$deny" 2>/dev/null || die "禁止語リスト $deny が空（scripts/setup.sh）"
@@ -100,8 +101,8 @@ CLAUDE_CONFIG_DIR="$config_dir" claude auth status >/dev/null 2>&1 ||
 # 上限は条件書の「## 上限」から読み、stop-gate.sh が外から守る（エージェントの自己申告に任せない）
 limits="$(awk '/^## /{on = ($0 == "## 上限")} on' "$conditions")"
 hours="$(grep -oE '[0-9]+(\.[0-9]+)? *時間' <<<"$limits" | head -1 | grep -oE '[0-9.]+' || true)"
-max_verify="$(grep -oE '実行 *[0-9]+ *回' <<<"$limits" | head -1 | grep -oE '[0-9]+' || true)"
-[[ -n "$hours" && -n "$max_verify" ]] ||
+verify_per_round="$(grep -oE '実行 *[0-9]+ *回' <<<"$limits" | head -1 | grep -oE '[0-9]+' || true)"
+[[ -n "$hours" && -n "$verify_per_round" ]] ||
   die "$conditions の「## 上限」から時間と verify.sh の回数を読めない（例: 2 時間、または \`scripts/verify.sh\` の実行 40 回）"
 limit_sec="$(awk -v h="$hours" 'BEGIN { printf "%d", h * 3600 }')"
 
@@ -117,8 +118,7 @@ cp "$conditions" "$run_dir/CONDITIONS.md"
 # hook と設定は開始時点の写しを使う。作業場所や普段のチェックアウトを書き換えても終わり方は変わらない
 cp scripts/hooks/stop-gate.sh .claude/hootl-settings.json "$run_dir/harness/"
 # resume が同じ場所・同じ会話・同じ上限で続けられるように残す
-declare -p work base session_id limit_sec >"$run_dir/hootl.env"
-echo "verify_per_round=$max_verify" >>"$run_dir/hootl.env"
+declare -p work base session_id limit_sec verify_per_round >"$run_dir/hootl.env"
 
 # 専用の設定ディレクトリでは初回の案内と信頼の確認が出て止まるので、済ませた扱いにしておく
 claude_json="$config_dir/.claude.json"
@@ -127,4 +127,4 @@ jq --arg p "$work" '.hasCompletedOnboarding = true | .projects[$p].hasTrustDialo
   "$claude_json" >"$claude_json.$$"
 mv "$claude_json.$$" "$claude_json"
 
-run_claude --session-id "$run_dir/CONDITIONS.md を読み、今回の条件を確認してから作業を始めてください。記録は $run_dir に残してください。"
+run_claude "$run_dir" --session-id "$run_dir/CONDITIONS.md を読み、今回の条件を確認してから作業を始めてください。記録は $run_dir に残してください。"
