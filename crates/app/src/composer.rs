@@ -92,6 +92,12 @@ impl Composer {
         Some(display::waiting_label(pending, elapsed))
     }
 
+    /// 一覧の上端をぼかすか。上へはみ出してスクロールした分があるときだけぼかす
+    pub fn shows_top_fade(&self) -> bool {
+        // gpui の Pixels の比較では -0px が 0px より小さいとされ、スクロールしていなくても真になるので f32 で比べる
+        -f32::from(self.log.offset().y) > 0.5
+    }
+
     /// 一覧を最後まで送る。利用者が自分で送った・札を押したときに使う
     pub fn jump_to_latest(&mut self, cx: &mut Context<Self>) {
         self.unread = false;
@@ -300,6 +306,57 @@ impl Composer {
             .into_any_element()
     }
 
+    /// 会話の一覧。見出しの下の枠に収め、はみ出した分はこの枠の上端で切る
+    fn render_log(
+        &self,
+        empty: bool,
+        messages: Vec<AnyElement>,
+        waiting: Option<impl IntoElement>,
+        unread: Option<impl IntoElement>,
+    ) -> impl IntoElement {
+        // 上へスクロールした分があるときだけ、一覧の上端をぼかして見出しの下に続きがあると分かるようにする。
+        // 上の 3 割は背景色で塗りつぶし、半分切れた行が見出しの線の真下で読めないようにする
+        let fade = self.shows_top_fade().then(|| {
+            div()
+                .debug_selector(|| "log-fade".into())
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(LINE_HEIGHT * 2.))
+                .bg(linear_gradient(
+                    180.,
+                    linear_color_stop(rgb(BACKGROUND), 0.3),
+                    linear_color_stop(rgba(BACKGROUND << 8), 1.),
+                ))
+        });
+        let list = div()
+            .id("log")
+            .debug_selector(|| "log".into())
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.log)
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .when(empty, |log| {
+                log.child(div().text_color(rgb(0x7a7a7a)).child(
+                    "足したい機能を書いて送ると、AI が質問や指摘を返します。\nやり取りが済んだら「条件書にする」で Markdown に保存します。",
+                ))
+            })
+            .children(messages)
+            .children(waiting);
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .child(list)
+            .children(fade)
+            .children(unread)
+    }
+
     fn button(
         id: &'static str,
         label: &'static str,
@@ -360,8 +417,6 @@ impl Render for Composer {
                 .text_color(rgb(0xb0b0b0))
                 .child(label)
         });
-        // 上へスクロールした分があるときだけ、一覧の上端をぼかして見出しの下に続きがあると分かるようにする
-        let scrolled = self.log.offset().y < px(0.);
         let unread = self.unread.then(|| {
             div()
                 .absolute()
@@ -412,51 +467,7 @@ impl Render for Composer {
                     .text_color(rgb(0xb0b0b0))
                     .child("要望を条件書にする"),
             )
-            .child(
-                // 一覧は見出しの下の枠に収め、はみ出した分はこの枠の上端で切る
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .child(
-                div()
-                    .id("log")
-                    .debug_selector(|| "log".into())
-                    .size_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.log)
-                    .p_4()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .when(empty, |log| {
-                        log.child(
-                            div()
-                                .text_color(rgb(0x7a7a7a))
-                                .child("足したい機能を書いて送ると、AI が質問や指摘を返します。\nやり取りが済んだら「条件書にする」で Markdown に保存します。"),
-                        )
-                    })
-                    .children(messages)
-                    .children(waiting),
-                    )
-                    .when(scrolled, |log| {
-                        log.child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .right_0()
-                                .h(px(LINE_HEIGHT * 1.5))
-                                .bg(linear_gradient(
-                                    180.,
-                                    linear_color_stop(rgb(BACKGROUND), 0.),
-                                    linear_color_stop(rgba(BACKGROUND << 8), 1.),
-                                )),
-                        )
-                    })
-                    .children(unread),
-            )
+            .child(self.render_log(empty, messages, waiting, unread))
             .children(self.conversation.notice().map(Self::render_notice))
             .child(
                 div()

@@ -367,7 +367,7 @@ fn scroll_of(composer: &Entity<Composer>, cx: &mut VisualTestContext) -> (f32, f
 
 #[gpui::test]
 fn log_starts_below_the_header_and_stays_there_when_it_overflows(cx: &mut TestAppContext) {
-    let (_, fake, cx) = open_gated(cx);
+    let (composer, fake, cx) = open_gated(cx);
     send("要望", cx);
     respond(&fake, "質問です", cx);
 
@@ -376,21 +376,27 @@ fn log_starts_below_the_header_and_stays_there_when_it_overflows(cx: &mut TestAp
     let first = cx.debug_bounds("message-0").unwrap();
     assert!(log.top() >= header.bottom(), "{log:?} / {header:?}");
     assert!(first.top() >= header.bottom(), "{first:?} / {header:?}");
+    // 一覧が枠に収まっているあいだは、上端をぼかさない。
+    // gpui 0.2.2 の debug_bounds は前のフレームの要素を残すので、無いことは状態で見る
+    composer.read_with(cx, |c, _| assert!(!c.shows_top_fade()));
 
     for n in 0..4 {
         send(&format!("続き {n}"), cx);
         respond(&fake, LONG_REPLY, cx);
     }
     // 一覧がはみ出してスクロールしても、一覧の枠は見出しの下から始まる
-    let (_, max) = scroll_of(&composer_of(cx), cx);
+    let (_, max) = scroll_of(&composer, cx);
     assert!(max > 0.0);
     let header = cx.debug_bounds("header").unwrap();
     let log = cx.debug_bounds("log").unwrap();
     assert!(log.top() >= header.bottom(), "{log:?} / {header:?}");
-}
-
-fn composer_of(cx: &mut VisualTestContext) -> Entity<Composer> {
-    cx.update(|window, _| window.root::<Composer>().flatten().unwrap())
+    // 上へはみ出した分は、見出しのすぐ下でぼかして切る
+    composer.read_with(cx, |c, _| assert!(c.shows_top_fade()));
+    let fade = cx
+        .debug_bounds("log-fade")
+        .expect("スクロールしたのに上端をぼかしていない");
+    assert_eq!(fade.top(), log.top());
+    assert!(fade.bottom() > fade.top());
 }
 
 #[gpui::test]
