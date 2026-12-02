@@ -98,7 +98,7 @@ impl ClipboardScreen {
         cx: &mut Context<Self>,
     ) -> Self {
         let (shelf, load_error) = Shelf::open(history, pins);
-        let search = cx.new(|cx| TextArea::new("履歴を検索", cx).single_line());
+        let search = cx.new(|cx| TextArea::new("ピン留めと履歴を検索", cx).single_line());
         let search_changed = cx.observe(&search, |this, search, cx| {
             let (query, composing) = {
                 let search = search.read(cx);
