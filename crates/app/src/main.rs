@@ -19,6 +19,9 @@ fn main() {
         return mytool::launcher::run(std::env::var("MYTOOL_DEMO").ok());
     }
     let demo = std::env::var("MYTOOL_DEMO").ok();
+    if std::env::var("MYTOOL_SCREEN").as_deref() == Ok("clipboard") {
+        return mytool::clipboard::run(demo);
+    }
     let screen = std::env::var("MYTOOL_SCREEN").ok();
     // デモはスクリーンショットを撮るための起動で、HOOTL が裏で何度も行う。人の作業中にキー入力を奪わないよう、
     // アプリを前面にしないパネルにする。ただの背面のウィンドウだと他のアプリに隠れ、macOS が描き直さなくなる

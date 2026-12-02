@@ -1,4 +1,6 @@
 pub mod asker;
+pub mod clipboard;
+pub mod clipboard_demo;
 pub mod composer;
 pub mod demo;
 pub mod launcher;
@@ -8,6 +10,8 @@ pub mod resident_demo;
 pub mod root;
 pub mod text_area;
 
+#[cfg(test)]
+mod clipboard_tests;
 #[cfg(test)]
 mod launcher_tests;
 #[cfg(test)]
