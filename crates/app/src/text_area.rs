@@ -130,6 +130,8 @@ pub struct TextArea {
     /// 次の描画でカーソルが見える位置までスクロールする
     reveal_cursor: bool,
     is_selecting: bool,
+    /// 1 行の入力欄として使う。↑↓ と Enter を自分で扱わず親へ流し、貼り付けた改行は空白にする
+    single_line: bool,
 }
 
 impl TextArea {
@@ -142,7 +144,14 @@ impl TextArea {
             scroll_y: Pixels::ZERO,
             reveal_cursor: true,
             is_selecting: false,
+            single_line: false,
         }
+    }
+
+    /// 検索欄のような 1 行の入力欄にする。↑↓ と Enter（[`Up`] / [`Down`] / [`Newline`]）は親が受け取る。
+    pub fn single_line(mut self) -> Self {
+        self.single_line = true;
+        self
     }
 
     pub fn text(&self) -> &str {
@@ -196,12 +205,20 @@ impl TextArea {
     }
 
     fn up(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
+        if self.single_line {
+            cx.propagate();
+            return;
+        }
         let to = self.vertical_target(-1.);
         self.buffer.move_to(to);
         self.changed(cx);
     }
 
     fn down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
+        if self.single_line {
+            cx.propagate();
+            return;
+        }
         let to = self.vertical_target(1.);
         self.buffer.move_to(to);
         self.changed(cx);
@@ -264,6 +281,10 @@ impl TextArea {
         if self.buffer.is_composing() {
             return;
         }
+        if self.single_line {
+            cx.propagate();
+            return;
+        }
         self.buffer.replace(None, "\n");
         self.changed(cx);
     }
@@ -279,8 +300,13 @@ impl TextArea {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             // None だと変換中の文字が置き換わるので、選択範囲を明示する
             let selected = self.buffer.selected();
-            self.buffer
-                .replace(Some(selected), &text.replace("\r\n", "\n"));
+            let text = text.replace("\r\n", "\n");
+            let text = if self.single_line {
+                text.replace(['\n', '\r'], " ")
+            } else {
+                text
+            };
+            self.buffer.replace(Some(selected), &text);
             self.changed(cx);
         }
     }

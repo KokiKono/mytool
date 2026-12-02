@@ -871,6 +871,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "clipboard_history"
+version = "0.1.0"
+
+[[package]]
 name = "cocoa"
 version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3346,6 +3350,7 @@ name = "mytool"
 version = "0.1.0"
 dependencies = [
  "chat_view",
+ "clipboard_history",
  "futures",
  "gpui",
  "launcher",
