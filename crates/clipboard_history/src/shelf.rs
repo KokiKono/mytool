@@ -5,13 +5,19 @@
 //! - ピン留めを外した文字列は、最後にコピーした時刻の位置で履歴に戻す（古すぎて上限からあふれるなら戻らない）
 //! - ピン留めを変えるたびに [`PinStore`] へ保存する。保存に失敗しても画面の上のピン留めはそのまま使える
 //! - 画像はピン留めできない（ピン留めは保存するが、画像は終了後に残さない決まりのため）
+//! - 行を消せる（[`Shelf::delete`]）。ピン留めの行を消したらピン留めからも外して保存し直す（履歴へは戻さない）
+//! - 消した直後の 1 件だけ、[`UNDO_WINDOW`] の間は元の位置に戻せる（[`Shelf::undo_delete`]）。次の行を消すと、
+//!   前に消した行はもう戻せない。時間が過ぎたら消した中身も手放す（パスワードなどをメモリに残し続けないため）
 
 use std::io;
 use std::rc::Rc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crate::pins::{Pin, PinStore};
-use crate::{ClipImage, Content, History, Observed, Pasteboard};
+use crate::{ClipImage, Content, Entry, History, Observed, Pasteboard};
+
+/// 消した行を戻せる時間。画面の「消しました ⌘Z で戻す」も、この間だけ出す
+pub const UNDO_WINDOW: Duration = Duration::from_secs(5);
 
 /// 一覧の 1 行が指すもの。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,10 +103,36 @@ pub struct Toggled {
     pub saved: io::Result<()>,
 }
 
+/// 行を消した結果、または消した行を戻した結果。
+#[derive(Debug)]
+pub struct Changed {
+    /// 戻した行の場所（消したときは `None`）。上限からあふれて戻らなければ `None`
+    pub now: Option<Item>,
+    /// ピン留めを変えたときだけ、保存の結果。履歴の行は保存しないので `None`
+    pub saved: Option<io::Result<()>>,
+}
+
+/// 消して、まだ戻せる 1 件。
+#[derive(Debug)]
+struct Deleted {
+    removed: Removed,
+    /// 消した時刻。ここから [`UNDO_WINDOW`] の間だけ戻せる
+    at: SystemTime,
+}
+
+/// 消したものと、消す前の位置
+#[derive(Debug)]
+enum Removed {
+    Pin { pin: Pin, index: usize },
+    History { entry: Entry, index: usize },
+}
+
 pub struct Shelf {
     history: History,
     pins: Vec<Pin>,
     store: Rc<dyn PinStore>,
+    /// 直前に消した 1 件
+    deleted: Option<Deleted>,
 }
 
 impl Shelf {
@@ -115,6 +147,7 @@ impl Shelf {
             history,
             pins: Vec::new(),
             store,
+            deleted: None,
         };
         for pin in pins {
             // 手で書き換えたファイルなどで、空の文字列や重なりがあっても 1 つにまとめる
@@ -228,6 +261,90 @@ impl Shelf {
         })
     }
 
+    /// `item` の行を消す。ピン留めの行ならピン留めからも外して保存する。消した行は [`UNDO_WINDOW`] の間だけ
+    /// [`Shelf::undo_delete`] で戻せる（その前に消していた行は、もう戻せない）。`item` が無ければ何もしない
+    pub fn delete(&mut self, item: Item, at: SystemTime) -> Option<Changed> {
+        let (removed, saved) = match item {
+            Item::History(index) => {
+                let entry = self.history.remove(index)?;
+                (Removed::History { entry, index }, None)
+            }
+            Item::Pinned(index) => {
+                if index >= self.pins.len() {
+                    return None;
+                }
+                let pin = self.pins.remove(index);
+                (
+                    Removed::Pin { pin, index },
+                    Some(self.store.save(&self.pins)),
+                )
+            }
+        };
+        self.deleted = Some(Deleted { removed, at });
+        Some(Changed { now: None, saved })
+    }
+
+    /// `now` の時点で、直前に消した行を戻せるか（消してから [`UNDO_WINDOW`] が経つ前か）
+    pub fn can_undo_delete(&self, now: SystemTime) -> bool {
+        self.deleted
+            .as_ref()
+            .is_some_and(|d| within_undo(d.at, now))
+    }
+
+    /// 戻せる時間が過ぎていたら、消した中身を手放す。手放したら true
+    pub fn expire_deleted(&mut self, now: SystemTime) -> bool {
+        if self.deleted.is_some() && !self.can_undo_delete(now) {
+            self.deleted = None;
+            return true;
+        }
+        false
+    }
+
+    /// 消した中身を手放し、もう戻せなくする
+    pub fn forget_deleted(&mut self) {
+        self.deleted = None;
+    }
+
+    /// 直前に消した行を、消す前の位置に戻す。戻せる時間（[`UNDO_WINDOW`]）が過ぎていたら何もしない。
+    ///
+    /// - ピン留めの行は、ピン留めの消す前の位置に戻して保存する。消したあとに同じ文字列をコピーして履歴に入っていたら、
+    ///   履歴からは外す（同じ文字列はピン留めの側にだけ置く決まり）
+    /// - 履歴の行は [`History::put_back`] で戻す。同じ文字列をピン留めし直していたら、ピン留めのほうの場所を返す
+    pub fn undo_delete(&mut self, now: SystemTime) -> Option<Changed> {
+        if !self.can_undo_delete(now) {
+            return None;
+        }
+        let deleted = self.deleted.take()?;
+        let changed = match deleted.removed {
+            Removed::Pin { pin, index } => {
+                if let Some(i) = self.pins.iter().position(|p| p.text == pin.text) {
+                    return Some(Changed {
+                        now: Some(Item::Pinned(i)),
+                        saved: None,
+                    });
+                }
+                self.history.remove_text(&pin.text);
+                let i = index.min(self.pins.len());
+                self.pins.insert(i, pin);
+                Changed {
+                    now: Some(Item::Pinned(i)),
+                    saved: Some(self.store.save(&self.pins)),
+                }
+            }
+            Removed::History { entry, index } => {
+                let pinned = entry
+                    .text()
+                    .and_then(|text| self.pins.iter().position(|p| p.text == text));
+                let now = match pinned {
+                    Some(i) => Some(Item::Pinned(i)),
+                    None => self.history.put_back(entry, index).map(Item::History),
+                };
+                Changed { now, saved: None }
+            }
+        };
+        Some(changed)
+    }
+
     /// `item` の中身をクリップボードへ書き戻す。履歴の行は先頭へ移す（[`History::restore`]）。
     /// ピン留めの行は並びを変えず、最後にコピーした時刻だけを進める。戻した中身を返す
     pub fn restore(
@@ -247,6 +364,12 @@ impl Shelf {
             }
         }
     }
+}
+
+/// `deleted_at` に消した行を、`now` の時点でまだ戻せるか。時計が戻っていて `now` のほうが前なら戻せる
+fn within_undo(deleted_at: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(deleted_at)
+        .map_or(true, |elapsed| elapsed < UNDO_WINDOW)
 }
 
 #[cfg(test)]
@@ -572,5 +695,165 @@ mod tests {
         assert_eq!(listing.history, [1]);
         assert_eq!(s.search("ふつう").history, [0]);
         assert_eq!(s.search("8×8").len(), 0);
+    }
+
+    // ---- 消す・戻す ----
+
+    #[test]
+    fn deleting_a_history_row_and_undoing_puts_it_back_in_place() {
+        let (mut s, store) = open(history(&[(0, "a"), (1, "b"), (2, "c")]));
+        // 新しい順に c, b, a
+
+        let changed = s.delete(Item::History(1), t(10)).unwrap();
+        assert!(changed.saved.is_none());
+        assert_eq!(texts(&s), ["c", "a"]);
+        // 履歴の行は保存しない
+        assert_eq!(store.saves(), 0);
+        assert!(s.can_undo_delete(t(10)));
+
+        let undone = s.undo_delete(t(12)).unwrap();
+        assert_eq!(undone.now, Some(Item::History(1)));
+        assert_eq!(texts(&s), ["c", "b", "a"]);
+        assert_eq!(s.history().entries()[1].copied_at, t(1));
+        // 戻せるのは 1 回だけ
+        assert!(s.undo_delete(t(12)).is_none());
+    }
+
+    #[test]
+    fn deleting_a_pin_also_removes_it_from_the_saved_pins_and_undo_saves_it_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = Shelf::open(
+            history(&[(0, "a"), (1, "b"), (2, "c")]),
+            Rc::new(FilePinStore::new(dir.path())),
+        );
+        s.toggle_pin(Item::History(2), t(3)); // a
+        s.toggle_pin(Item::History(1), t(4)); // b
+        s.toggle_pin(Item::History(0), t(5)); // c
+        assert_eq!(pinned(&s), ["a", "b", "c"]);
+        let file = dir.path().join("clipboard/pins.json");
+
+        let changed = s.delete(Item::Pinned(1), t(10)).unwrap();
+        assert!(changed.saved.unwrap().is_ok());
+        assert_eq!(pinned(&s), ["a", "c"]);
+        // ピン留めを外したときと違い、履歴へも戻さない
+        assert!(s.history().is_empty());
+        // 保存ファイルからも消えている。起動し直しても戻らない
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("\"b\""));
+        let (reopened, _) = Shelf::open(History::default(), Rc::new(FilePinStore::new(dir.path())));
+        assert_eq!(pinned(&reopened), ["a", "c"]);
+
+        // ⌘Z で元の位置（真ん中）に戻り、保存ファイルにも戻る
+        let undone = s.undo_delete(t(11)).unwrap();
+        assert_eq!(undone.now, Some(Item::Pinned(1)));
+        assert!(undone.saved.unwrap().is_ok());
+        assert_eq!(pinned(&s), ["a", "b", "c"]);
+        let (reopened, _) = Shelf::open(History::default(), Rc::new(FilePinStore::new(dir.path())));
+        assert_eq!(pinned(&reopened), ["a", "b", "c"]);
+        assert_eq!(reopened.pins()[1].pinned_at, t(4));
+    }
+
+    #[test]
+    fn undo_is_possible_only_within_the_undo_window_and_then_the_content_is_dropped() {
+        let (mut s, _) = open(history(&[(0, "作り物のパスワード"), (1, "b")]));
+        s.delete(Item::History(1), t(100));
+        let window = UNDO_WINDOW.as_secs();
+
+        // 消してから UNDO_WINDOW 秒の直前までは戻せる
+        assert!(s.can_undo_delete(t(100 + window - 1)));
+        assert!(!s.expire_deleted(t(100 + window - 1)));
+        // UNDO_WINDOW 秒ちょうどで戻せなくなり、消した中身も手放す
+        assert!(!s.can_undo_delete(t(100 + window)));
+        assert!(s.undo_delete(t(100 + window)).is_none());
+        assert!(s.expire_deleted(t(100 + window)));
+        assert!(s.deleted.is_none());
+        assert_eq!(texts(&s), ["b"]);
+    }
+
+    #[test]
+    fn only_the_last_deletion_can_be_undone() {
+        let (mut s, _) = open(history(&[(0, "a"), (1, "b"), (2, "c")]));
+        s.delete(Item::History(0), t(10)); // c
+        s.delete(Item::History(0), t(11)); // b
+
+        assert_eq!(s.undo_delete(t(12)).unwrap().now, Some(Item::History(0)));
+        assert_eq!(texts(&s), ["b", "a"]);
+        assert!(s.undo_delete(t(12)).is_none());
+    }
+
+    #[test]
+    fn forget_deleted_makes_undo_impossible() {
+        let (mut s, _) = open(history(&[(0, "a")]));
+        s.delete(Item::History(0), t(10));
+        s.forget_deleted();
+        assert!(!s.can_undo_delete(t(10)));
+        assert!(s.undo_delete(t(10)).is_none());
+        assert!(s.history().is_empty());
+    }
+
+    #[test]
+    fn deleting_a_missing_row_does_nothing() {
+        let (mut s, store) = open(history(&[(0, "a")]));
+        assert!(s.delete(Item::History(3), t(1)).is_none());
+        assert!(s.delete(Item::Pinned(0), t(1)).is_none());
+        assert!(!s.can_undo_delete(t(1)));
+        assert_eq!(store.saves(), 0);
+    }
+
+    #[test]
+    fn undoing_a_pin_copied_again_meanwhile_takes_it_out_of_the_history() {
+        let board = FakePasteboard::new(Some("定型文"));
+        let (mut s, _) = open(History::default());
+        s.observe(&board, t(0));
+        s.toggle_pin(Item::History(0), t(1));
+        s.delete(Item::Pinned(0), t(2));
+        // 消したあとに同じ文字列をコピーしたので、履歴に入った
+        board.copy("定型文");
+        s.observe(&board, t(3));
+        assert_eq!(texts(&s), ["定型文"]);
+
+        let undone = s.undo_delete(t(4)).unwrap();
+
+        // 同じ文字列はピン留めの側にだけ置く
+        assert_eq!(undone.now, Some(Item::Pinned(0)));
+        assert_eq!(pinned(&s), ["定型文"]);
+        assert!(s.history().is_empty());
+    }
+
+    #[test]
+    fn undoing_a_history_row_pinned_again_meanwhile_points_at_the_pin() {
+        let board = FakePasteboard::new(Some("a"));
+        let (mut s, store) = open(History::default());
+        s.observe(&board, t(0));
+        s.delete(Item::History(0), t(1));
+        board.copy("a");
+        s.observe(&board, t(2));
+        s.toggle_pin(Item::History(0), t(3));
+        let saves = store.saves();
+
+        let undone = s.undo_delete(t(4)).unwrap();
+
+        assert_eq!(undone.now, Some(Item::Pinned(0)));
+        assert_eq!(pinned(&s), ["a"]);
+        assert!(s.history().is_empty());
+        assert_eq!(store.saves(), saves);
+    }
+
+    #[test]
+    fn image_rows_can_be_deleted_and_undone() {
+        use crate::ImageFormat;
+        use crate::image::sample::solid_image;
+
+        let (mut s, _) = open(history(&[(0, "a")]));
+        let image = solid_image(8, 8, [1, 2, 3], ImageFormat::Png);
+        s.history.push_image(image.clone(), t(1));
+        s.history.push("b", t(2));
+        // 新しい順に b, 画像, a
+
+        s.delete(Item::History(1), t(10)).unwrap();
+        assert_eq!(texts(&s), ["b", "a"]);
+
+        assert_eq!(s.undo_delete(t(11)).unwrap().now, Some(Item::History(1)));
+        assert_eq!(texts(&s), ["b", "<画像>", "a"]);
+        assert_eq!(s.history().entries()[1].content.image(), Some(&image));
     }
 }

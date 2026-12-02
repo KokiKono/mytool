@@ -1,5 +1,6 @@
 //! クリップボード履歴の画面。履歴とピン留めの規則・保存と、画像の縮小は `clipboard_history` にあり、
-//! ここは見た目と操作と、縮小画像を裏で作って覚えておくことだけを持つ。
+//! ここは見た目と操作と、縮小画像を裏で作って覚えておくことだけを持つ。行を消す・戻す規則（戻せる時間など）も
+//! `clipboard_history::Shelf` にあり、ここは消した直後の案内を出して、時間が来たら消すだけ。
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -8,7 +9,7 @@ use std::time::{Duration, SystemTime};
 
 use clipboard_history::{
     Clip, Content, History, Item, Listing, MemoryPinStore, NEWLINE_MARK, Observed, PREVIEW_CHARS,
-    Pasteboard, PinStore, Shelf, relative_time,
+    Pasteboard, PinStore, Shelf, UNDO_WINDOW, relative_time,
 };
 use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
@@ -20,17 +21,23 @@ use gpui::{
 use crate::screens::ScreenEvent;
 use crate::text_area::{self, TextArea};
 
-actions!(clipboard_history, [Dismiss, TogglePin]);
+actions!(
+    clipboard_history,
+    [Dismiss, TogglePin, DeleteRow, UndoDelete]
+);
 
 const CONTEXT: &str = "ClipboardHistory";
 
-/// Esc で画面を隠し、⌘P で選んでいる行をピン留めする（もう一度で外す）。入力欄（TextArea）のキーは
+/// Esc で画面を隠し、⌘P で選んでいる行をピン留めする（もう一度で外す）。⌘⌫ で選んでいる行を消し、
+/// 消した直後なら ⌘Z で戻す。入力欄（TextArea）のキーは
 /// `text_area::bind_keys` で別に割り当てる。ここで割り当て直すと、後から足したほうが勝つ gpui の決まりで、
 /// ランチャーが上書きした ↑↓ を戻してしまうため
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("escape", Dismiss, Some(CONTEXT)),
         KeyBinding::new("cmd-p", TogglePin, Some(CONTEXT)),
+        KeyBinding::new("cmd-backspace", DeleteRow, Some(CONTEXT)),
+        KeyBinding::new("cmd-z", UndoDelete, Some(CONTEXT)),
     ]);
 }
 
@@ -56,6 +63,18 @@ const THUMB_PIXELS: u32 = 128;
 /// 画像の行で ⌘P を押したときの知らせ。
 pub const IMAGE_PIN_HINT: &str =
     "画像はピン留めできません。画像は保存せず、アプリを終了すると履歴から消えるためです。";
+
+/// 行を消した直後に、画面の下に出す案内。中身は出さない（消したいパスワードをもう一度見せないため）
+pub const DELETED_NOTICE: &str = "消しました  ⌘Z で戻す";
+
+/// 画面の下に出すキーの説明。幅が足りなければ、1 つずつ折り返して次の行へ送る
+pub const KEY_HELP: &[&str] = &[
+    "↑↓ で選ぶ",
+    "Enter で戻して閉じる",
+    "⌘P でピン留め・外す",
+    "⌘⌫ で消す",
+    "Esc で閉じる",
+];
 
 /// 画像の縮小画像の、作り終えたかどうか。
 #[derive(Clone)]
@@ -97,6 +116,8 @@ pub struct ClipboardScreen {
     thumbnails: HashMap<u64, Thumbnail>,
     /// ピン留めを読めなかった・保存できなかったときの知らせ。次に保存できたら消す
     pin_error: Option<String>,
+    /// 消した行を戻せる時間が過ぎたら案内を消す。次の行を消すと置き換わる（前の分は捨てる）
+    _undo_timer: Option<Task<()>>,
     list: ScrollHandle,
     focus_handle: FocusHandle,
     _poll: Option<Task<()>>,
@@ -164,6 +185,7 @@ impl ClipboardScreen {
                     format!("ピン留めを読めませんでした（{e}）")
                 }
             }),
+            _undo_timer: None,
             list: ScrollHandle::new(),
             focus_handle: cx.focus_handle(),
             _poll: None,
@@ -196,6 +218,11 @@ impl ClipboardScreen {
 
     pub fn hint(&self) -> Option<&str> {
         self.hint
+    }
+
+    /// 消した直後の案内（「消しました ⌘Z で戻す」）を出しているか。消した行を戻せる間だけ出す
+    pub fn showing_deleted_notice(&self) -> bool {
+        self.shelf.can_undo_delete((self.now)())
     }
 
     /// 縮小画像を作り終えた画像の hash（テスト用）
@@ -265,6 +292,9 @@ impl ClipboardScreen {
     pub fn reset(&mut self, cx: &mut Context<Self>) {
         self.restored = None;
         self.hint = None;
+        // 隠している間に戻せる時間が過ぎることが多い。出し直したら前の画面で消した行は戻さない
+        self.shelf.forget_deleted();
+        self._undo_timer = None;
         self.search
             .update(cx, |search, cx| search.set_text(String::new(), cx));
         self.query.clear();
@@ -288,6 +318,8 @@ impl ClipboardScreen {
 
     /// クリップボードを 1 回見る。相対時刻（「3 分前」）を進めるため、変化が無くても描き直す。
     pub fn poll(&mut self, cx: &mut Context<Self>) {
+        // 消してから戻せる時間が過ぎていたら、消した中身を手放す（案内のタイマーが少し早く来たときの取りこぼしも拾う）
+        self.shelf.expire_deleted((self.now)());
         if self.shelf.observe(&*self.clipboard, (self.now)()) == Observed::Added {
             self.refresh_matches();
             self.refresh_thumbnails(cx);
@@ -411,6 +443,62 @@ impl ClipboardScreen {
         cx.notify();
     }
 
+    /// 選んでいる行を消す。消したあとは同じ高さの行（消した行の次の行。最後の行なら 1 つ上）を選ぶ。
+    /// 検索で絞っていれば、絞り込みはそのまま。消した直後は画面の下に案内を出し、⌘Z で戻せる
+    pub fn delete_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.matches.get(self.selected) else {
+            return;
+        };
+        let now = (self.now)();
+        let Some(changed) = self.shelf.delete(item, now) else {
+            return;
+        };
+        if let Some(saved) = changed.saved {
+            self.pin_error = saved.err().map(|e| {
+                format!("ピン留めを保存できませんでした。アプリを終了すると元に戻ります（{e}）")
+            });
+        }
+        self.restored = None;
+        self.hint = None;
+        self.refresh_matches();
+        self.refresh_thumbnails(cx);
+        self.select(self.selected.min(self.matches.len().saturating_sub(1)));
+        self._undo_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(UNDO_WINDOW).await;
+            this.update(cx, |this, cx| {
+                if this.shelf.expire_deleted((this.now)()) {
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// 直前に消した行を元の位置に戻し、その行を選ぶ。戻せる時間が過ぎていたら何もしない。
+    /// 戻した行が今の検索に合わなければ、選んでいる行はそのまま
+    pub fn undo_delete(&mut self, cx: &mut Context<Self>) {
+        let Some(changed) = self.shelf.undo_delete((self.now)()) else {
+            return;
+        };
+        if let Some(saved) = changed.saved {
+            self.pin_error = saved.err().map(|e| {
+                format!("ピン留めを保存できませんでした。アプリを終了すると元に戻ります（{e}）")
+            });
+        }
+        self._undo_timer = None;
+        self.hint = None;
+        self.refresh_matches();
+        self.refresh_thumbnails(cx);
+        let row = changed
+            .now
+            .and_then(|item| self.matches.row_of(item))
+            .unwrap_or(self.selected)
+            .min(self.matches.len().saturating_sub(1));
+        self.select(row);
+        cx.notify();
+    }
+
     fn click_row(&mut self, i: usize, cx: &mut Context<Self>) {
         self.selected = i;
         self.restore_selected(cx);
@@ -423,6 +511,14 @@ impl ClipboardScreen {
 
     fn on_toggle_pin(&mut self, _: &TogglePin, _: &mut Window, cx: &mut Context<Self>) {
         self.toggle_pin_selected(cx);
+    }
+
+    fn on_delete_row(&mut self, _: &DeleteRow, _: &mut Window, cx: &mut Context<Self>) {
+        self.delete_selected(cx);
+    }
+
+    fn on_undo_delete(&mut self, _: &UndoDelete, _: &mut Window, cx: &mut Context<Self>) {
+        self.undo_delete(cx);
     }
 
     fn on_up(&mut self, _: &text_area::Up, _: &mut Window, cx: &mut Context<Self>) {
@@ -738,6 +834,8 @@ impl Render for ClipboardScreen {
             .on_action(cx.listener(Self::on_down))
             .on_action(cx.listener(Self::on_enter))
             .on_action(cx.listener(Self::on_toggle_pin))
+            .on_action(cx.listener(Self::on_delete_row))
+            .on_action(cx.listener(Self::on_undo_delete))
             .child(
                 div()
                     .flex()
@@ -792,13 +890,30 @@ impl Render for ClipboardScreen {
                     format!("クリップボードに戻した: {}", content.preview(60)),
                 )
             }))
+            .children(
+                self.showing_deleted_notice().then(|| {
+                    Self::render_notice("deleted", 0x8a7a4c, 0x332d1f, DELETED_NOTICE.into())
+                }),
+            )
             .child(
                 div()
+                    .id("key-help")
+                    .debug_selector(|| "key-help".into())
                     .px_4()
                     .py_2()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap_x_3()
                     .text_xs()
                     .text_color(rgb(0x8a8a8a))
-                    .child("↑↓ で選ぶ / Enter で戻して閉じる / ⌘P でピン留め・外す / Esc で閉じる"),
+                    .children(KEY_HELP.iter().enumerate().map(|(i, text)| {
+                        div()
+                            .id(("key-help", i))
+                            .debug_selector(move || format!("key-help-{i}"))
+                            .flex_none()
+                            .child(*text)
+                    })),
             )
     }
 }

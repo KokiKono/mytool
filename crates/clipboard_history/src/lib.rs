@@ -27,7 +27,7 @@ pub use pasteboard::{
     CONCEALED_TYPES, ChangeCount, FakePasteboard, Pasteboard, TEXT_TYPE, is_concealed,
 };
 pub use pins::{FilePinStore, MemoryPinStore, Pin, PinStore};
-pub use shelf::{Clip, Item, Listing, Shelf, Toggled};
+pub use shelf::{Changed, Clip, Item, Listing, Shelf, Toggled, UNDO_WINDOW};
 
 /// 何も指定しないときに覚えておく件数。
 pub const DEFAULT_LIMIT: usize = 100;
@@ -340,6 +340,41 @@ impl History {
         );
         self.entries.truncate(self.limit);
         Some(i)
+    }
+
+    /// [`History::remove`] で取り除いた `entry` を、`index` 番目（取り除く前の位置）へ戻し、戻した位置を返す。
+    ///
+    /// - 取り除いたあとに新しいコピーが入っていても、新しい順が崩れないよう、コピーした時刻の合う範囲の中で
+    ///   `index` に一番近い位置へ入れる（新しいコピーが 1 件入っていれば、1 つ下へずれる）
+    /// - 同じ中身をもうコピーし直していれば、重ねずにその位置を返す
+    /// - 上限からあふれて入らなければ `None`（画像の合計の上限で押し出されたときも `None`）
+    pub fn put_back(&mut self, entry: Entry, index: usize) -> Option<usize> {
+        if let Some(i) = self
+            .entries
+            .iter()
+            .position(|e| e.content.same(&entry.content))
+        {
+            return Some(i);
+        }
+        let len = self.entries.len();
+        let newer = |e: &Entry| e.copied_at > entry.copied_at;
+        let same_time_or_newer = |e: &Entry| e.copied_at >= entry.copied_at;
+        let lo = self.entries.iter().take_while(|e| newer(e)).count();
+        let hi = self
+            .entries
+            .iter()
+            .position(|e| !same_time_or_newer(e))
+            .unwrap_or(len)
+            .max(lo);
+        let i = index.clamp(lo, hi);
+        if i >= self.limit {
+            return None;
+        }
+        let content = entry.content.clone();
+        self.entries.insert(i, entry);
+        self.entries.truncate(self.limit);
+        self.drop_old_images();
+        self.entries.iter().position(|e| e.content.same(&content))
     }
 
     /// `query` に合う履歴の位置を、新しい順に返す。文字列は `query` を含むもの（大文字と小文字は区別しない）、
@@ -762,6 +797,92 @@ mod tests {
         assert_eq!(h.remove_text("a"), None);
         assert_eq!(h.remove(5), None);
         assert_eq!(texts(&h), ["b"]);
+    }
+
+    #[test]
+    fn put_back_returns_a_removed_entry_to_where_it_was() {
+        let mut h = history_of(&[(0, "a"), (1, "b"), (2, "c")]);
+        // 新しい順に c, b, a。真ん中の b を消して戻す
+        let entry = h.remove(1).unwrap();
+        assert_eq!(texts(&h), ["c", "a"]);
+
+        assert_eq!(h.put_back(entry, 1), Some(1));
+        assert_eq!(texts(&h), ["c", "b", "a"]);
+        // コピーした時刻も消す前のまま
+        assert_eq!(h.entries()[1].copied_at, t(1));
+    }
+
+    #[test]
+    fn put_back_after_a_new_copy_keeps_the_newest_first_order() {
+        let mut h = history_of(&[(0, "a"), (1, "b"), (2, "c")]);
+        let entry = h.remove(0).unwrap(); // c（2 秒）
+        h.push("d", t(3));
+        // 新しい順に d, b, a。消す前の位置（0 番目）は d の上だが、d より古いので d の下に戻る
+        assert_eq!(h.put_back(entry, 0), Some(1));
+        assert_eq!(texts(&h), ["d", "c", "b", "a"]);
+    }
+
+    #[test]
+    fn put_back_among_entries_copied_at_the_same_time_uses_the_old_index() {
+        let mut h = history_of(&[(5, "a"), (5, "b"), (5, "c")]);
+        let entry = h.remove(1).unwrap();
+        assert_eq!(h.put_back(entry, 1), Some(1));
+        assert_eq!(texts(&h), ["c", "b", "a"]);
+    }
+
+    #[test]
+    fn put_back_does_not_duplicate_a_text_copied_again() {
+        let mut h = history_of(&[(0, "a"), (1, "b")]);
+        let entry = h.remove(1).unwrap(); // a
+        h.push("a", t(5));
+
+        assert_eq!(h.put_back(entry, 1), Some(0));
+        assert_eq!(texts(&h), ["a", "b"]);
+        assert_eq!(h.entries()[0].copied_at, t(5));
+    }
+
+    #[test]
+    fn put_back_into_a_full_history_drops_the_oldest_or_itself() {
+        let mut h = History::with_limit(3);
+        h.push("a", t(0));
+        h.push("b", t(1));
+        h.push("c", t(2));
+        let b = h.remove(1).unwrap();
+        h.push("d", t(3));
+        // 上限 3 件が埋まっている。b は d と c の間に戻り、一番古い a が押し出される
+        assert_eq!(h.put_back(b, 1), Some(2));
+        assert_eq!(texts(&h), ["d", "c", "b"]);
+
+        // 一番古い行を消してから新しいコピーで埋まると、戻す位置が上限の外になるので戻らない
+        let b = h.remove(2).unwrap();
+        h.push("e", t(4));
+        assert_eq!(h.put_back(b, 2), None);
+        assert_eq!(texts(&h), ["e", "d", "c"]);
+    }
+
+    #[test]
+    fn put_back_works_for_images_too() {
+        let mut h = History::default();
+        h.push("a", t(0));
+        h.push_image(solid_image(4, 4, RED, ImageFormat::Png), t(1));
+        h.push("b", t(2));
+        let image = h.remove(1).unwrap();
+        assert_eq!(texts(&h), ["b", "a"]);
+
+        assert_eq!(h.put_back(image, 1), Some(1));
+        assert_eq!(
+            h.entries()[1].content.image(),
+            Some(&solid_image(4, 4, RED, ImageFormat::Png))
+        );
+    }
+
+    /// 古い順にコピーした履歴。`(コピーした時刻の秒, 文字列)`
+    fn history_of(copies: &[(u64, &str)]) -> History {
+        let mut h = History::default();
+        for (at, text) in copies {
+            h.push(text, t(*at));
+        }
+        h
     }
 
     #[test]
