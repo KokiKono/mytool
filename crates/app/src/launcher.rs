@@ -435,58 +435,93 @@ impl LauncherView {
         width
     }
 
-    /// 計算式の答えか、答えを出せない理由の行。アプリの候補より上に置く
-    fn render_calc(&self, row: &CalcRow, cx: &mut Context<Self>) -> AnyElement {
-        let selected = self.state.selected_index() == Some(0);
-        let (text, hint, color) = match row {
-            CalcRow::Answer(answer) => (
-                format!("= {}", answer.shown),
-                "Enter でコピー",
-                rgb(0xffffff),
-            ),
-            CalcRow::Problem(problem) => (problem.to_string(), "計算できない式", rgb(0xf2b8a0)),
+    /// 答えの行に出す文字と、右端に添える説明。長い知らせが行に収まらないときは、末尾を「…」にして切る（理由は `row_text` と同じ）
+    pub fn calc_line(&self, window: &Window) -> Option<(String, &'static str)> {
+        use row_metrics::*;
+        let (mut text, hint) = match self.state.calc()? {
+            CalcRow::Answer(answer) => (format!("= {}", answer.shown), "Enter でコピー"),
+            CalcRow::Problem(problem) => (problem.to_string(), "計算できない式"),
         };
-        div()
-            .id("calc")
-            .debug_selector(|| "calc".into())
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_3()
-            .px_3()
-            .py_1p5()
-            .rounded_md()
-            .cursor_pointer()
-            .when(selected, |row| row.bg(rgb(0x2f4f86)))
-            .when(!selected, |row| row.hover(|s| s.bg(rgb(0x2a2a2a))))
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.state.select(0);
-                this.confirm_selected(cx);
-            }))
-            .child(
-                div()
-                    .debug_selector(|| "calc-text".into())
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_color(color)
-                    .font_weight(FontWeight::BOLD)
-                    .child(text),
+        let name_size = px(NAME_SIZE);
+        let small = window.rem_size() * SMALL_REM;
+        let available = f32::from(window.viewport_size().width)
+            - 2. * (LIST_PADDING + ROW_PADDING)
+            - FOLDER_GAP
+            - text_width(window, hint, &[], small)
+            - SLACK;
+        // 答えの行の文字は全部太字なので、太字で測る
+        let ellipsis = text_width(
+            window,
+            ELLIPSIS,
+            std::slice::from_ref(&(0..ELLIPSIS.len())),
+            name_size,
+        );
+        let cut = fit::cut_point(&text, available, ellipsis, |end| {
+            text_width(
+                window,
+                &text[..end],
+                std::slice::from_ref(&(0..end)),
+                name_size,
             )
-            .child(
-                div()
-                    .flex_none()
-                    .whitespace_nowrap()
-                    .text_xs()
-                    .text_color(if selected {
-                        rgb(0xc5d4ee)
-                    } else {
-                        rgb(0x8a8a8a)
-                    })
-                    .child(hint),
-            )
-            .into_any_element()
+        });
+        if let Some(cut) = cut {
+            text.truncate(cut);
+            text.push_str(ELLIPSIS);
+        }
+        Some((text, hint))
+    }
+
+    /// 計算式の答えか、答えを出せない理由の行。アプリの候補より上に置く
+    fn render_calc(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (text, hint) = self.calc_line(window)?;
+        let selected = self.state.selected_index() == Some(0);
+        let color = match self.state.calc()? {
+            CalcRow::Answer(_) => rgb(0xffffff),
+            CalcRow::Problem(_) => rgb(0xf2b8a0),
+        };
+        Some(
+            div()
+                .id("calc")
+                .debug_selector(|| "calc".into())
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .px_3()
+                .py_1p5()
+                .rounded_md()
+                .cursor_pointer()
+                .when(selected, |row| row.bg(rgb(0x2f4f86)))
+                .when(!selected, |row| row.hover(|s| s.bg(rgb(0x2a2a2a))))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.state.select(0);
+                    this.confirm_selected(cx);
+                }))
+                .child(
+                    div()
+                        .debug_selector(|| "calc-text".into())
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_color(color)
+                        .font_weight(FontWeight::BOLD)
+                        .child(text),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .text_color(if selected {
+                            rgb(0xc5d4ee)
+                        } else {
+                            rgb(0x8a8a8a)
+                        })
+                        .child(hint),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_hit(&self, index: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -584,16 +619,34 @@ impl LauncherView {
             .into_any_element()
     }
 
-    fn render_empty(&self) -> AnyElement {
-        let text: SharedString = if self.state.apps().is_empty() {
-            "アプリが見つかりませんでした".into()
-        } else {
-            format!(
-                "「{}」に一致するアプリはありません",
-                self.state.query().trim()
+    /// 候補が 1 つも無いときに出す文と、その下に添えるヒント
+    pub fn empty_text(&self) -> (SharedString, &'static str) {
+        // 打ちかけの計算式（`(1200+34`）には、アプリが無いことではなく、続きを打てば答えが出ることを伝える
+        let expression = launcher::calc::looks_like_expression(self.state.query());
+        if expression {
+            (
+                "計算式の続きを打つと、ここに答えが出ます".into(),
+                "「=」で始めると、式の読めない所を出します",
             )
-            .into()
-        };
+        } else if self.state.apps().is_empty() {
+            (
+                "アプリが見つかりませんでした".into(),
+                "表示名・ファイル名の一部や、単語の頭文字（例: vsc）でも探せます",
+            )
+        } else {
+            (
+                format!(
+                    "「{}」に一致するアプリはありません",
+                    self.state.query().trim()
+                )
+                .into(),
+                "表示名・ファイル名の一部や、単語の頭文字（例: vsc）でも探せます",
+            )
+        }
+    }
+
+    fn render_empty(&self) -> AnyElement {
+        let (text, hint) = self.empty_text();
         div()
             .id("no-hits")
             .debug_selector(|| "no-hits".into())
@@ -603,12 +656,7 @@ impl LauncherView {
             .gap_1()
             .pt_8()
             .child(div().text_color(rgb(0xb0b0b0)).child(text))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(0x7a7a7a))
-                    .child("表示名・ファイル名の一部や、単語の頭文字（例: vsc）でも探せます"),
-            )
+            .child(div().text_xs().text_color(rgb(0x7a7a7a)).child(hint))
             .into_any_element()
     }
 
@@ -641,11 +689,7 @@ impl LauncherView {
 impl Render for LauncherView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.state.hits().len();
-        let calc = self
-            .state
-            .calc()
-            .cloned()
-            .map(|row| self.render_calc(&row, cx));
+        let calc = self.render_calc(window, cx);
         // 答えの出ない行では Enter が何もしないので、Enter の説明を出さない
         let keys = match self.state.selected_row() {
             Some(Selected::Calc(CalcRow::Answer(_))) => "↑↓ で選ぶ / Enter でコピー / Esc で閉じる",

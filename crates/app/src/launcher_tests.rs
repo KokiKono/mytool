@@ -407,6 +407,13 @@ fn demo_scenarios_reach_their_screens(cx: &mut TestAppContext) {
         ("equals", "=2/3", 0, None),
         ("equals-error", "=12**3", 0, None),
         ("divide-zero", "100/(5-5)", 0, None),
+        (
+            "equals-long",
+            "=1.2.3.4.5.6.7.8.9.10.11.12.13.14.15.16.17.18.19.20",
+            0,
+            None,
+        ),
+        ("calc-typing", "(1200+34", 0, None),
         ("copy", "(1200+34.5)*3", 0, None),
     ] {
         let opener = Rc::new(FakeOpener::default());
@@ -416,7 +423,7 @@ fn demo_scenarios_reach_their_screens(cx: &mut TestAppContext) {
             open_with_store(cx, opener.clone(), Rc::new(MemoryUsageStore::new(usage)));
         view.update_in(vcx, |v, window, cx| v.run_script(steps, window, cx));
         vcx.executor()
-            .advance_clock(std::time::Duration::from_secs(10));
+            .advance_clock(std::time::Duration::from_secs(20));
         vcx.run_until_parked();
 
         assert_eq!(input_text(&view, vcx), query, "{name}");
@@ -726,4 +733,45 @@ fn app_names_and_half_typed_expressions_show_no_answer_row(cx: &mut TestAppConte
     cx.simulate_input("mail");
     assert_eq!(calc_text(&view, cx), None);
     assert_eq!(selected(&view, cx).as_deref(), Some("メール"));
+}
+
+#[gpui::test]
+fn a_half_typed_expression_says_the_answer_will_come(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, Rc::default());
+
+    cx.simulate_input("(1200+34");
+
+    // 打ちかけの式には答えの行を出さず、アプリが無いことの代わりに、続きを打てば答えが出ることを伝える
+    assert_eq!(calc_text(&view, cx), None);
+    assert!(shows(cx, "no-hits"));
+    let (text, _) = view.read_with(cx, |v, _| v.empty_text());
+    assert_eq!(text.as_ref(), "計算式の続きを打つと、ここに答えが出ます");
+
+    // アプリの名前で見つからないときは、今までどおり
+    cx.simulate_input("xyz");
+    let (text, _) = view.read_with(cx, |v, _| v.empty_text());
+    assert_eq!(text.as_ref(), "「(1200+34xyz」に一致するアプリはありません");
+}
+
+#[gpui::test]
+fn long_problems_are_cut_with_an_ellipsis_to_fit_the_row(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, Rc::default());
+    cx.simulate_resize(gpui::size(gpui::px(640.), gpui::px(440.)));
+
+    // 「=」の後の長い読めない数。知らせ全体は 640px の行に収まらない
+    cx.simulate_input("=1.2.3.4.5.6.7.8.9.10.11.12.13.14.15.16.17.18.19.20");
+    let (line, _) = view
+        .update_in(cx, |v, window, _| v.calc_line(window))
+        .unwrap();
+    assert!(line.starts_with("2 文字目からの「1.2.3"), "{line}");
+    assert!(line.ends_with('…'), "{line}");
+
+    // 短い答えは切らない
+    cx.simulate_input("+");
+    cx.simulate_keystrokes("cmd-a backspace");
+    cx.simulate_input("=1+2");
+    let (line, _) = view
+        .update_in(cx, |v, window, _| v.calc_line(window))
+        .unwrap();
+    assert_eq!(line, "= 3");
 }

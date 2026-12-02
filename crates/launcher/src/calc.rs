@@ -126,7 +126,7 @@ pub fn row_for_query(query: &str) -> (Option<CalcRow>, bool) {
 
 /// 計算に使える文字だけでできていて、数字と、演算子か括弧を 1 つ以上含む。
 /// 数字だけ（`2024`）は式として扱わない。アプリの名前に数字が入ることがあり、答えの行が毎回出ると邪魔になるため
-fn looks_like_expression(query: &str) -> bool {
+pub fn looks_like_expression(query: &str) -> bool {
     let chars: Vec<char> = query.chars().map(normalize).collect();
     let usable = chars.iter().all(|c| {
         c.is_ascii_digit() || matches!(c, '+' | '-' | '*' | '/' | '(' | ')' | '.' | ',' | ' ')
