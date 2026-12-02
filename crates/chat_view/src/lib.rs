@@ -107,9 +107,18 @@ fn split_marker(rest: &str) -> Option<(String, &str)> {
         return None;
     }
     let (number, after) = rest.split_at(digits);
-    for (sep, shown) in [(". ", "."), (") ", ")"), ("．", "."), ("）", ")")] {
+    for (sep, shown) in [(". ", "."), (") ", ")")] {
         if let Some(body) = after.strip_prefix(sep) {
             return Some((format!("{number}{shown}"), non_empty(body)?));
+        }
+    }
+    // 全角の「．」「）」は、日本語では後ろに空白を置かずに書くので空白を求めない。
+    // ただし「1．5 倍」のように数字が続くものは小数などの文とみなす
+    for (sep, shown) in [('．', "."), ('）', ")")] {
+        if let Some(body) = after.strip_prefix(sep) {
+            let body = non_empty(body)?;
+            return (!body.starts_with(|c: char| c.is_ascii_digit()))
+                .then(|| (format!("{number}{shown}"), body));
         }
     }
     None
@@ -437,7 +446,8 @@ mod tests {
 
     #[test]
     fn other_list_marks_hang_like_numbered_and_dash_items() {
-        let reply = "1) 半角の括弧\n2．全角の点\n3） 全角の括弧\n\n・中黒\n* 星\n• 点";
+        // 全角の「．」「）」は後ろに空白が無くても、半角の「1) 」は空白があるときだけ項目にする
+        let reply = "1) 半角の括弧\n2．全角の点\n3）全角の括弧\n\n・中黒\n* 星\n• 点";
         assert_eq!(
             lines(reply),
             [
@@ -454,7 +464,7 @@ mod tests {
 
     #[test]
     fn marks_without_a_body_or_that_are_part_of_a_sentence_stay_as_text() {
-        let reply = "・・・\n1．\n- \n1)を見る\n2026) 年\n•点";
+        let reply = "・・・\n1．\n- \n1)を見る\n2026) 年\n•点\n1．5 倍にする\n2）3 の順";
         assert_eq!(
             lines(reply),
             [
@@ -464,6 +474,8 @@ mod tests {
                 text("1)を見る"),
                 text("2026) 年"),
                 text("•点"),
+                text("1．5 倍にする"),
+                text("2）3 の順"),
             ]
         );
     }
