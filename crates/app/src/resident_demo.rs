@@ -585,7 +585,9 @@ impl Render for ResidentDemo {
             .flex_col()
             .bg(rgb(0x1e1e1e))
             .text_color(rgb(0xe6e6e6))
-            .font_family("Menlo")
+            // 再現したメニューバーと窓の題名は、本物の macOS と同じシステムのフォントにする。
+            // 等幅の Menlo だと ⌥⌘O の O が 0 に、⌃ が ^ に見える。載せる画面は自分のフォントを指定している
+            .font_family(".SystemUIFont")
             .text_size(px(13.))
             .line_height(px(19.))
             .child(self.render_menu_bar())

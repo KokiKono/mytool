@@ -130,6 +130,51 @@ fn bringing_a_screen_forward_from_another_app_returns_there_when_hidden() {
 }
 
 #[test]
+fn clicking_a_screen_back_from_another_app_returns_there_when_done() {
+    // 要望入力画面から履歴を出し、テキストエディタへ移り、履歴のウィンドウをクリックして前へ戻して Enter で戻した
+    let (actions, r) = run(&[
+        Event::Toggle(Compose),
+        Event::Toggle(Clipboard),
+        Event::Activated(Clipboard, false),
+        Event::Activated(Clipboard, true),
+        Event::Done(Clipboard),
+    ]);
+    assert_eq!(
+        actions[4],
+        hide(Clipboard, Focus::OtherApp),
+        "テキストエディタへ戻して、すぐ ⌘V で貼れるようにする"
+    );
+    assert_eq!(views(&r), [BEHIND, HIDDEN, HIDDEN]);
+}
+
+#[test]
+fn clicking_a_screen_from_another_mytool_screen_returns_to_that_screen() {
+    // 履歴を出した後に要望入力画面をクリックし、要望入力画面を隠した
+    let (actions, r) = run(&[
+        Event::Toggle(Compose),
+        Event::Toggle(Clipboard),
+        Event::Activated(Compose, true),
+        Event::Activated(Clipboard, false),
+        Event::Toggle(Compose),
+    ]);
+    assert_eq!(actions[4], hide(Compose, Focus::Screen(Clipboard)));
+    assert_eq!(views(&r), [HIDDEN, ACTIVE, HIDDEN]);
+}
+
+#[test]
+fn activation_that_follows_show_keeps_where_it_came_from() {
+    // 出したウィンドウが前面になった知らせは、出した後に届く。戻る先を消さない
+    let (actions, _) = run(&[
+        Event::Toggle(Compose),
+        Event::Toggle(Clipboard),
+        Event::Activated(Compose, false),
+        Event::Activated(Clipboard, true),
+        Event::Done(Clipboard),
+    ]);
+    assert_eq!(actions[4], hide(Clipboard, Focus::Screen(Compose)));
+}
+
+#[test]
 fn shortcut_of_a_screen_behind_another_mytool_screen_brings_it_forward() {
     let (actions, r) = run(&[
         Event::Toggle(Compose),

@@ -171,9 +171,21 @@ impl Resident {
             },
             Event::Activated(screen, active) => {
                 // 隠した後にウィンドウが前面から外れた知らせが遅れて届いても、隠したままにする
-                if self.visibility(screen) != Hidden {
-                    self.set(screen, Shown { active });
+                if self.visibility(screen) == Hidden {
+                    return Action::Nothing;
                 }
+                // 後ろにあった画面をクリックして前に戻したときは、戻る先をクリックする前にいた場所にする。
+                // 他のアプリからクリックしたなら他のアプリ（mytool の外）、別の画面からなら、その画面
+                if active && self.visibility(screen) != (Shown { active: true }) {
+                    let from = self.active().filter(|s| *s != screen);
+                    for s in Screen::ALL {
+                        if s != screen && self.visibility(s) != Hidden {
+                            self.set(s, Shown { active: false });
+                        }
+                    }
+                    self.slots[screen.index()].came_from = from;
+                }
+                self.set(screen, Shown { active });
                 Action::Nothing
             }
         }
