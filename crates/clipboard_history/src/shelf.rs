@@ -4,13 +4,14 @@
 //! - ピン留めは履歴の上限（[`crate::DEFAULT_LIMIT`]）に数えないので、履歴が流れても消えない
 //! - ピン留めを外した文字列は、最後にコピーした時刻の位置で履歴に戻す（古すぎて上限からあふれるなら戻らない）
 //! - ピン留めを変えるたびに [`PinStore`] へ保存する。保存に失敗しても画面の上のピン留めはそのまま使える
+//! - 画像はピン留めできない（ピン留めは保存するが、画像は終了後に残さない決まりのため）
 
 use std::io;
 use std::rc::Rc;
 use std::time::SystemTime;
 
 use crate::pins::{Pin, PinStore};
-use crate::{History, Observed, Pasteboard};
+use crate::{ClipImage, Content, History, Observed, Pasteboard};
 
 /// 一覧の 1 行が指すもの。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +58,32 @@ impl Listing {
                 .iter()
                 .position(|&h| h == i)
                 .map(|r| r + self.pinned.len()),
+        }
+    }
+}
+
+/// 一覧の 1 行の中身。ピン留めは文字列だけ、履歴は文字列か画像。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Clip<'a> {
+    Text(&'a str),
+    Image(&'a ClipImage),
+}
+
+impl Clip<'_> {
+    /// 一覧の 1 行に出す形（[`Content::preview`] と同じ）
+    pub fn preview(self, max_chars: usize) -> String {
+        match self {
+            Self::Text(text) => crate::preview(text, max_chars),
+            Self::Image(image) => format!("{} {}", crate::IMAGE_WORD, image.size_label()),
+        }
+    }
+}
+
+impl<'a> From<&'a Content> for Clip<'a> {
+    fn from(content: &'a Content) -> Self {
+        match content {
+            Content::Text(text) => Self::Text(text),
+            Content::Image(image) => Self::Image(image),
         }
     }
 }
@@ -114,15 +141,23 @@ impl Shelf {
         self.pins.iter().any(|p| p.text == text)
     }
 
-    /// `item` の文字列と、最後にコピーした時刻。
-    pub fn get(&self, item: Item) -> Option<(&str, SystemTime)> {
+    /// `item` の中身と、最後にコピーした時刻。
+    pub fn get(&self, item: Item) -> Option<(Clip<'_>, SystemTime)> {
         match item {
-            Item::Pinned(i) => self.pins.get(i).map(|p| (p.text.as_str(), p.copied_at)),
+            Item::Pinned(i) => self.pins.get(i).map(|p| (Clip::Text(&p.text), p.copied_at)),
             Item::History(i) => self
                 .history
                 .entries()
                 .get(i)
-                .map(|e| (e.text.as_str(), e.copied_at)),
+                .map(|e| ((&e.content).into(), e.copied_at)),
+        }
+    }
+
+    /// `item` をピン留めできるか（またはもう外せるか）。履歴の画像はピン留めできない
+    pub fn can_toggle_pin(&self, item: Item) -> bool {
+        match self.get(item) {
+            Some((Clip::Text(_), _)) => true,
+            Some((Clip::Image(_), _)) | None => false,
         }
     }
 
@@ -159,13 +194,19 @@ impl Shelf {
     }
 
     /// 履歴の行ならピン留めし（ピン留めの一番下に足す）、ピン留めの行ならピン留めを外して履歴へ戻す。
-    /// どちらも保存する。`item` が無ければ何もしない
+    /// どちらも保存する。`item` が無いか画像なら（[`Shelf::can_toggle_pin`]）何もしない
     pub fn toggle_pin(&mut self, item: Item, at: SystemTime) -> Option<Toggled> {
+        if !self.can_toggle_pin(item) {
+            return None;
+        }
         let now = match item {
             Item::History(i) => {
                 let entry = self.history.remove(i)?;
+                let Content::Text(text) = entry.content else {
+                    unreachable!("画像はピン留めしない（can_toggle_pin で除いた）");
+                };
                 self.pins.push(Pin {
-                    text: entry.text,
+                    text,
                     pinned_at: at,
                     copied_at: entry.copied_at,
                 });
@@ -187,14 +228,14 @@ impl Shelf {
         })
     }
 
-    /// `item` の文字列をクリップボードへ書き戻す。履歴の行は先頭へ移す（[`History::restore`]）。
-    /// ピン留めの行は並びを変えず、最後にコピーした時刻だけを進める。戻した文字列を返す
+    /// `item` の中身をクリップボードへ書き戻す。履歴の行は先頭へ移す（[`History::restore`]）。
+    /// ピン留めの行は並びを変えず、最後にコピーした時刻だけを進める。戻した中身を返す
     pub fn restore(
         &mut self,
         item: Item,
         board: &dyn Pasteboard,
         at: SystemTime,
-    ) -> Option<String> {
+    ) -> Option<Content> {
         match item {
             Item::History(i) => self.history.restore(i, board, at),
             Item::Pinned(i) => {
@@ -202,7 +243,7 @@ impl Shelf {
                 pin.copied_at = at;
                 board.write_text(&pin.text);
                 self.history.note_own_write(board);
-                Some(pin.text.clone())
+                Some(Content::Text(pin.text.clone()))
             }
         }
     }
@@ -244,7 +285,7 @@ mod tests {
         s.history()
             .entries()
             .iter()
-            .map(|e| e.text.as_str())
+            .map(|e| e.text().unwrap_or("<画像>"))
             .collect()
     }
 
@@ -368,8 +409,8 @@ mod tests {
         let saves = store.saves();
 
         assert_eq!(
-            s.restore(Item::Pinned(1), &board, t(5)).as_deref(),
-            Some("b")
+            s.restore(Item::Pinned(1), &board, t(5)),
+            Some(Content::Text("b".into()))
         );
 
         assert_eq!(board.content().as_deref(), Some("b"));
@@ -494,5 +535,42 @@ mod tests {
         assert_eq!(texts(&s), ["a"]);
         // そのままピン留めできて、保存もできる
         assert!(s.toggle_pin(Item::History(0), t(1)).unwrap().saved.is_ok());
+    }
+
+    #[test]
+    fn images_cannot_be_pinned_and_stay_in_the_history() {
+        use crate::ImageFormat;
+        use crate::image::sample::solid_image;
+
+        let (mut s, store) = open(history(&[(0, "a")]));
+        s.history
+            .push_image(solid_image(8, 8, [1, 2, 3], ImageFormat::Png), t(1));
+
+        assert!(!s.can_toggle_pin(Item::History(0)));
+        assert!(s.can_toggle_pin(Item::History(1)));
+        assert!(s.toggle_pin(Item::History(0), t(2)).is_none());
+
+        assert!(s.pins().is_empty());
+        assert_eq!(texts(&s), ["<画像>", "a"]);
+        assert_eq!(store.saves(), 0);
+        assert!(matches!(s.get(Item::History(0)), Some((Clip::Image(_), at)) if at == t(1)));
+    }
+
+    #[test]
+    fn search_finds_images_in_the_history_only_by_the_image_word() {
+        use crate::ImageFormat;
+        use crate::image::sample::solid_image;
+
+        let (mut s, _) = open(history(&[(0, "画像の貼り方メモ")]));
+        s.toggle_pin(Item::History(0), t(1));
+        s.history
+            .push_image(solid_image(8, 8, [1, 2, 3], ImageFormat::Png), t(2));
+        s.history.push("ふつうの文字列", t(3));
+
+        let listing = s.search("画像");
+        assert_eq!(listing.pinned, [0]);
+        assert_eq!(listing.history, [1]);
+        assert_eq!(s.search("ふつう").history, [0]);
+        assert_eq!(s.search("8×8").len(), 0);
     }
 }

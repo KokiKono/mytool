@@ -228,8 +228,11 @@ impl ResidentDemo {
         // 本物の配線（`resident::start`）と同じく、画面からの知らせをその画面の出来事にする
         cx.subscribe(&clipboard, |this, screen, event, cx| {
             let what = match (event, screen.read(cx).restored()) {
-                (ScreenEvent::Done, Some(text)) => {
-                    format!("「{}」で Enter を押してクリップボードに戻した", short(text))
+                (ScreenEvent::Done, Some(content)) => {
+                    format!(
+                        "「{}」で Enter を押してクリップボードに戻した",
+                        short(&content.preview(usize::MAX))
+                    )
                 }
                 _ => "Esc を押した".into(),
             };

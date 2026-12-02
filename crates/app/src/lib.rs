@@ -13,6 +13,8 @@ pub mod screens;
 pub mod text_area;
 
 #[cfg(test)]
+mod clipboard_image_tests;
+#[cfg(test)]
 mod clipboard_tests;
 #[cfg(test)]
 mod launcher_tests;

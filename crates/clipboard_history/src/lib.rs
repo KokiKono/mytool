@@ -1,33 +1,40 @@
 //! クリップボード履歴の規則。GPUI にもクリップボードの実物にも依存しない。
 //!
-//! - 新しくコピーした文字列は先頭に入る
-//! - 同じ文字列をもう一度コピーしたら、重ねずに先頭へ移す
-//! - 上限（既定 [`DEFAULT_LIMIT`] 件）を超えたら古いものから消す
+//! - 新しくコピーした文字列・画像（PNG か TIFF）は先頭に入る。文字列と画像が同時に載っていれば文字列として扱う
+//! - 同じ文字列・同じ画像（中身の hash で見分ける）をもう一度コピーしたら、重ねずに先頭へ移す
+//! - 上限（既定 [`DEFAULT_LIMIT`] 件）を超えたら古いものから消す。画像は件数とは別に、合計のバイト数が
+//!   [`DEFAULT_IMAGE_BYTES_LIMIT`] を超えたら古い画像から消す
 //! - 空の文字列と空白だけの文字列は入れない
 //! - 新しいコピーかどうかは、中身ではなくクリップボードの変更回数で見分ける（同じ文字列を続けてコピーしても時刻が今になる）
-//! - 「履歴に残さないで」の印（[`CONCEALED_TYPES`]）が付いたコピーは入れない。中身も読まない
-//! - 履歴は保存しない（アプリを終了すると消える）。保存するのはピン留め（[`pins`]）だけ
+//! - 「履歴に残さないで」の印（[`CONCEALED_TYPES`]）が付いたコピーは、文字列でも画像でも入れない。中身も読まない
+//! - 履歴は保存しない（アプリを終了すると消える）。保存するのはピン留め（[`pins`]）だけで、画像はピン留めできない
 //!
-//! ピン留めと履歴を合わせた一覧の規則は [`shelf`] にある。
+//! ピン留めと履歴を合わせた一覧の規則は [`shelf`] にある。画像 1 枚の扱いは [`image`] にある。
 
 use std::time::{Duration, SystemTime};
 
+pub mod image;
 #[cfg(target_os = "macos")]
 mod macos;
 mod pasteboard;
 pub mod pins;
 pub mod shelf;
 
+pub use image::{ClipImage, IMAGE_WORD, ImageFormat, PNG_TYPE, TIFF_TYPE};
 #[cfg(target_os = "macos")]
 pub use macos::SystemPasteboard;
 pub use pasteboard::{
     CONCEALED_TYPES, ChangeCount, FakePasteboard, Pasteboard, TEXT_TYPE, is_concealed,
 };
 pub use pins::{FilePinStore, MemoryPinStore, Pin, PinStore};
-pub use shelf::{Item, Listing, Shelf, Toggled};
+pub use shelf::{Clip, Item, Listing, Shelf, Toggled};
 
 /// 何も指定しないときに覚えておく件数。
 pub const DEFAULT_LIMIT: usize = 100;
+
+/// 何も指定しないときに、履歴の画像に使ってよいメモリの合計（200 MB）。数えるのはクリップボードから受け取った
+/// バイト列の長さ（[`ClipImage::byte_len`]）。
+pub const DEFAULT_IMAGE_BYTES_LIMIT: usize = 200 * 1024 * 1024;
 
 /// 一覧の 1 行に出す文字数の目安。これより長いものは「…」で切る。
 pub const PREVIEW_CHARS: usize = 120;
@@ -35,10 +42,71 @@ pub const PREVIEW_CHARS: usize = 120;
 /// 改行の代わりに一覧へ出す記号。
 pub const NEWLINE_MARK: char = '⏎';
 
+/// コピーした中身。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Content {
+    Text(String),
+    Image(ClipImage),
+}
+
+impl Content {
+    /// 文字列ならそれを返す
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) => Some(text),
+            Self::Image(_) => None,
+        }
+    }
+
+    /// 画像ならそれを返す
+    pub fn image(&self) -> Option<&ClipImage> {
+        match self {
+            Self::Text(_) => None,
+            Self::Image(image) => Some(image),
+        }
+    }
+
+    /// 一覧の 1 行に出す形。文字列は [`preview`]、画像は「画像 1280×720」
+    pub fn preview(&self, max_chars: usize) -> String {
+        match self {
+            Self::Text(text) => preview(text, max_chars),
+            Self::Image(image) => format!("{IMAGE_WORD} {}", image.size_label()),
+        }
+    }
+
+    /// 同じ中身か（文字列は完全一致、画像は [`ClipImage::same_content`]）
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Text(a), Self::Text(b)) => a == b,
+            (Self::Image(a), Self::Image(b)) => a.same_content(b),
+            _ => false,
+        }
+    }
+
+    fn image_bytes(&self) -> usize {
+        self.image().map_or(0, ClipImage::byte_len)
+    }
+
+    /// 検索語 `query`（前後の空白を落として小文字にしたもの）に合うか
+    fn matches(&self, query: &str) -> bool {
+        match self {
+            Self::Text(text) => contains(text, query),
+            Self::Image(_) => image::image_matches(query),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
-    pub text: String,
+    pub content: Content,
     pub copied_at: SystemTime,
+}
+
+impl Entry {
+    /// 文字列の行ならその文字列
+    pub fn text(&self) -> Option<&str> {
+        self.content.text()
+    }
 }
 
 /// クリップボードを 1 回見た結果。
@@ -46,11 +114,11 @@ pub struct Entry {
 pub enum Observed {
     /// 前に見たときから変わっていない（または読んでいる間に次のコピーがあり、次に見直す）
     Unchanged,
-    /// 新しいコピーを履歴に入れた（同じ文字列なら先頭へ移した）
+    /// 新しいコピーを履歴に入れた（同じ中身なら先頭へ移した）
     Added,
     /// 「履歴に残さないで」の印が付いていたので入れなかった
     Concealed,
-    /// 文字列でない、または空白だけだったので入れなかった
+    /// 文字列でも画像でもない、空白だけ、読めない画像、または 1 枚で画像の上限を超えるので入れなかった
     Skipped,
 }
 
@@ -59,6 +127,8 @@ pub struct History {
     /// 先頭が一番新しい
     entries: Vec<Entry>,
     limit: usize,
+    /// 画像のバイト数の合計の上限
+    image_bytes_limit: usize,
     /// 前回見たときのクリップボードの変更回数。同じなら新しいコピーは無い
     last_change: Option<ChangeCount>,
 }
@@ -72,9 +142,15 @@ impl Default for History {
 impl History {
     /// `limit` が 0 なら 1 件として扱う（覚えない履歴は使い道が無いため）。
     pub fn with_limit(limit: usize) -> Self {
+        Self::with_limits(limit, DEFAULT_IMAGE_BYTES_LIMIT)
+    }
+
+    /// 件数の上限と、画像のバイト数の合計の上限を決めて作る。
+    pub fn with_limits(limit: usize, image_bytes_limit: usize) -> Self {
         Self {
             entries: Vec::new(),
             limit: limit.max(1),
+            image_bytes_limit,
             last_change: None,
         }
     }
@@ -95,23 +171,60 @@ impl History {
         self.limit
     }
 
+    pub fn image_bytes_limit(&self) -> usize {
+        self.image_bytes_limit
+    }
+
+    /// 履歴にある画像のバイト数の合計
+    pub fn image_bytes(&self) -> usize {
+        self.entries.iter().map(|e| e.content.image_bytes()).sum()
+    }
+
     /// コピーされた文字列を先頭に入れる。入れた（または先頭へ移した）ら true。
     pub fn push(&mut self, text: &str, at: SystemTime) -> bool {
-        if text.trim().is_empty() {
-            return false;
+        self.push_content(Content::Text(text.to_string()), at)
+    }
+
+    /// コピーされた画像を先頭に入れる。入れた（または先頭へ移した）ら true。
+    /// 1 枚で画像の上限を超えるものは入れない（入れても、すぐに自分が押し出されるため）
+    pub fn push_image(&mut self, image: ClipImage, at: SystemTime) -> bool {
+        self.push_content(Content::Image(image), at)
+    }
+
+    fn push_content(&mut self, content: Content, at: SystemTime) -> bool {
+        match &content {
+            Content::Text(text) if text.trim().is_empty() => return false,
+            Content::Image(image) if image.byte_len() > self.image_bytes_limit => return false,
+            _ => {}
         }
-        if let Some(i) = self.entries.iter().position(|e| e.text == text) {
+        if let Some(i) = self.entries.iter().position(|e| e.content.same(&content)) {
             self.entries.remove(i);
         }
         self.entries.insert(
             0,
             Entry {
-                text: text.to_string(),
+                content,
                 copied_at: at,
             },
         );
         self.entries.truncate(self.limit);
+        self.drop_old_images();
         true
+    }
+
+    /// 画像の合計が上限を超えている間、一番古い画像から消す。文字列は消さない
+    fn drop_old_images(&mut self) {
+        let mut total = self.image_bytes();
+        while total > self.image_bytes_limit {
+            let Some(i) = self
+                .entries
+                .iter()
+                .rposition(|e| matches!(e.content, Content::Image(_)))
+            else {
+                break;
+            };
+            total -= self.entries.remove(i).content.image_bytes();
+        }
     }
 
     /// クリップボードを見て、前に見たときから変更回数が進んでいれば新しいコピーとして扱う。
@@ -122,7 +235,7 @@ impl History {
         self.observe_with(board, at, |_| true)
     }
 
-    /// [`History::observe`] と同じだが、新しいコピーの文字列を履歴に入れる前に `accept` に渡す。
+    /// [`History::observe`] と同じだが、新しいコピーの文字列を履歴に入れる前に `accept` に渡す（画像は渡さない）。
     /// `accept` が false を返したら履歴には入れない（上限での押し出しも起きない）。そのときも新しいコピーとして
     /// 変更回数は覚え、[`Observed::Added`] を返す（ピン留めの側が受け取ったコピーに使う）
     pub fn observe_with(
@@ -135,35 +248,54 @@ impl History {
         if Some(change) == self.last_change {
             return Observed::Unchanged;
         }
-        let concealed = is_concealed(&board.types());
-        let text = if concealed { None } else { board.text() };
+        let types = board.types();
+        let concealed = is_concealed(&types);
+        let content = if concealed {
+            None
+        } else {
+            read_content(board, &types)
+        };
         if board.change_count() != change {
             return Observed::Unchanged;
         }
         self.last_change = Some(change);
-        match text {
-            _ if concealed => Observed::Concealed,
-            Some(text) if text.trim().is_empty() => Observed::Skipped,
-            Some(text) if !accept(&text) => Observed::Added,
-            Some(text) if self.push(&text, at) => Observed::Added,
-            _ => Observed::Skipped,
+        if concealed {
+            return Observed::Concealed;
+        }
+        match content {
+            Some(Content::Text(text)) if !accept(&text) => Observed::Added,
+            Some(content) => {
+                if self.push_content(content, at) {
+                    Observed::Added
+                } else {
+                    Observed::Skipped
+                }
+            }
+            None => Observed::Skipped,
         }
     }
 
     /// 履歴の `index` 番目をクリップボードへ書き戻す。もう一度コピーしたのと同じく先頭へ移し、
     /// 書き戻しで進んだ変更回数は自分の書き込みとして覚えるので、次に [`History::observe`] しても重ねて数えない。
-    /// 戻した文字列を返す。
+    /// 画像は PNG と TIFF の両方で書く（[`ClipImage::representations`]）。戻した中身を返す。
     pub fn restore(
         &mut self,
         index: usize,
         board: &dyn Pasteboard,
         at: SystemTime,
-    ) -> Option<String> {
-        let text = self.entries.get(index)?.text.clone();
-        self.push(&text, at);
-        board.write_text(&text);
+    ) -> Option<Content> {
+        let content = self.entries.get(index)?.content.clone();
+        let entry = self.entries.remove(index);
+        self.entries.insert(
+            0,
+            Entry {
+                copied_at: at,
+                ..entry
+            },
+        );
+        write_content(board, &content);
         self.last_change = Some(board.change_count());
-        Some(text)
+        Some(content)
     }
 
     /// 自分でクリップボードへ書いた分の変更回数を覚える。次に [`History::observe`] しても新しいコピーとして数えない。
@@ -178,7 +310,7 @@ impl History {
 
     /// `text` と同じ文字列があれば取り除く。
     pub fn remove_text(&mut self, text: &str) -> Option<Entry> {
-        let i = self.entries.iter().position(|e| e.text == text)?;
+        let i = self.entries.iter().position(|e| e.text() == Some(text))?;
         self.remove(i)
     }
 
@@ -188,7 +320,7 @@ impl History {
         if text.trim().is_empty() {
             return None;
         }
-        if let Some(i) = self.entries.iter().position(|e| e.text == text) {
+        if let Some(i) = self.entries.iter().position(|e| e.text() == Some(text)) {
             return Some(i);
         }
         let i = self
@@ -202,7 +334,7 @@ impl History {
         self.entries.insert(
             i,
             Entry {
-                text: text.to_string(),
+                content: Content::Text(text.to_string()),
                 copied_at: at,
             },
         );
@@ -210,16 +342,41 @@ impl History {
         Some(i)
     }
 
-    /// `query` を含む履歴の位置を、新しい順に返す。大文字と小文字は区別しない。
+    /// `query` に合う履歴の位置を、新しい順に返す。文字列は `query` を含むもの（大文字と小文字は区別しない）、
+    /// 画像は `query` が「画像」（の頭の部分）のときだけ（[`image::image_matches`]）。
     /// 前後の空白は無視し、空なら全件を返す。
     pub fn search(&self, query: &str) -> Vec<usize> {
         let query = query.trim().to_lowercase();
         self.entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| contains(&e.text, &query))
+            .filter(|(_, e)| e.content.matches(&query))
             .map(|(i, _)| i)
             .collect()
+    }
+}
+
+/// 載っている中身を読む。文字列（空白だけでないもの）があれば文字列、無ければ PNG か TIFF の画像。
+/// 文字列と画像が両方載っていれば、画像のバイト列は読まない
+fn read_content(board: &dyn Pasteboard, types: &[String]) -> Option<Content> {
+    if let Some(text) = board.text().filter(|t| !t.trim().is_empty()) {
+        return Some(Content::Text(text));
+    }
+    if !types
+        .iter()
+        .any(|t| ImageFormat::from_pasteboard_type(t).is_some())
+    {
+        return None;
+    }
+    let (format, bytes) = board.image()?;
+    ClipImage::new(format, bytes).ok().map(Content::Image)
+}
+
+/// `content` をクリップボードへ書く
+fn write_content(board: &dyn Pasteboard, content: &Content) {
+    match content {
+        Content::Text(text) => board.write_text(text),
+        Content::Image(image) => board.write_image(&image.representations()),
     }
 }
 
@@ -279,7 +436,10 @@ mod tests {
     }
 
     fn texts(h: &History) -> Vec<&str> {
-        h.entries().iter().map(|e| e.text.as_str()).collect()
+        h.entries()
+            .iter()
+            .map(|e| e.text().unwrap_or("<画像>"))
+            .collect()
     }
 
     #[test]
@@ -326,8 +486,8 @@ mod tests {
         }
 
         assert_eq!(h.len(), 100);
-        assert_eq!(h.entries()[0].text, "item 100");
-        assert_eq!(h.entries()[99].text, "item 1");
+        assert_eq!(h.entries()[0].text(), Some("item 100"));
+        assert_eq!(h.entries()[99].text(), Some("item 1"));
         assert!(!texts(&h).contains(&"item 0"));
     }
 
@@ -372,7 +532,7 @@ mod tests {
         assert_eq!(h.observe(&board, t(1)), Observed::Unchanged);
         board.copy("b");
         assert_eq!(h.observe(&board, t(2)), Observed::Added);
-        // 画像など文字列でないものに変わっても履歴は消えない
+        // ファイルなど、文字列でも画像でもないものに変わっても履歴は消えない
         board.copy_non_text();
         assert_eq!(h.observe(&board, t(3)), Observed::Skipped);
         // 前と同じ文字列をもう一度コピーしたら先頭へ移る
@@ -477,7 +637,7 @@ mod tests {
         board.copy("b");
         h.observe(&board, t(1));
 
-        assert_eq!(h.restore(1, &board, t(2)).as_deref(), Some("a"));
+        assert_eq!(h.restore(1, &board, t(2)), Some(Content::Text("a".into())));
         assert_eq!(texts(&h), ["a", "b"]);
         assert_eq!(h.entries()[0].copied_at, t(2));
         assert_eq!(board.content().as_deref(), Some("a"));
@@ -506,6 +666,7 @@ mod tests {
     struct CountingReads {
         inner: FakePasteboard,
         text_reads: Cell<usize>,
+        image_reads: Cell<usize>,
     }
 
     impl CountingReads {
@@ -513,6 +674,7 @@ mod tests {
             Self {
                 inner,
                 text_reads: Cell::new(0),
+                image_reads: Cell::new(0),
             }
         }
     }
@@ -530,6 +692,13 @@ mod tests {
         }
         fn write_text(&self, text: &str) {
             self.inner.write_text(text);
+        }
+        fn image(&self) -> Option<(ImageFormat, Vec<u8>)> {
+            self.image_reads.set(self.image_reads.get() + 1);
+            self.inner.image()
+        }
+        fn write_image(&self, representations: &[(ImageFormat, Vec<u8>)]) {
+            self.inner.write_image(representations);
         }
     }
 
@@ -556,6 +725,12 @@ mod tests {
         fn write_text(&self, text: &str) {
             self.inner.write_text(text);
         }
+        fn image(&self) -> Option<(ImageFormat, Vec<u8>)> {
+            self.inner.image()
+        }
+        fn write_image(&self, representations: &[(ImageFormat, Vec<u8>)]) {
+            self.inner.write_image(representations);
+        }
     }
 
     #[test]
@@ -580,7 +755,10 @@ mod tests {
         let mut h = History::default();
         h.push("a", t(0));
         h.push("b", t(1));
-        assert_eq!(h.remove_text("a").map(|e| e.text), Some("a".into()));
+        assert_eq!(
+            h.remove_text("a").and_then(|e| e.text().map(String::from)),
+            Some("a".into())
+        );
         assert_eq!(h.remove_text("a"), None);
         assert_eq!(h.remove(5), None);
         assert_eq!(texts(&h), ["b"]);
@@ -656,5 +834,229 @@ mod tests {
     #[test]
     fn relative_time_in_the_future_is_now() {
         assert_eq!(relative_time(t(10), t(0)), "たった今");
+    }
+
+    // ---- 画像 ----
+
+    use crate::image::sample::{solid, solid_image};
+
+    const RED: [u8; 3] = [220, 40, 40];
+    const BLUE: [u8; 3] = [40, 80, 220];
+
+    /// 一覧に出す形で並べる。画像は「画像 幅×高さ」
+    fn previews(h: &History) -> Vec<String> {
+        h.entries().iter().map(|e| e.content.preview(100)).collect()
+    }
+
+    #[test]
+    fn copied_png_and_tiff_images_are_recorded_with_their_size() {
+        let mut h = History::default();
+        let board = FakePasteboard::new(None);
+
+        board.copy_image(
+            ImageFormat::Png,
+            solid(1280, 720, RED, ImageFormat::Png),
+            &[],
+        );
+        assert_eq!(h.observe(&board, t(0)), Observed::Added);
+        board.copy_image(
+            ImageFormat::Tiff,
+            solid(640, 480, BLUE, ImageFormat::Tiff),
+            &[],
+        );
+        assert_eq!(h.observe(&board, t(1)), Observed::Added);
+
+        assert_eq!(previews(&h), ["画像 640×480", "画像 1280×720"]);
+        let newest = h.entries()[0].content.image().unwrap();
+        assert_eq!(newest.format(), ImageFormat::Tiff);
+        assert_eq!((newest.width(), newest.height()), (640, 480));
+    }
+
+    #[test]
+    fn text_and_image_copied_together_is_recorded_as_text_without_reading_the_image() {
+        let mut h = History::default();
+        let board = CountingReads::new(FakePasteboard::new(None));
+        board.inner.copy_text_and_image(
+            "画像の説明文",
+            ImageFormat::Png,
+            solid(8, 8, RED, ImageFormat::Png),
+        );
+
+        assert_eq!(h.observe(&board, t(0)), Observed::Added);
+
+        assert_eq!(texts(&h), ["画像の説明文"]);
+        assert_eq!(board.image_reads.get(), 0);
+    }
+
+    #[test]
+    fn an_image_with_only_blank_text_is_recorded_as_an_image() {
+        // 空白だけの文字列は入れない決まりなので、一緒に載っている画像のほうを覚える
+        let mut h = History::default();
+        let board = FakePasteboard::new(None);
+        board.copy_text_and_image("  \n", ImageFormat::Png, solid(8, 4, RED, ImageFormat::Png));
+
+        assert_eq!(h.observe(&board, t(0)), Observed::Added);
+
+        assert_eq!(previews(&h), ["画像 8×4"]);
+    }
+
+    #[test]
+    fn bytes_that_are_not_an_image_are_skipped() {
+        let mut h = History::default();
+        let board = FakePasteboard::new(None);
+        board.copy_image(ImageFormat::Png, b"not an image".to_vec(), &[]);
+
+        assert_eq!(h.observe(&board, t(0)), Observed::Skipped);
+        assert!(h.is_empty());
+    }
+
+    #[test]
+    fn copying_the_same_image_again_moves_it_to_the_top_without_duplicating() {
+        let mut h = History::default();
+        let board = FakePasteboard::new(None);
+        let red = solid(100, 50, RED, ImageFormat::Png);
+        board.copy_image(ImageFormat::Png, red.clone(), &[]);
+        h.observe(&board, t(0));
+        board.copy("あいだの文字列");
+        h.observe(&board, t(1));
+        // 大きさが同じで色だけ違う画像は別のもの
+        board.copy_image(
+            ImageFormat::Png,
+            solid(100, 50, BLUE, ImageFormat::Png),
+            &[],
+        );
+        h.observe(&board, t(2));
+
+        board.copy_image(ImageFormat::Png, red, &[]);
+        assert_eq!(h.observe(&board, t(3)), Observed::Added);
+
+        assert_eq!(h.len(), 3);
+        assert_eq!(
+            h.entries()[0].content.image(),
+            Some(&solid_image(100, 50, RED, ImageFormat::Png))
+        );
+        assert_eq!(h.entries()[0].copied_at, t(3));
+        assert_eq!(
+            h.entries()[1].content.image(),
+            Some(&solid_image(100, 50, BLUE, ImageFormat::Png))
+        );
+        assert_eq!(texts(&h)[2], "あいだの文字列");
+    }
+
+    #[test]
+    fn images_count_toward_the_entry_limit_too() {
+        let mut h = History::with_limit(3);
+        h.push("a", t(0));
+        h.push_image(solid_image(4, 4, RED, ImageFormat::Png), t(1));
+        h.push("b", t(2));
+        h.push("c", t(3));
+
+        assert_eq!(texts(&h), ["c", "b", "<画像>"]);
+        h.push("d", t(4));
+        assert_eq!(texts(&h), ["d", "c", "b"]);
+    }
+
+    #[test]
+    fn the_oldest_images_are_dropped_when_images_exceed_the_memory_limit() {
+        let one = solid_image(64, 64, RED, ImageFormat::Tiff).byte_len();
+        // 画像 2 枚分までしか覚えられない
+        let mut h = History::with_limits(100, one * 2 + one / 2);
+        let image = |rgb: [u8; 3]| solid_image(64, 64, rgb, ImageFormat::Tiff);
+        h.push_image(image([1, 0, 0]), t(0));
+        h.push("古い文字列", t(1));
+        h.push_image(image([2, 0, 0]), t(2));
+        assert_eq!(h.len(), 3);
+
+        // 3 枚目で上限を超えるので、一番古い画像（1 枚目）だけが消える。文字列は消えない
+        assert!(h.push_image(image([3, 0, 0]), t(3)));
+
+        assert_eq!(texts(&h), ["<画像>", "<画像>", "古い文字列"]);
+        assert_eq!(h.entries()[0].content.image(), Some(&image([3, 0, 0])));
+        assert_eq!(h.entries()[1].content.image(), Some(&image([2, 0, 0])));
+        assert_eq!(h.image_bytes(), one * 2);
+    }
+
+    #[test]
+    fn the_default_image_memory_limit_is_200_mb() {
+        assert_eq!(History::default().image_bytes_limit(), 200 * 1024 * 1024);
+    }
+
+    #[test]
+    fn a_single_image_larger_than_the_memory_limit_is_not_recorded() {
+        let big = solid_image(64, 64, RED, ImageFormat::Tiff);
+        let mut h = History::with_limits(100, big.byte_len() - 1);
+        h.push_image(solid_image(1, 1, BLUE, ImageFormat::Png), t(0));
+
+        assert!(!h.push_image(big, t(1)));
+
+        // 入らなかった画像のために、前の画像を消したりもしない
+        assert_eq!(previews(&h), ["画像 1×1"]);
+    }
+
+    #[test]
+    fn marked_image_copies_are_not_recorded_nor_read() {
+        for marker in CONCEALED_TYPES {
+            let mut h = History::default();
+            let board = CountingReads::new(FakePasteboard::new(None));
+            board.inner.copy_image(
+                ImageFormat::Png,
+                solid(8, 8, RED, ImageFormat::Png),
+                &[marker],
+            );
+
+            assert_eq!(h.observe(&board, t(0)), Observed::Concealed, "{marker}");
+
+            assert!(h.is_empty(), "{marker}");
+            assert_eq!(board.image_reads.get(), 0, "{marker}");
+        }
+    }
+
+    #[test]
+    fn restoring_an_image_writes_both_png_and_tiff_and_is_not_counted_again() {
+        let mut h = History::default();
+        let board = FakePasteboard::new(None);
+        let png = solid(30, 20, RED, ImageFormat::Png);
+        board.copy_image(ImageFormat::Png, png.clone(), &[]);
+        h.observe(&board, t(0));
+        board.copy("あとの文字列");
+        h.observe(&board, t(1));
+
+        let restored = h.restore(1, &board, t(2)).unwrap();
+
+        assert_eq!(restored.preview(100), "画像 30×20");
+        assert_eq!(previews(&h), ["画像 30×20", "あとの文字列"]);
+        assert_eq!(h.entries()[0].copied_at, t(2));
+        let written = board.images();
+        assert_eq!(
+            written.iter().map(|(f, _)| *f).collect::<Vec<_>>(),
+            [ImageFormat::Png, ImageFormat::Tiff]
+        );
+        assert_eq!(written[0].1, png);
+        assert_eq!(
+            ClipImage::new(ImageFormat::Tiff, written[1].1.clone())
+                .unwrap()
+                .size_label(),
+            "30×20"
+        );
+        assert_eq!(board.text(), None);
+        // 自分で書き戻した分は新しいコピーとして数えない
+        assert_eq!(h.observe(&board, t(3)), Observed::Unchanged);
+        assert_eq!(h.len(), 2);
+    }
+
+    #[test]
+    fn images_are_found_only_by_the_image_word() {
+        let mut h = History::default();
+        h.push("画像の話をした文字列", t(0));
+        h.push_image(solid_image(4, 4, RED, ImageFormat::Png), t(1));
+        h.push("png と 1280 を含む文字列", t(2));
+        // 新しい順に: 文字列(png), 画像, 文字列(画像の話)
+
+        assert_eq!(h.search("画像"), [1, 2]);
+        assert_eq!(h.search(" 画 "), [1, 2]);
+        assert_eq!(h.search("png"), [0]);
+        assert_eq!(h.search("1280"), [0]);
+        assert_eq!(h.search("4×4"), Vec::<usize>::new());
+        assert_eq!(h.search(""), [0, 1, 2]);
     }
 }

@@ -4,6 +4,8 @@
 
 use std::cell::{Cell, RefCell};
 
+use crate::image::ImageFormat;
+
 /// クリップボードの変更回数（`NSPasteboard.changeCount`）。中身が書き換わるたびに OS が 1 つ以上進める。
 /// 同じ文字列をもう一度コピーしても進むので、中身を比べるより正確に「新しいコピー」を見分けられる。
 pub type ChangeCount = isize;
@@ -41,6 +43,10 @@ pub trait Pasteboard {
     fn text(&self) -> Option<String>;
     /// 中身を `text` に置き換える。変更回数は進む
     fn write_text(&self, text: &str);
+    /// 今の中身に載っている画像のバイト列。PNG があれば PNG、無ければ TIFF。どちらも無ければ `None`
+    fn image(&self) -> Option<(ImageFormat, Vec<u8>)>;
+    /// 中身を画像に置き換える。`representations` の形式をすべて載せる（1 回のコピーとして、変更回数は進む）
+    fn write_image(&self, representations: &[(ImageFormat, Vec<u8>)]);
 }
 
 /// 中身を覚えておくだけのクリップボード。本物の中身を読まず、書き換えもしない。
@@ -49,6 +55,8 @@ pub struct FakePasteboard {
     change_count: Cell<ChangeCount>,
     types: RefCell<Vec<String>>,
     text: RefCell<Option<String>>,
+    /// 載っている画像（載せた順）
+    images: RefCell<Vec<(ImageFormat, Vec<u8>)>>,
 }
 
 impl FakePasteboard {
@@ -75,17 +83,41 @@ impl FakePasteboard {
     pub fn copy_with_types(&self, text: &str, extra_types: &[&str]) {
         let mut types = vec![TEXT_TYPE.to_string()];
         types.extend(extra_types.iter().map(|t| t.to_string()));
-        self.replace(types, Some(text.to_string()));
+        self.replace(types, Some(text.to_string()), Vec::new());
     }
 
-    /// 画像など、文字列でないものをコピーしたことにする
+    /// 文字列でも画像でもないもの（ファイルなど）をコピーしたことにする
     pub fn copy_non_text(&self) {
-        self.replace(vec!["public.png".into()], None);
+        self.replace(vec!["public.file-url".into()], None, Vec::new());
     }
 
-    fn replace(&self, types: Vec<String>, text: Option<String>) {
+    /// 画像を 1 つの形式でコピーしたことにする。`extra_types` は画像のほかに載せる型（「履歴に残さないで」の印など）
+    pub fn copy_image(&self, format: ImageFormat, bytes: Vec<u8>, extra_types: &[&str]) {
+        let mut types = vec![format.pasteboard_type().to_string()];
+        types.extend(extra_types.iter().map(|t| t.to_string()));
+        self.replace(types, None, vec![(format, bytes)]);
+    }
+
+    /// 文字列と画像を一度にコピーしたことにする（ブラウザで画像をコピーしたときなど）
+    pub fn copy_text_and_image(&self, text: &str, format: ImageFormat, bytes: Vec<u8>) {
+        let types = vec![TEXT_TYPE.to_string(), format.pasteboard_type().to_string()];
+        self.replace(types, Some(text.to_string()), vec![(format, bytes)]);
+    }
+
+    /// 今載っている画像の、すべての形式（テストで中身を確かめる用）
+    pub fn images(&self) -> Vec<(ImageFormat, Vec<u8>)> {
+        self.images.borrow().clone()
+    }
+
+    fn replace(
+        &self,
+        types: Vec<String>,
+        text: Option<String>,
+        images: Vec<(ImageFormat, Vec<u8>)>,
+    ) {
         *self.types.borrow_mut() = types;
         *self.text.borrow_mut() = text;
+        *self.images.borrow_mut() = images;
         self.change_count.set(self.change_count.get() + 1);
     }
 }
@@ -105,6 +137,21 @@ impl Pasteboard for FakePasteboard {
 
     fn write_text(&self, text: &str) {
         self.copy(text);
+    }
+
+    fn image(&self) -> Option<(ImageFormat, Vec<u8>)> {
+        let images = self.images.borrow();
+        ImageFormat::ALL
+            .into_iter()
+            .find_map(|format| images.iter().find(|(f, _)| *f == format).cloned())
+    }
+
+    fn write_image(&self, representations: &[(ImageFormat, Vec<u8>)]) {
+        let types = representations
+            .iter()
+            .map(|(f, _)| f.pasteboard_type().to_string())
+            .collect();
+        self.replace(types, None, representations.to_vec());
     }
 }
 
@@ -145,5 +192,21 @@ mod tests {
         board.write_text("b");
         assert_eq!(board.change_count(), 3);
         assert_eq!(board.text().as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn the_fake_prefers_png_when_both_formats_are_on_the_board() {
+        let board = FakePasteboard::new(None);
+        board.write_image(&[
+            (ImageFormat::Tiff, b"tiff".to_vec()),
+            (ImageFormat::Png, b"png".to_vec()),
+        ]);
+        assert_eq!(board.image(), Some((ImageFormat::Png, b"png".to_vec())));
+        assert_eq!(board.types(), ["public.tiff", "public.png"]);
+        assert_eq!(board.text(), None);
+        assert_eq!(board.change_count(), 1);
+        // 文字列をコピーすると画像は消える
+        board.copy("a");
+        assert_eq!(board.image(), None);
     }
 }

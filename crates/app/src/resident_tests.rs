@@ -555,7 +555,7 @@ fn history_keeps_recording_copies_while_hidden(cx: &mut TestAppContext) {
             c.history()
                 .entries()
                 .iter()
-                .map(|e| e.text.clone())
+                .map(|e| e.text().unwrap_or("<画像>").to_string())
                 .collect::<Vec<_>>()
         })
     };
@@ -777,7 +777,7 @@ fn demo_tour_shows_each_screen_from_the_menu_and_shortcuts(cx: &mut TestAppConte
             .history()
             .entries()
             .iter()
-            .map(|e| e.text.clone())
+            .map(|e| e.text().unwrap_or("<画像>").to_string())
             .collect();
         assert!(history.iter().any(|t| t.contains("会議メモ")));
         assert_eq!(d.pasted().len(), 1, "戻した文を他のアプリに貼った");
