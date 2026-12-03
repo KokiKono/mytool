@@ -1,5 +1,5 @@
-//! アプリやファイルを名前で探して開くランチャーの画面。絞り込みと並べ方、計算式の答え、ファイルを引くまでの待ち方と古い結果の捨て方は
-//! `launcher` crate に任せ、ここは描くこととキーの受け取り、時間が来たら索引を引くことだけにする。
+//! アプリやファイルを名前で探して開くランチャーの画面。絞り込みと並べ方、計算式の答え、ファイルを引くまでの待ち方と古い結果の捨て方、
+//! URL を開く行とブラウザで検索する行の出し方は `launcher` crate に任せ、ここは描くこととキーの受け取り、時間が来たら索引を引くことだけにする。
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -19,6 +19,7 @@ use launcher::files::{FileHit, FileIndex};
 use launcher::fit::{self, ELLIPSIS};
 use launcher::icons::{ICON_PIXELS, Icon, IconCache, IconSource};
 use launcher::usage::{self, MemoryUsageStore, UsageStore};
+use launcher::web::{BrowserOpener, WebRow, WebSettings};
 use launcher::{AppEntry, FileOpener, Hit, Launcher, MatchedName, Opener, Selected};
 
 use crate::screens::ScreenEvent;
@@ -66,6 +67,8 @@ pub enum Notice {
     Copied(String),
     /// ファイルを Finder で表示した。中身はファイル名。常駐の起動ではすぐ画面を隠すので、デモでだけ目に入る
     Revealed(String),
+    /// 打った言葉をブラウザで検索した。中身は言葉。常駐の起動ではすぐ画面を隠すので、デモでだけ目に入る
+    Searched(String),
 }
 
 /// デモで流す操作。
@@ -207,6 +210,8 @@ pub struct LauncherView {
     home: Option<PathBuf>,
     /// ファイルも探すときの、索引と、開く・Finder で表示する部分（[`Self::enable_files`]）
     files: Option<(Rc<dyn FileIndex>, Rc<dyn FileOpener>)>,
+    /// URL の行と検索の行を出すときの、検索の URL の雛形と、ブラウザで開く部分（[`Self::enable_web`]）
+    web: Option<(String, Rc<dyn BrowserOpener>)>,
     /// 行の左に出すアイコンを取り出す部分（[`Self::enable_icons`]）。無ければアイコンの場所を空けるだけにする
     icons: Option<Arc<dyn IconSource>>,
     /// 一度読んだアイコン。画面を隠して出し直しても捨てない
@@ -270,6 +275,7 @@ impl LauncherView {
             notice: None,
             home: None,
             files: None,
+            web: None,
             icons: None,
             icon_cache: IconCache::default(),
             _debounce: None,
@@ -302,6 +308,13 @@ impl LauncherView {
     pub fn enable_files(&mut self, index: Rc<dyn FileIndex>, opener: Rc<dyn FileOpener>) {
         self.files = Some((index, opener));
         self.state.enable_files(self.home.clone());
+    }
+
+    /// 打った文字が URL なら一番上に「開く: <URL>」の行を、ほかの言葉なら一番下に「ブラウザで検索: <言葉>」の行を出す。
+    /// どちらも Enter で `browser` に URL を渡して開く。検索の URL は `settings` の雛形から作る
+    pub fn enable_web(&mut self, settings: WebSettings, browser: Rc<dyn BrowserOpener>) {
+        self.state.enable_web(settings.search_url.clone());
+        self.web = Some((settings.search_url, browser));
     }
 
     /// 行の左にアイコンを出すようにする。アイコンは描く行が出たときに別のスレッドで `source` から読み、読めるまでは空きを出す
@@ -398,6 +411,9 @@ impl LauncherView {
         self.state = Launcher::with_usage(apps, usage, SystemTime::now());
         if self.files.is_some() {
             self.state.enable_files(self.home.clone());
+        }
+        if let Some((template, _)) = &self.web {
+            self.state.enable_web(template.clone());
         }
         self._debounce = None;
         self.notice = None;
@@ -547,7 +563,30 @@ impl LauncherView {
         cx.notify();
     }
 
-    /// 選んでいる行で Enter を押したときの動き。答えの行ならクリップボードに入れ、アプリやファイルの行なら開く
+    /// URL の行か検索の行を選んでいれば、ブラウザで開く
+    fn open_selected_web(&mut self, cx: &mut Context<Self>) {
+        let Some((_, browser)) = &self.web else {
+            return;
+        };
+        let Some((row, url, result)) = self.state.open_selected_web(&**browser) else {
+            return;
+        };
+        self.notice = Some(match (result, row) {
+            (Ok(()), WebRow::Open(url)) => {
+                cx.emit(ScreenEvent::Done);
+                Notice::Opened(url)
+            }
+            (Ok(()), WebRow::Search(words)) => {
+                cx.emit(ScreenEvent::Done);
+                Notice::Searched(words)
+            }
+            (Err(e), _) => Notice::Failed(format!("「{url}」をブラウザで開けなかった: {e}")),
+        });
+        cx.notify();
+    }
+
+    /// 選んでいる行で Enter を押したときの動き。答えの行ならクリップボードに入れ、アプリやファイルの行なら開き、
+    /// URL の行と検索の行ならブラウザで開く
     pub fn confirm_selected(&mut self, cx: &mut Context<Self>) {
         match self.state.selected_row() {
             Some(Selected::Calc(CalcRow::Answer(answer))) => {
@@ -561,6 +600,7 @@ impl LauncherView {
             Some(Selected::Calc(CalcRow::Problem(_))) | None => {}
             Some(Selected::App(_)) => self.open_selected(cx),
             Some(Selected::File(_)) => self.open_selected_file(cx),
+            Some(Selected::Web(_)) => self.open_selected_web(cx),
             Some(Selected::MoreApps(_)) => {
                 self.expand_selected_more(cx);
             }
@@ -668,11 +708,27 @@ impl LauncherView {
 
     /// 答えの行に出す文字と、右端に添える説明。長い知らせが行に収まらないときは、末尾を「…」にして切る（理由は `row_text` と同じ）
     pub fn calc_line(&self, window: &Window) -> Option<(String, &'static str)> {
-        use row_metrics::*;
-        let (mut text, hint) = match self.state.calc()? {
+        let (text, hint) = match self.state.calc()? {
             CalcRow::Answer(answer) => (format!("= {}", answer.shown), "Enter でコピー"),
             CalcRow::Problem(problem) => (problem.to_string(), "計算できない式"),
         };
+        // 答えの行の文字は全部太字なので、太字で測る
+        Some((Self::fit_line(text, hint, true, window), hint))
+    }
+
+    /// URL の行か検索の行に出す文字と、右端に添える説明。長い URL や言葉が行に収まらないときは、末尾を「…」にして切る
+    pub fn web_line(&self, window: &Window) -> Option<(String, &'static str)> {
+        let row = self.state.web()?;
+        let hint = match row {
+            WebRow::Open(_) => "Enter でブラウザで開く",
+            WebRow::Search(_) => "Enter で検索",
+        };
+        Some((Self::fit_line(row.label(), hint, false, window), hint))
+    }
+
+    /// アイコンの空きと右端の `hint` を除いた幅に `text` が収まらなければ、末尾を「…」にして切る。`bold` なら全部太字で測る
+    fn fit_line(mut text: String, hint: &str, bold: bool, window: &Window) -> String {
+        use row_metrics::*;
         let name_size = px(NAME_SIZE);
         let small = window.rem_size() * SMALL_REM;
         let available = f32::from(window.viewport_size().width)
@@ -682,32 +738,29 @@ impl LauncherView {
             - FOLDER_GAP
             - text_width(window, hint, &[], small)
             - SLACK;
-        // 答えの行の文字は全部太字なので、太字で測る
-        let ellipsis = text_width(
-            window,
-            ELLIPSIS,
-            std::slice::from_ref(&(0..ELLIPSIS.len())),
-            name_size,
-        );
+        let bold_up_to = |end: usize| -> Vec<Range<usize>> {
+            if bold {
+                std::iter::once(0..end).collect()
+            } else {
+                Vec::new()
+            }
+        };
+        let ellipsis = text_width(window, ELLIPSIS, &bold_up_to(ELLIPSIS.len()), name_size);
         let cut = fit::cut_point(&text, available, ellipsis, |end| {
-            text_width(
-                window,
-                &text[..end],
-                std::slice::from_ref(&(0..end)),
-                name_size,
-            )
+            text_width(window, &text[..end], &bold_up_to(end), name_size)
         });
         if let Some(cut) = cut {
             text.truncate(cut);
             text.push_str(ELLIPSIS);
         }
-        Some((text, hint))
+        text
     }
 
     /// 計算式の答えか、答えを出せない理由の行。アプリの候補より上に置く
     fn render_calc(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (text, hint) = self.calc_line(window)?;
-        let selected = self.state.selected_index() == Some(0);
+        let row_index = self.state.row_of_calc()?;
+        let selected = self.state.selected_index() == Some(row_index);
         let color = match self.state.calc()? {
             CalcRow::Answer(_) => rgb(0xffffff),
             CalcRow::Problem(_) => rgb(0xf2b8a0),
@@ -726,8 +779,8 @@ impl LauncherView {
                 .cursor_pointer()
                 .when(selected, |row| row.bg(rgb(0x2f4f86)))
                 .when(!selected, |row| row.hover(|s| s.bg(rgb(0x2a2a2a))))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.state.select(0);
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.state.select(row_index);
                     this.confirm_selected(cx);
                 }))
                 // 答えの行の文字は「=」で始まり、それと分かるので、記号は出さずに同じ幅を空ける
@@ -745,6 +798,74 @@ impl LauncherView {
                 )
                 .child(
                     div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .text_color(if selected {
+                            rgb(0xc5d4ee)
+                        } else {
+                            rgb(0x8a8a8a)
+                        })
+                        .child(hint),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// URL を開く行（一番上）か、ブラウザで検索する行（一番下）。左の空きに、何をする行かを表す記号を出す
+    fn render_web(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (text, hint) = self.web_line(window)?;
+        let (id, row_index, mark) = match self.state.web()? {
+            WebRow::Open(_) => ("web-open", self.state.row_of_url()?, "↗"),
+            WebRow::Search(_) => ("web-search", self.state.row_of_search()?, "⌕"),
+        };
+        let selected = self.state.selected_index() == Some(row_index);
+        // 一番下の検索の行は、上のアプリやファイルの候補と少し離し、別の種類の行だと分かるようにする
+        let gap_above = matches!(self.state.web()?, WebRow::Search(_)) && row_index > 0;
+        Some(
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .when(gap_above, |row| row.mt_2())
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .px_3()
+                .py_1p5()
+                .rounded_md()
+                .cursor_pointer()
+                .when(selected, |row| row.bg(rgb(0x2f4f86)))
+                .when(!selected, |row| row.hover(|s| s.bg(rgb(0x2a2a2a))))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.state.select(row_index);
+                    this.confirm_selected(cx);
+                }))
+                .child(
+                    Self::icon_slot(format!("{id}-icon").into())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(if selected {
+                            rgb(0xc5d4ee)
+                        } else {
+                            rgb(0x8a8a8a)
+                        })
+                        .child(mark),
+                )
+                .child(
+                    div()
+                        .debug_selector(move || format!("{id}-text"))
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_color(rgb(0xffffff))
+                        .child(text),
+                )
+                .child(
+                    div()
+                        .debug_selector(move || format!("{id}-hint"))
                         .flex_none()
                         .whitespace_nowrap()
                         .text_xs()
@@ -1077,6 +1198,11 @@ impl LauncherView {
                 rgb(0x4c9a5c),
                 format!("「{name}」を Finder で表示した"),
             ),
+            Notice::Searched(words) => (
+                rgb(0x1f3324),
+                rgb(0x4c9a5c),
+                format!("「{words}」をブラウザで検索した"),
+            ),
         };
         div()
             .id("launcher-notice")
@@ -1098,6 +1224,11 @@ impl Render for LauncherView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.load_icons(cx);
         let calc = self.render_calc(window, cx);
+        let web = self.render_web(window, cx);
+        let (url_row, search_row) = match self.state.web() {
+            Some(WebRow::Open(_)) => (web, None),
+            _ => (None, web),
+        };
         // 答えの出ない行では Enter が何もしないので、Enter の説明を出さない
         let keys = match self.state.selected_row() {
             Some(Selected::Calc(CalcRow::Answer(_))) => "↑↓ で選ぶ / Enter でコピー / Esc で閉じる",
@@ -1106,6 +1237,7 @@ impl Render for LauncherView {
             Some(Selected::MoreApps(_)) => {
                 "↑↓ で選ぶ / Enter か → で全部のアプリを出す / Esc で閉じる"
             }
+            Some(Selected::Web(_)) => "↑↓ で選ぶ / Enter でブラウザで開く / Esc で閉じる",
             _ => "↑↓ で選ぶ / Enter で開く / Esc で閉じる",
         };
         let count_label = self.count_label();
@@ -1133,6 +1265,7 @@ impl Render for LauncherView {
             .collect();
         rows.extend(self.render_more_apps(self.state.folded_count(), cx));
         // ファイルの見出しも、1 件目のファイルの行と同じ要素に入れる（理由は上と同じ）。まだ 1 件も無いときは見出しだけを置く
+        let mut pending_header = None;
         if self.shows_files_section() {
             let gap_above = self.state.row_of_file(0) > 0;
             let mut header = Some(self.render_files_section(gap_above));
@@ -1148,8 +1281,26 @@ impl Render for LauncherView {
                     None => row,
                 });
             }
-            rows.extend(header);
+            // 1 件も無いときの見出しは、下に検索の行があればその行と同じ要素に入れる（理由は上と同じ）
+            match (header, search_row.is_some()) {
+                (Some(header), true) => pending_header = Some(header),
+                (header, _) => rows.extend(header),
+            }
         }
+        let no_candidates = !self.state.has_candidates() && !self.shows_files_section();
+        // 検索の行の上に「ファイル」の見出しを、下に「一致するものが無い」知らせを、同じ要素の中に置く（理由は上と同じ）
+        rows.extend(search_row.map(|row| {
+            if pending_header.is_none() && !no_candidates {
+                return row;
+            }
+            div()
+                .flex()
+                .flex_col()
+                .children(pending_header.take())
+                .child(row)
+                .when(no_candidates, |d| d.child(self.render_empty()))
+                .into_any_element()
+        }));
 
         div()
             .key_context(CONTEXT)
@@ -1196,6 +1347,7 @@ impl Render for LauncherView {
                         self.state.row_count() == 0 && !self.shows_files_section(),
                         |list| list.child(self.render_empty()),
                     )
+                    .children(url_row)
                     .children(calc)
                     .children(rows),
             )

@@ -12,6 +12,7 @@ use clipboard_history::image::sample;
 use launcher::files::{FileFind, FileIndex};
 use launcher::icons::IconSource;
 use launcher::usage::Usage;
+use launcher::web::BrowserOpener;
 use launcher::{AppEntry, AppSource, FileOpener, Opener};
 
 use crate::launcher::Step;
@@ -343,6 +344,38 @@ impl Opener for FakeOpener {
     }
 }
 
+/// ブラウザで開いたふりをして、開こうとした URL を覚えておく。デモで本物のブラウザを開かない
+#[derive(Default)]
+pub struct FakeBrowser {
+    opened: RefCell<Vec<String>>,
+    fail: bool,
+}
+
+impl FakeBrowser {
+    /// 必ず失敗する偽物
+    pub fn failing() -> Self {
+        Self {
+            fail: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn opened(&self) -> Vec<String> {
+        self.opened.borrow().clone()
+    }
+}
+
+impl BrowserOpener for FakeBrowser {
+    fn open_url(&self, url: &str) -> io::Result<()> {
+        self.opened.borrow_mut().push(url.to_string());
+        if self.fail {
+            Err(io::Error::other("デモのため開けない"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
 /// `MYTOOL_DEMO` の値から、起動時に流す操作を作る。知らない値なら `None`。
 pub fn scenario(name: &str) -> Option<Vec<Step>> {
     let steps = match name {
@@ -458,6 +491,28 @@ pub fn scenario(name: &str) -> Option<Vec<Step>> {
             Step::Down,
             Step::Wait(Duration::from_millis(500)),
             Step::CmdEnter,
+        ],
+        // URL を打った状態。一番上に「開く: https://example.com/docs/getting-started」の行が出て選ばれる。ファイルが届くまで待ってから撮る
+        "web-url" => vec![
+            Step::Type("example.com/docs/getting-started"),
+            Step::Wait(Duration::from_millis(1500)),
+        ],
+        // アプリ・ファイル・計算のどれにも一致しない言葉。「ブラウザで検索」の行だけが出て選ばれ、下に一致しない旨が出る
+        "web-search-empty" => vec![
+            Step::Type("折り鶴の折り方"),
+            Step::Wait(Duration::from_millis(1500)),
+        ],
+        // アプリ（家計簿ノート）とファイルが一致する言葉。「ブラウザで検索」の行は一番下に出て、選ばれるのは一番上のアプリのまま
+        "web-search-bottom" => vec![
+            Step::Type("ノート"),
+            Step::Wait(Duration::from_millis(1500)),
+        ],
+        // 一致しない言葉を打って Enter でブラウザで検索する流れ（動画用）。デモのブラウザは偽物で、開いたふりをして知らせだけを出す
+        "web-search-enter" => vec![
+            Step::Wait(Duration::from_millis(3000)),
+            Step::Type("paper crane"),
+            Step::Wait(Duration::from_millis(1500)),
+            Step::Enter,
         ],
         _ => return None,
     };

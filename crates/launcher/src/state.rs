@@ -1,7 +1,11 @@
 //! 検索語・候補・選択位置の状態。
 //!
-//! 行は上から、計算式の答えの行（[`Launcher::calc`]。あれば 1 行）、アプリの候補（[`Launcher::hits`]）、
-//! ファイルの候補（[`Launcher::file_hits`]）の順に並ぶ。選択位置（[`Launcher::selected_index`]）はこの並び全体で数える。
+//! 行は上から、URL を開く行（[`Launcher::web`] が [`WebRow::Open`]。あれば 1 行）、計算式の答えの行（[`Launcher::calc`]。あれば 1 行）、
+//! アプリの候補（[`Launcher::hits`]）、ファイルの候補（[`Launcher::file_hits`]）、ブラウザで検索する行（[`Launcher::web`] が
+//! [`WebRow::Search`]。あれば 1 行）の順に並ぶ。選択位置（[`Launcher::selected_index`]）はこの並び全体で数える。
+//!
+//! URL の行と検索の行は、[`Launcher::enable_web`] を呼んだときだけ出す。URL の行は打った文字を開くことがいちばんありそうなので
+//! 一番上に置いて選び、検索の行はほかの候補を押しのけないよう一番下に置く。ほかに候補が無いときは、検索の行が唯一の行なので選ばれる
 //!
 //! ファイルの候補があるときは、アプリの候補を上位 [`FOLDED_APPS_SHOWN`] 件だけ行にし、残りを「ほかのアプリ N 件」の 1 行
 //! （[`Selected::MoreApps`]）にまとめる。アプリが多くても、窓をスクロールせずにファイルの上位まで見えるようにするため
@@ -17,6 +21,7 @@ use crate::files::{FileHit, FileLookup};
 use crate::matcher::{self, Match};
 use crate::source::{AppEntry, AppSource, Opener};
 use crate::usage::Usage;
+use crate::web::{self, BrowserOpener, WebRow};
 
 /// 何も打っていないときに「よく使う」として上に出す数の上限
 pub const FREQUENT_LIMIT: usize = 5;
@@ -51,6 +56,8 @@ pub enum Selected<'a> {
     File(&'a FileHit),
     /// アプリの候補の残りをまとめた「ほかのアプリ N 件」の行。中身はまとめたアプリの数
     MoreApps(usize),
+    /// URL を開く行か、ブラウザで検索する行
+    Web(&'a WebRow),
 }
 
 pub struct Launcher {
@@ -73,6 +80,12 @@ pub struct Launcher {
     /// ファイルが 0 件になっても、アプリをまとめたままにする。「ほかのアプリ」の行を選んでいる間に結果が届いたときに立てる。
     /// 打ち直すと下ろす
     keep_folded: bool,
+    /// URL を開く行と検索の行を出すときだけ `Some`。中身は検索の URL の雛形（[`Self::enable_web`]）
+    search_template: Option<String>,
+    /// 今の検索語で出す、URL を開く行か検索の行
+    web: Option<WebRow>,
+    /// 打ち直してから、利用者が ↑↓ やクリックで選ぶ行を動かした。打ち直すと下ろす
+    moved: bool,
 }
 
 impl Launcher {
@@ -96,6 +109,9 @@ impl Launcher {
             files: None,
             apps_expanded: false,
             keep_folded: false,
+            search_template: None,
+            web: None,
+            moved: false,
         };
         this.refresh();
         this
@@ -131,6 +147,46 @@ impl Launcher {
     pub fn enable_files(&mut self, home: Option<PathBuf>) {
         self.files = Some(FileLookup::new(home));
         self.refresh_files(Instant::now());
+    }
+
+    /// URL を開く行と、ブラウザで検索する行を出すようにする。検索の URL は `search_template` の
+    /// [`web::QUERY_MARK`] を打った言葉に置き換えて作る
+    pub fn enable_web(&mut self, search_template: impl Into<String>) {
+        self.search_template = Some(search_template.into());
+        self.refresh();
+    }
+
+    /// 今の検索語で出す、URL を開く行（一番上）か、ブラウザで検索する行（一番下）。出さないときは `None`
+    pub fn web(&self) -> Option<&WebRow> {
+        self.web.as_ref()
+    }
+
+    /// URL を開く行が、行全体の何番目か。出していなければ `None`
+    pub fn row_of_url(&self) -> Option<usize> {
+        matches!(self.web, Some(WebRow::Open(_))).then_some(0)
+    }
+
+    /// 計算式の答えの行が、行全体の何番目か。出していなければ `None`
+    pub fn row_of_calc(&self) -> Option<usize> {
+        self.calc
+            .is_some()
+            .then(|| usize::from(self.row_of_url().is_some()))
+    }
+
+    /// ブラウザで検索する行が、行全体の何番目か（いつも一番下）。出していなければ `None`
+    pub fn row_of_search(&self) -> Option<usize> {
+        matches!(self.web, Some(WebRow::Search(_)))
+            .then(|| self.row_of_file(self.file_hits().len()))
+    }
+
+    /// アプリ・ファイル・計算式の答えの候補が 1 件でもあるか。URL の行・検索の行・「ほかのアプリ」の行は数えない
+    pub fn has_candidates(&self) -> bool {
+        self.calc.is_some() || !self.hits.is_empty() || !self.file_hits().is_empty()
+    }
+
+    /// アプリの候補より上に置く行（URL の行と計算式の答えの行）の数
+    fn head_rows(&self) -> usize {
+        usize::from(self.row_of_url().is_some()) + usize::from(self.calc.is_some())
     }
 
     /// 検索語を変える。選択は一番上の候補に戻す
@@ -169,6 +225,7 @@ impl Launcher {
         };
         let selected_hit = self.selected_hit();
         let on_more_apps = matches!(self.selected_row(), Some(Selected::MoreApps(_)));
+        let on_search = matches!(self.selected_row(), Some(Selected::Web(WebRow::Search(_))));
         let Some(files) = self.files.as_mut() else {
             return false;
         };
@@ -191,8 +248,18 @@ impl Launcher {
             self.selected = match (at, self.file_hits().is_empty()) {
                 (Some(i), _) => first + i,
                 (None, false) => first,
-                (None, true) => self.row_count().saturating_sub(1),
+                // ファイルが無くなったら、その上の行（アプリなど）を選ぶ。上に何も無ければ一番上（検索の行があればそれ）
+                (None, true) => self.row_of_file(0).saturating_sub(1),
             };
+        }
+        // 自分で動かして検索の行を選んでいる間にファイルが届いても、検索の行を選び続ける。届いた瞬間の Enter で、選んでいなかったファイルを開かないため。
+        // ほかに行が無くて検索の行が選ばれていただけのときは、一番上（届いたファイルの 1 件目）を選ぶ。ファイルを探していた人が、
+        // 届いたファイルまで ↑ で戻らずに済むようにするため
+        if on_search
+            && self.moved
+            && let Some(row) = self.row_of_search()
+        {
+            self.selected = row;
         }
         true
     }
@@ -214,10 +281,7 @@ impl Launcher {
 
     /// ファイルの候補の `file` 番目が、行全体の何番目か
     pub fn row_of_file(&self, file: usize) -> usize {
-        usize::from(self.calc.is_some())
-            + self.shown_hit_count()
-            + usize::from(self.folded_count() > 0)
-            + file
+        self.head_rows() + self.shown_hit_count() + usize::from(self.folded_count() > 0) + file
     }
 
     /// アプリの候補のうち、1 件ずつ行にして出す数。[`Self::hits`] の先頭からこの数だけを出す
@@ -260,7 +324,7 @@ impl Launcher {
     /// 選んでいるアプリの行が、アプリの候補の何番目か
     fn selected_hit(&self) -> Option<usize> {
         match self.selected_row()? {
-            Selected::App(_) => Some(self.selected - usize::from(self.calc.is_some())),
+            Selected::App(_) => Some(self.selected - self.head_rows()),
             _ => None,
         }
     }
@@ -283,21 +347,21 @@ impl Launcher {
         self.calc_only
     }
 
-    /// 計算式の答えの行・アプリの候補・「ほかのアプリ」の行・ファイルの候補を合わせた行の数
+    /// URL の行・計算式の答えの行・アプリの候補・「ほかのアプリ」の行・ファイルの候補・検索の行を合わせた行の数
     pub fn row_count(&self) -> usize {
-        self.row_of_file(self.file_hits().len())
+        self.row_of_file(self.file_hits().len()) + usize::from(self.row_of_search().is_some())
     }
 
     /// アプリの候補の `hit` 番目が、行全体の何番目か
     pub fn row_of_hit(&self, hit: usize) -> usize {
-        usize::from(self.calc.is_some()) + hit
+        self.head_rows() + hit
     }
 
     pub fn app(&self, hit: &Hit) -> &AppEntry {
         &self.apps[hit.app]
     }
 
-    /// 選んでいる行が上から何番目か（計算式の答えの行も数える）。行が無ければ `None`
+    /// 選んでいる行が上から何番目か（URL の行・計算式の答えの行・検索の行も数える）。行が無ければ `None`
     pub fn selected_index(&self) -> Option<usize> {
         (self.row_count() > 0).then_some(self.selected)
     }
@@ -305,7 +369,10 @@ impl Launcher {
     /// 選んでいる行
     pub fn selected_row(&self) -> Option<Selected<'_>> {
         let i = self.selected_index()?;
-        if let (Some(row), 0) = (&self.calc, i) {
+        if self.row_of_url() == Some(i) || self.row_of_search() == Some(i) {
+            return self.web.as_ref().map(Selected::Web);
+        }
+        if let (Some(row), true) = (&self.calc, self.row_of_calc() == Some(i)) {
             return Some(Selected::Calc(row));
         }
         let first_file = self.row_of_file(0);
@@ -315,16 +382,16 @@ impl Launcher {
         if self.row_of_more_apps() == Some(i) {
             return Some(Selected::MoreApps(self.folded_count()));
         }
-        Some(Selected::App(
-            self.app(&self.hits[i - usize::from(self.calc.is_some())]),
-        ))
+        Some(Selected::App(self.app(&self.hits[i - self.head_rows()])))
     }
 
     /// 選んでいるアプリ。計算式の答えの行やファイルの行を選んでいるときは `None`
     pub fn selected(&self) -> Option<&AppEntry> {
         match self.selected_row()? {
             Selected::App(app) => Some(app),
-            Selected::Calc(_) | Selected::File(_) | Selected::MoreApps(_) => None,
+            Selected::Calc(_) | Selected::File(_) | Selected::MoreApps(_) | Selected::Web(_) => {
+                None
+            }
         }
     }
 
@@ -338,6 +405,7 @@ impl Launcher {
 
     /// 1 つ下を選ぶ。一番下では止まる
     pub fn select_next(&mut self) {
+        self.moved = true;
         if self.selected + 1 < self.row_count() {
             self.selected += 1;
         }
@@ -345,12 +413,14 @@ impl Launcher {
 
     /// 1 つ上を選ぶ。一番上では止まる
     pub fn select_previous(&mut self) {
+        self.moved = true;
         self.selected = self.selected.saturating_sub(1);
     }
 
     /// 行全体の `index` 番目を選ぶ
     pub fn select(&mut self, index: usize) {
         if index < self.row_count() {
+            self.moved = true;
             self.selected = index;
         }
     }
@@ -362,13 +432,34 @@ impl Launcher {
         Some((app, result))
     }
 
+    /// URL の行か検索の行を選んでいれば、その URL をブラウザで開く。開いた行と URL を返す。選んでいなければ何もせず `None`
+    pub fn open_selected_web(
+        &self,
+        opener: &dyn BrowserOpener,
+    ) -> Option<(WebRow, String, io::Result<()>)> {
+        let Some(Selected::Web(row)) = self.selected_row() else {
+            return None;
+        };
+        let url = row.url(self.search_template.as_deref()?);
+        let result = opener.open_url(&url);
+        Some((row.clone(), url, result))
+    }
+
     fn refresh(&mut self) {
         self.selected = 0;
+        self.moved = false;
         self.apps_expanded = false;
         self.keep_folded = false;
         let (calc, calc_only) = calc::row_for_query(&self.query);
         self.calc = calc;
         self.calc_only = calc_only;
+        // 「=」で始めたときは計算だけをする。計算式に見える文字では、検索の行を出さない（[`web::row_for_query`]）
+        self.web = match &self.search_template {
+            Some(_) if !calc_only => {
+                web::row_for_query(&self.query, calc::looks_like_expression(&self.query))
+            }
+            _ => None,
+        };
         if calc_only {
             self.hits.clear();
             self.frequent = 0;
@@ -1157,5 +1248,218 @@ mod tests {
         // 打ち直すと、ファイルが無いので全部出す（基準 2 のとおり）
         l.set_query_at("no", now);
         assert_eq!(l.folded_count(), 0);
+    }
+
+    // --- URL を開く行とブラウザで検索する行 ---
+
+    const TEMPLATE: &str = "https://search.example.com/?q={query}";
+
+    fn with_web(names: &[&str]) -> Launcher {
+        let mut l = launcher(names);
+        l.enable_web(TEMPLATE);
+        l
+    }
+
+    /// ブラウザで開こうとした URL を覚える偽物
+    #[derive(Default)]
+    struct FakeBrowser {
+        opened: RefCell<Vec<String>>,
+    }
+
+    impl BrowserOpener for FakeBrowser {
+        fn open_url(&self, url: &str) -> io::Result<()> {
+            self.opened.borrow_mut().push(url.to_string());
+            Ok(())
+        }
+    }
+
+    fn selected_web(l: &Launcher) -> Option<&WebRow> {
+        match l.selected_row()? {
+            Selected::Web(row) => Some(row),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_url_gets_a_selected_open_row_on_top_and_no_search_row() {
+        // 「Docs」は「docs.example.com」の頭に一致するが、URL の行がその上に来て選ばれる
+        let mut l = with_web(&["Docs Viewer", "Mail"]);
+        l.set_query("docs.example.com/guide");
+        assert_eq!(
+            l.web(),
+            Some(&WebRow::Open("https://docs.example.com/guide".into()))
+        );
+        assert_eq!(l.row_of_url(), Some(0));
+        assert_eq!(l.row_of_search(), None);
+        assert_eq!(l.row_of_hit(0), 1);
+        assert_eq!(l.row_count(), 1 + l.hits().len());
+        assert_eq!(
+            selected_web(&l),
+            Some(&WebRow::Open("https://docs.example.com/guide".into()))
+        );
+
+        let browser = FakeBrowser::default();
+        let (row, url, result) = l.open_selected_web(&browser).unwrap();
+        assert!(result.is_ok());
+        assert_eq!(row, WebRow::Open("https://docs.example.com/guide".into()));
+        assert_eq!(url, "https://docs.example.com/guide");
+        assert_eq!(*browser.opened.borrow(), ["https://docs.example.com/guide"]);
+    }
+
+    #[test]
+    fn with_no_candidates_the_search_row_is_the_only_row_and_selected() {
+        let mut l = with_web(&["Mail"]);
+        l.set_query("  paper cranes ");
+        assert!(!l.has_candidates());
+        assert_eq!(l.row_count(), 1);
+        assert_eq!(l.row_of_search(), Some(0));
+        assert_eq!(l.selected_index(), Some(0));
+        assert_eq!(
+            selected_web(&l),
+            Some(&WebRow::Search("paper cranes".into()))
+        );
+        // アプリは選んでいないので、アプリとしては開かない
+        assert_eq!(l.selected(), None);
+
+        // Enter で、雛形に言葉をパーセントエンコードして埋めた URL を開く
+        let browser = FakeBrowser::default();
+        let (_, url, _) = l.open_selected_web(&browser).unwrap();
+        assert_eq!(url, "https://search.example.com/?q=paper%20cranes");
+        assert_eq!(
+            *browser.opened.borrow(),
+            ["https://search.example.com/?q=paper%20cranes"]
+        );
+    }
+
+    #[test]
+    fn with_matching_apps_the_search_row_goes_last_and_the_top_app_stays_selected() {
+        let names = ["Tycoon", "Music Composer", "Mail", "Clock", "Code Studio"];
+        let mut plain = launcher(&names);
+        let mut l = with_web(&names);
+        plain.set_query("co");
+        l.set_query("co");
+        // アプリの並びと選ばれる行は、検索の行を出さないときと同じ
+        assert_eq!(shown(&l), shown(&plain));
+        assert_eq!(l.selected_index(), plain.selected_index());
+        assert_eq!(l.selected().unwrap().name, "Code Studio");
+        // 検索の行は一番下に 1 行足される
+        assert_eq!(l.row_count(), plain.row_count() + 1);
+        assert_eq!(l.row_of_search(), Some(plain.row_count()));
+        for _ in 0..10 {
+            l.select_next();
+        }
+        assert_eq!(selected_web(&l), Some(&WebRow::Search("co".into())));
+        // 検索の行を選んでいないときは、ブラウザで開かない
+        l.select_previous();
+        let browser = FakeBrowser::default();
+        assert!(l.open_selected_web(&browser).is_none());
+        assert!(browser.opened.borrow().is_empty());
+    }
+
+    #[test]
+    fn expressions_keep_their_rows_and_selection() {
+        let names = ["Interval Timer 10-2", "Mail"];
+        for query in ["1+2", "10-2", "(1200+34", "=2/3", "=12**3", "100/(5-5)"] {
+            let mut plain = launcher(&names);
+            let mut l = with_web(&names);
+            plain.set_query(query);
+            l.set_query(query);
+            assert_eq!(l.web(), None, "{query} には URL の行も検索の行も出さない");
+            assert_eq!(l.row_count(), plain.row_count(), "{query}");
+            assert_eq!(l.selected_index(), plain.selected_index(), "{query}");
+            assert_eq!(l.calc(), plain.calc(), "{query}");
+            assert_eq!(shown(&l), shown(&plain), "{query}");
+            assert_eq!(l.row_of_calc(), plain.calc().map(|_| 0), "{query}");
+        }
+    }
+
+    #[test]
+    fn nothing_typed_shows_no_web_row() {
+        let mut l = with_web(&["Mail", "Notes"]);
+        assert_eq!(l.web(), None);
+        assert_eq!(l.row_count(), 2);
+        l.set_query("   ");
+        assert_eq!(l.web(), None);
+    }
+
+    #[test]
+    fn web_rows_stay_hidden_until_enabled() {
+        let mut l = launcher(&["Mail"]);
+        l.set_query("example.com");
+        assert_eq!(l.web(), None);
+        assert_eq!(l.row_count(), 0);
+        l.set_query("paper");
+        assert_eq!(l.web(), None);
+        assert_eq!(l.selected_index(), None);
+    }
+
+    #[test]
+    fn the_search_row_sits_below_the_files() {
+        let mut l = with_home(&["Notes", "Numbers"]);
+        l.enable_web(TEMPLATE);
+        type_and_deliver(&mut l, "no", &["Documents/notes.txt"], Instant::now());
+        // Notes → notes.txt → 検索の行
+        assert_eq!(l.row_count(), 3);
+        assert_eq!(l.row_of_file(0), 1);
+        assert_eq!(l.row_of_search(), Some(2));
+        assert_eq!(l.selected().unwrap().name, "Notes");
+    }
+
+    #[test]
+    fn files_arriving_take_the_selection_from_a_search_row_that_was_only_there_by_default() {
+        // アプリが無く、ファイルを待つ間は検索の行だけが出て選ばれている。届いたら一番上（ファイルの 1 件目）を選ぶ
+        let mut l = with_home(&["Mail"]);
+        l.enable_web(TEMPLATE);
+        let now = Instant::now();
+        let due = l.set_query_at("report", now).unwrap();
+        assert_eq!(selected_web(&l), Some(&WebRow::Search("report".into())));
+        let asked = l.poll_files(due).unwrap();
+        l.deliver_files(&asked, Ok(vec![PathBuf::from("/h/Documents/report-a.txt")]));
+        assert_eq!(l.selected_file().unwrap().name, "report-a.txt");
+        assert_eq!(l.row_of_search(), Some(1));
+    }
+
+    #[test]
+    fn files_arriving_keep_a_search_row_the_user_moved_to() {
+        // Notes を選んでいたところから ↓ で検索の行へ動かした。その後にファイルが届いても検索の行を選び続ける
+        let mut l = with_home(&["Notes"]);
+        l.enable_web(TEMPLATE);
+        let now = Instant::now();
+        let due = l.set_query_at("note", now).unwrap();
+        l.select_next();
+        assert_eq!(selected_web(&l), Some(&WebRow::Search("note".into())));
+        let asked = l.poll_files(due).unwrap();
+        l.deliver_files(
+            &asked,
+            Ok(vec![
+                PathBuf::from("/h/a/note-1.txt"),
+                PathBuf::from("/h/a/note-2.txt"),
+            ]),
+        );
+        assert_eq!(l.row_of_search(), Some(3));
+        assert_eq!(l.selected_index(), Some(3));
+        assert_eq!(selected_web(&l), Some(&WebRow::Search("note".into())));
+    }
+
+    #[test]
+    fn a_selected_file_that_disappears_moves_to_the_row_above_not_to_the_search_row() {
+        let mut l = with_home(&["Notes"]);
+        l.enable_web(TEMPLATE);
+        let now = Instant::now();
+        type_and_deliver(&mut l, "note", &["a/note-1.txt"], now);
+        l.select_next();
+        assert_eq!(l.selected_file().unwrap().name, "note-1.txt");
+        // 同じ検索語で引き直したら、ファイルが無くなった
+        assert!(l.deliver_files("note", Ok(vec![])));
+        assert_eq!(l.selected().unwrap().name, "Notes");
+    }
+
+    #[test]
+    fn equals_prefix_shows_no_web_row_even_for_a_url_like_text() {
+        let mut l = with_web(&["Mail"]);
+        l.set_query("=example.com");
+        assert!(l.is_calc_only());
+        assert_eq!(l.web(), None);
+        assert!(matches!(l.selected_row(), Some(Selected::Calc(_))));
     }
 }
