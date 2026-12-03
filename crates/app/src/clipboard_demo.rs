@@ -420,6 +420,8 @@ pub fn scenario(name: &str, now: SystemTime) -> Option<Demo> {
                 "preview-wrap-scroll" => {
                     // record.sh は起動から 2 秒待って録り始めるので、最初の状態が映るよう間を置く
                     steps.insert(0, Step::Wait(ms(2_500)));
+                    // メモを選んで、つまみが上端にある状態を見せてから送る
+                    steps.push(Step::Wait(ms(1_200)));
                     for _ in 0..8 {
                         steps.extend([Step::Wait(ms(250)), Step::ScrollPreview(30)]);
                     }

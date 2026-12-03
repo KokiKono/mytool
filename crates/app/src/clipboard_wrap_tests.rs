@@ -240,3 +240,37 @@ fn widening_the_window_rewraps_the_text(cx: &mut TestAppContext) {
     let wide = screen.read_with(cx, |s, _| s.preview_lines().len());
     assert!(wide < narrow, "{wide} {narrow}");
 }
+
+#[gpui::test]
+fn scrolling_with_the_wheel_draws_the_lines_that_come_into_view(cx: &mut TestAppContext) {
+    // 上限（5 万字）まである文字列を、ホイールで 3,000 だけ下へ送る（約 158 行分）
+    let text = "あいうえおかきくけこ".repeat(5_000);
+    let (screen, cx) = open(cx, one(&text));
+    let body = cx.debug_bounds("detail-body").unwrap();
+    cx.simulate_event(ScrollWheelEvent {
+        position: body.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-3_000.))),
+        modifiers: Modifiers::default(),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+
+    // 描く範囲が送った先へ付いてきて、頭の行はもう描かない
+    let drawn = screen.read_with(cx, |s, _| s.drawn_preview_lines());
+    let top_line = (3_000. - 12.) / 19.;
+    assert!(drawn.start > 0, "{drawn:?}");
+    assert!((drawn.start as f32) <= top_line, "{drawn:?}");
+    // 見えている一番下の行まで描いている
+    let bottom_line = (3_000. - 12. + f32::from(body.size.height)) / 19.;
+    assert!(drawn.end as f32 >= bottom_line, "{drawn:?} {body:?}");
+    // 見えている位置の行は、プレビューの中に描かれている
+    let i = top_line.ceil() as usize + 1;
+    let name: &'static str = Box::leak(format!("detail-line-{i}").into_boxed_str());
+    let line = cx
+        .debug_bounds(name)
+        .expect("見えている位置の行が描かれていない");
+    assert!(
+        line.top() >= body.top() && line.bottom() <= body.bottom(),
+        "{line:?} {body:?}"
+    );
+}
