@@ -416,3 +416,17 @@ fn a_success_after_opening_the_window_again_does_not_close_it(cx: &mut TestAppCo
             .is_some()
     );
 }
+
+#[gpui::test]
+fn a_failure_seen_before_opening_something_else_is_not_shown_again(cx: &mut TestAppContext) {
+    let runner = Rc::new(RecordingSystem::holding());
+    let Opened { view, cx, .. } = open(cx, runner.clone(), Rc::default(), None);
+    type_and_settle(cx, "ゴミ箱");
+    cx.simulate_keystrokes("enter enter");
+    assert!(runner.finish(Err(std::io::Error::other("Finder が応えない"))));
+    cx.run_until_parked();
+    // 失敗の知らせが出ている画面で、打ち直さずに Enter で次のこと（ここでは同じ行の問い）を始めた
+    cx.simulate_keystrokes("enter");
+    view.update(cx, |v, cx| v.reset(FakeApps.apps(), cx));
+    assert_eq!(view.read_with(cx, |v, _| v.notice().cloned()), None);
+}

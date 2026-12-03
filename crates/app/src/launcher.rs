@@ -673,6 +673,10 @@ impl LauncherView {
     /// 選んでいる行で Enter を押したときの動き。答えの行ならクリップボードに入れ、アプリやファイルの行なら開き、
     /// URL の行と検索の行ならブラウザで開く
     pub fn confirm_selected(&mut self, cx: &mut Context<Self>) {
+        // 操作の失敗の知らせを出したまま次のことを始めたなら、利用者は見ているので、次に出したときにはもう出さない
+        if self.unseen_failure.is_some() && self.unseen_failure == self.notice {
+            self.unseen_failure = None;
+        }
         match self.state.selected_row() {
             Some(Selected::Calc(CalcRow::Answer(answer))) => {
                 let text = answer.copied.clone();
