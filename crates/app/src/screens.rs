@@ -12,6 +12,7 @@ use std::time::SystemTime;
 
 use ::launcher::files::Spotlight;
 use ::launcher::usage::{FileUsageStore, MemoryUsageStore};
+use ::launcher::web::WebSettings;
 use ::launcher::{AppSource, DirSource, OpenCommand};
 use ::resident::Screen;
 use ::resident::place::{FilePlaceStore, Saved};
@@ -29,7 +30,7 @@ use crate::asker::{Asker, OnThread};
 use crate::clipboard::{self, ClipboardScreen, Clock};
 use crate::composer::Composer;
 use crate::launcher::LauncherView;
-use crate::launcher_demo::{FakeApps, FakeFiles, FakeIcons, FakeOpener};
+use crate::launcher_demo::{FakeApps, FakeBrowser, FakeFiles, FakeIcons, FakeOpener};
 use crate::resident::{Screens, Shell};
 use crate::resident_demo::ResidentDemo;
 use crate::root::Root;
@@ -213,6 +214,8 @@ pub fn open_demo(
                     view.set_home(Some(PathBuf::from(launcher_demo::HOME)));
                     // アイコンも作り物（一色の四角）にする。手元のアプリやファイルのアイコンは読まない
                     view.enable_icons(Arc::new(FakeIcons::default()));
+                    // ブラウザも偽物にする。利用者の設定ファイルは読まず、既定の雛形で検索の URL を作る
+                    view.enable_web(WebSettings::default(), Rc::new(FakeBrowser::default()));
                     view.run_script(steps, window, cx);
                     view
                 })
@@ -396,6 +399,11 @@ fn run_resident(screen: Option<&str>) {
                 view.set_home(home);
                 // アイコンは Finder と同じもの（NSWorkspace）を、別のスレッドで読む
                 view.enable_icons(Arc::new(::launcher::icons::WorkspaceIcons));
+                // 検索の URL の雛形は mytool のデータの置き場の下の launcher/web.json から読む。無い・使えないときは既定の雛形
+                let web = WebSettings::load_or_default(&WebSettings::path_in(&data_dir), |e| {
+                    eprintln!("ランチャーの検索の設定を使えないので、既定の雛形で検索する: {e}");
+                });
+                view.enable_web(web, Rc::new(OpenCommand));
                 view
             }),
             settings: cx.new(|cx| SettingsView::new(shortcut_store.load(), cx)),

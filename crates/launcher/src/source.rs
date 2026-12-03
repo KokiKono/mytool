@@ -205,6 +205,13 @@ impl FileOpener for OpenCommand {
     }
 }
 
+impl crate::web::BrowserOpener for OpenCommand {
+    /// `open` に URL を渡すと、既定のブラウザで開く。URL は `http://`・`https://` で始まるので、`open` の引数（`-` で始まるもの）と取り違えない
+    fn open_url(&self, url: &str) -> io::Result<()> {
+        run_open(&[], Path::new(url))
+    }
+}
+
 fn run_open(flags: &[&str], path: &Path) -> io::Result<()> {
     let status = Command::new("open").args(flags).arg(path).status()?;
     if status.success() {
