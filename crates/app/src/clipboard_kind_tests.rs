@@ -211,19 +211,40 @@ fn the_kind_and_the_search_both_apply(cx: &mut TestAppContext) {
 fn no_rows_of_the_kind_shows_why(cx: &mut TestAppContext) {
     // URL の行が 1 つも無い履歴
     let (screen, cx) = open(cx, history(&[Some("ふつうのメモ"), None]), &[]);
+    let message = |screen: &Entity<ClipboardScreen>, cx: &mut VisualTestContext| {
+        screen.read_with(cx, |s, _| {
+            let (selector, title, _) = s.empty_message();
+            (selector, title.to_string())
+        })
+    };
 
     screen.update(cx, |s, cx| s.set_kind(Kind::Url, cx));
     cx.run_until_parked();
     assert!(listed(&screen, cx).is_empty());
+    assert_eq!(
+        message(&screen, cx),
+        ("no-kind-match", "この種類（URL）の行はありません".into())
+    );
     assert!(
         cx.debug_bounds("no-kind-match").is_some(),
         "この種類の行が無いことを出していない"
     );
 
-    // 「画像」で何か打つと、画像の行は検索の文字では当たらないので 0 件になる
+    // 「画像」で何か打つと、画像の行は検索の文字では当たらないので 0 件になり、打った文字も添えて出す
     screen.update(cx, |s, cx| s.set_kind(Kind::Image, cx));
     type_search(&screen, cx, "メモ");
     assert!(listed(&screen, cx).is_empty());
+    assert_eq!(
+        message(&screen, cx),
+        (
+            "no-kind-match",
+            "この種類（画像）で「メモ」を含む行はありません".into()
+        )
+    );
+    // 描いたものにも出ている（一覧の中に、0 件の知らせが 1 つ描かれている）
+    let shown = cx.debug_bounds("no-kind-match").unwrap();
+    let list = cx.debug_bounds("list").unwrap();
+    assert!(list.contains(&shown.center()));
 }
 
 #[gpui::test]

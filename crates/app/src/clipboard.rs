@@ -1127,7 +1127,6 @@ impl ClipboardScreen {
             .into_any_element()
     }
 
-    /// 「ピン留め」「履歴」の見出し。
     /// 検索欄の右の「すべて / 文字 / 画像 / URL」の切り替え。選んでいるものは選んでいる行と同じ青で塗る
     fn render_kinds(&self, cx: &mut Context<Self>) -> AnyElement {
         div()
@@ -1168,6 +1167,7 @@ impl ClipboardScreen {
             .into_any_element()
     }
 
+    /// 「ピン留め」「履歴」の見出し。
     fn render_heading(id: &'static str, title: &'static str) -> AnyElement {
         div()
             .id(id)
@@ -1193,9 +1193,10 @@ impl ClipboardScreen {
             .into_any_element()
     }
 
-    fn render_empty(&self) -> AnyElement {
+    /// 一覧に出す行が 1 つも無いときの、目印（debug_selector）・見出し・説明
+    pub fn empty_message(&self) -> (&'static str, SharedString, &'static str) {
         let empty = self.shelf.history().is_empty() && self.shelf.pins().is_empty();
-        let (selector, title, body): (&'static str, SharedString, &str) = if empty {
+        if empty {
             (
                 "empty-history",
                 "まだ履歴がありません".into(),
@@ -1222,7 +1223,11 @@ impl ClipboardScreen {
                 format!("「{}」を含むピン留めと履歴はありません", self.query.trim()).into(),
                 "画像は「画像」で探せます。検索欄の文字を消すと、すべてのピン留めと履歴に戻ります。",
             )
-        };
+        }
+    }
+
+    fn render_empty(&self) -> AnyElement {
+        let (selector, title, body) = self.empty_message();
         div()
             .id("empty")
             .debug_selector(|| selector.into())
