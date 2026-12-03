@@ -32,10 +32,10 @@ fn web_formats() -> Vec<(FormatKind, Vec<u8>)> {
     ]
 }
 
-/// 前後に空白と改行、行末の空白、3 行続く空行が付いた、作り物のコピー
+/// 前後に空行、全行に共通の字下げ（2 文字）、行末の空白、3 行続く空行が付いた、作り物のコピー
 const MESSY: &str = "\n  見出しの例  \n\n\n\n    字下げした行   \n";
-/// [`MESSY`] を整えた文字列
-const TIDIED: &str = "見出しの例\n\n    字下げした行";
+/// [`MESSY`] を整えた文字列。共通の 2 文字を外し、相対的な字下げ（2 文字）は残る
+const TIDIED: &str = "見出しの例\n\n  字下げした行";
 
 /// 古い順に: 書式付きの [`MESSY`]（10 秒）、書式なしの文字列（20 秒）。一覧では書式なしが上、書式付きが 2 行目
 fn mixed_history() -> History {
@@ -101,7 +101,7 @@ fn shift_enter_restores_the_selected_row_tidied_and_without_formatting(cx: &mut 
     assert_eq!(how(&screen, cx), Some(RestoredHow::Tidied));
     assert_eq!(
         notice(&screen, cx).as_deref(),
-        Some("整えて書式なしで戻した: 見出しの例⏎⏎    字下げした行")
+        Some("整えて書式なしで戻した: 見出しの例⏎⏎  字下げした行")
     );
     // Enter と同じく、戻したら用が済んだと知らせる（常駐の側が画面を隠す）
     assert_eq!(*got.borrow(), [ScreenEvent::Done]);
