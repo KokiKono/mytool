@@ -4,6 +4,8 @@
 //! 右側のプレビューに出す時刻・文字数の書き方と、検索に一致した部分の位置も `clipboard_history::detail` にある。
 //! プレビューの本文をどこで折り返すか（ぶら下げ字下げ・行頭禁則）は `clipboard_history::wrap`、右端のスクロールバーの
 //! つまみの位置は `clipboard_history::scrollbar` にあり、ここは字の幅を実際のフォントで測って渡し、決まった行を並べるだけ。
+//! ⇧Enter の「整えて戻す」の整え方（`clipboard_history::tidy`）と、書式を覚えるかどうか（`clipboard_history::formatting`）も
+//! `clipboard_history` にあり、ここはキーを受けて戻し方を選び、知らせと「書式あり」の印を出すだけ。
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -13,9 +15,9 @@ use std::time::{Duration, SystemTime};
 
 use clipboard_history::{
     Clip, ClipImage, Content, History, Item, Listing, Measure, MemoryPinStore, NEWLINE_MARK,
-    Observed, PREVIEW_CHARS, Pasteboard, PinStore, Shelf, Thumb, TimeZone, UNDO_WINDOW, VisualLine,
-    char_count_label, copied_at_label, cut_notice, detail_text, match_ranges, relative_time,
-    scrollbar, visible_lines, wrap_text,
+    Observed, PREVIEW_CHARS, Pasteboard, PinStore, RestoreAs, Shelf, Thumb, TimeZone, UNDO_WINDOW,
+    VisualLine, char_count_label, copied_at_label, cut_notice, detail_text, match_ranges,
+    relative_time, scrollbar, visible_lines, wrap_text,
 };
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
@@ -29,13 +31,13 @@ use crate::text_area::{self, TextArea};
 
 actions!(
     clipboard_history,
-    [Dismiss, TogglePin, DeleteRow, UndoDelete]
+    [Dismiss, TogglePin, DeleteRow, UndoDelete, RestoreTidied]
 );
 
 const CONTEXT: &str = "ClipboardHistory";
 
 /// Esc で画面を隠し、⌘P で選んでいる行をピン留めする（もう一度で外す）。⌘⌫ で選んでいる行を消し、
-/// 消した直後なら ⌘Z で戻す。入力欄（TextArea）のキーは
+/// 消した直後なら ⌘Z で戻す。⇧Enter で選んでいる行を整えて（書式なしで）戻す。入力欄（TextArea）のキーは
 /// `text_area::bind_keys` で別に割り当てる。ここで割り当て直すと、後から足したほうが勝つ gpui の決まりで、
 /// ランチャーが上書きした ↑↓ を戻してしまうため
 pub fn bind_keys(cx: &mut App) {
@@ -44,6 +46,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-p", TogglePin, Some(CONTEXT)),
         KeyBinding::new("cmd-backspace", DeleteRow, Some(CONTEXT)),
         KeyBinding::new("cmd-z", UndoDelete, Some(CONTEXT)),
+        KeyBinding::new("shift-enter", RestoreTidied, Some(CONTEXT)),
     ]);
 }
 
@@ -88,6 +91,12 @@ const ROW_TEXT_WIDTH: Pixels = px(360. - 2. * 8. - 2. * 12.);
 /// 行の右端に置く時刻（「23 時間前」まで）の幅と、本文との間。
 const AGE_WIDTH: Pixels = px(68.);
 
+/// 書式も覚えた行に出す「書式あり」の印の幅（時刻やピン留めの印との間を含む）
+const FORMATTED_WIDTH: Pixels = px(64.);
+
+/// 「書式あり」の印の文字
+pub const FORMATTED_MARK: &str = "書式あり";
+
 /// 時刻の左に置く、ピン留めの付け外しの印（「ピン留め」「外す」）の幅。選んでいる行とマウスを載せた行にだけ
 /// 場所を空ける（ほかの行は本文をその分長く出す）
 const PIN_WIDTH: Pixels = px(70.);
@@ -110,6 +119,7 @@ pub const DELETED_NOTICE: &str = "消しました  ⌘Z で戻す";
 pub const KEY_HELP: &[&str] = &[
     "↑↓ で選ぶ",
     "Enter で戻して閉じる",
+    "⇧Enter で整えて戻す",
     "⌘P でピン留め・外す",
     "⌘⌫ で消す",
     "Esc で閉じる",
@@ -164,6 +174,38 @@ pub struct Row {
     pub pinned: bool,
     /// 画像の行なら、その画像の hash（縮小画像を引く鍵）
     pub image: Option<u64>,
+    /// 書式も覚えた行なら true（行に「書式あり」の印を出す）
+    pub formatted: bool,
+}
+
+/// 直前にクリップボードへ戻した中身と、その戻し方。画面の下に知らせを出す
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Restored {
+    /// 戻した中身。整えて戻したなら整えた後の文字列
+    pub content: Content,
+    pub how: RestoredHow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoredHow {
+    /// コピーしたときのまま（書式は無かった）
+    AsCopied,
+    /// コピーしたときのまま、書式も付けた
+    WithFormatting,
+    /// 整えて、書式を付けずに戻した
+    Tidied,
+}
+
+impl Restored {
+    /// 画面の下に出す知らせ
+    pub fn notice(&self) -> String {
+        let preview = self.content.preview(60);
+        match self.how {
+            RestoredHow::AsCopied => format!("クリップボードに戻した: {preview}"),
+            RestoredHow::WithFormatting => format!("書式も付けて戻した: {preview}"),
+            RestoredHow::Tidied => format!("整えて書式なしで戻した: {preview}"),
+        }
+    }
 }
 
 pub struct ClipboardScreen {
@@ -176,8 +218,8 @@ pub struct ClipboardScreen {
     matches: Listing,
     /// 上から何行目を選んでいるか（見出しは数えない）
     selected: usize,
-    /// 直前にクリップボードへ戻した中身。画面の下に知らせを出す
-    restored: Option<Content>,
+    /// 直前にクリップボードへ戻した中身と戻し方。画面の下に知らせを出す
+    restored: Option<Restored>,
     /// 操作できなかった理由など、次の操作で消える知らせ（画像の行で ⌘P を押したときなど）
     hint: Option<&'static str>,
     /// 履歴の画像の縮小画像。鍵は画像の hash
@@ -306,7 +348,13 @@ impl ClipboardScreen {
         &self.search
     }
 
+    /// 直前にクリップボードへ戻した中身（整えて戻したなら整えた後の文字列）
     pub fn restored(&self) -> Option<&Content> {
+        self.restored.as_ref().map(|r| &r.content)
+    }
+
+    /// 直前にクリップボードへ戻した中身と戻し方
+    pub fn restored_how(&self) -> Option<&Restored> {
         self.restored.as_ref()
     }
 
@@ -482,6 +530,7 @@ impl ClipboardScreen {
                         Clip::Image(image) => Some(image.hash()),
                         Clip::Text(_) => None,
                     },
+                    formatted: self.shelf.has_formatting(item),
                 })
             })
             .collect()
@@ -618,15 +667,34 @@ impl ClipboardScreen {
     }
 
     /// 選んでいる行の中身（文字列か画像）をクリップボードへ戻す。履歴の行は履歴の一番上へ移り、選択もそれに付いていく。
-    /// ピン留めの行は動かない
+    /// ピン留めの行は動かない。書式も覚えた行は書式も付けて戻す
     pub fn restore_selected(&mut self, cx: &mut Context<Self>) {
+        self.restore_selected_as(RestoreAs::AsCopied, cx);
+    }
+
+    /// 選んでいる行を整えて、書式を付けずに戻す（⇧Enter）。画像の行は [`ClipboardScreen::restore_selected`] と同じに戻す
+    pub fn restore_selected_tidied(&mut self, cx: &mut Context<Self>) {
+        self.restore_selected_as(RestoreAs::Tidied, cx);
+    }
+
+    fn restore_selected_as(&mut self, how: RestoreAs, cx: &mut Context<Self>) {
         let Some(item) = self.matches.get(self.selected) else {
             return;
         };
-        let Some(content) = self.shelf.restore(item, &*self.clipboard, (self.now)()) else {
+        let formatted = self.shelf.has_formatting(item);
+        let Some(content) = self
+            .shelf
+            .restore_as(item, &*self.clipboard, (self.now)(), how)
+        else {
             return;
         };
-        self.restored = Some(content);
+        let how = match (how, &content) {
+            (_, Content::Image(_)) => RestoredHow::AsCopied,
+            (RestoreAs::Tidied, Content::Text(_)) => RestoredHow::Tidied,
+            (RestoreAs::AsCopied, _) if formatted => RestoredHow::WithFormatting,
+            (RestoreAs::AsCopied, _) => RestoredHow::AsCopied,
+        };
+        self.restored = Some(Restored { content, how });
         self.hint = None;
         self.refresh_matches();
         // 戻した履歴の文字列は検索に合ったまま一番新しくなるので、絞った一覧でも履歴の先頭に来る
@@ -757,6 +825,10 @@ impl ClipboardScreen {
         self.restore_selected(cx);
     }
 
+    fn on_restore_tidied(&mut self, _: &RestoreTidied, _: &mut Window, cx: &mut Context<Self>) {
+        self.restore_selected_tidied(cx);
+    }
+
     fn on_dismiss(&mut self, _: &Dismiss, _: &mut Window, cx: &mut Context<Self>) {
         // IME の変換中の Esc は変換の取り消しなので、隠さない
         if self.search.read(cx).is_composing() {
@@ -797,11 +869,19 @@ impl ClipboardScreen {
         let group: SharedString = format!("row-{i}").into();
         let is_image = row.image.is_some();
         // ピン留めの印を見せる行（選んでいる行とマウスを載せた行）だけ、本文を印の手前で切る
-        let reserve = if !is_image && (row.selected || hovered) {
+        let shows_pin = !is_image && (row.selected || hovered);
+        let marks = if shows_pin {
             AGE_WIDTH + PIN_WIDTH
         } else {
             AGE_WIDTH
         };
+        let reserve = if row.formatted {
+            marks + FORMATTED_WIDTH
+        } else {
+            marks
+        };
+        let formatted = row.formatted;
+        let selected = row.selected;
         let body = if is_image {
             // 縮小画像を左に、大きさを右に並べる。文字は短いので flex にしてもはみ出さない
             div()
@@ -850,6 +930,10 @@ impl ClipboardScreen {
                     .truncate()
                     .child(body),
             )
+            // 書式も覚えた行は、時刻（とピン留めの印）の左に「書式あり」の印を出す
+            .when(formatted, |d| {
+                d.child(Self::render_formatted_mark(i, marks, selected))
+            })
             // 画像はピン留めできないので、付け外しの印を出さない
             .when(!is_image, |d| {
                 d.child(Self::render_pin_mark(
@@ -880,6 +964,32 @@ impl ClipboardScreen {
                             .debug_selector(move || format!("age-{i}"))
                             .child(row.age),
                     ),
+            )
+            .into_any_element()
+    }
+
+    /// 書式も覚えた行に出す「書式あり」の印。右端から `right` だけ離して置く（時刻とピン留めの印の左）
+    fn render_formatted_mark(i: usize, right: Pixels, selected: bool) -> AnyElement {
+        div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .right(right)
+            .w(FORMATTED_WIDTH)
+            .flex()
+            .items_center()
+            .justify_end()
+            .child(
+                div()
+                    .id(("formatted", i))
+                    .debug_selector(move || format!("formatted-{i}"))
+                    .px_1()
+                    .rounded_sm()
+                    .text_xs()
+                    .line_height(px(16.))
+                    .when(selected, |d| d.bg(rgb(0x4a6596)).text_color(rgb(0xe6eefc)))
+                    .when(!selected, |d| d.bg(rgb(0x3a3530)).text_color(rgb(0xd8c8a8)))
+                    .child(FORMATTED_MARK),
             )
             .into_any_element()
     }
@@ -994,7 +1104,7 @@ impl ClipboardScreen {
             (
                 "empty-history",
                 "まだ履歴がありません".into(),
-                "ほかのアプリで文字列や画像をコピーすると、ここに新しい順に並びます。\n↑↓ で選んで Enter を押すと、それをもう一度クリップボードに入れます。⌘P で文字列を上に固定（ピン留め）できます。",
+                "ほかのアプリで文字列や画像をコピーすると、ここに新しい順に並びます。\n↑↓ で選んで Enter を押すと、それをもう一度クリップボードに入れます。⇧Enter なら前後の空白と書式を除いて入れます。⌘P で文字列を上に固定（ピン留め）できます。",
             )
         } else {
             (
@@ -1357,6 +1467,7 @@ impl Render for ClipboardScreen {
             .on_action(cx.listener(Self::on_up))
             .on_action(cx.listener(Self::on_down))
             .on_action(cx.listener(Self::on_enter))
+            .on_action(cx.listener(Self::on_restore_tidied))
             .on_action(cx.listener(Self::on_toggle_pin))
             .on_action(cx.listener(Self::on_delete_row))
             .on_action(cx.listener(Self::on_undo_delete))
@@ -1418,13 +1529,8 @@ impl Render for ClipboardScreen {
                 self.hint
                     .map(|text| Self::render_notice("hint", 0x6a6a6a, 0x2a2a2a, text.into())),
             )
-            .children(self.restored.as_ref().map(|content| {
-                Self::render_notice(
-                    "restored",
-                    0x4c9a5c,
-                    0x1f3324,
-                    format!("クリップボードに戻した: {}", content.preview(60)),
-                )
+            .children(self.restored.as_ref().map(|restored| {
+                Self::render_notice("restored", 0x4c9a5c, 0x1f3324, restored.notice())
             }))
             .children(
                 self.showing_deleted_notice().then(|| {

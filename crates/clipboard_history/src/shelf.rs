@@ -5,6 +5,8 @@
 //! - ピン留めを外した文字列は、最後にコピーした時刻の位置で履歴に戻す（古すぎて上限からあふれるなら戻らない）
 //! - ピン留めを変えるたびに [`PinStore`] へ保存する。保存に失敗しても画面の上のピン留めはそのまま使える
 //! - 画像はピン留めできない（ピン留めは保存するが、画像は終了後に残さない決まりのため）
+//! - ピン留めは文字列だけを保存する。書式（[`crate::formatting`]）を覚えた行をピン留めすると、書式は手放す
+//!   （書式の中身をファイルへ書き出さないため）。ピン留めの行は、そのまま戻しても書式は付かない
 //! - 行を消せる（[`Shelf::delete`]）。ピン留めの行を消したらピン留めからも外して保存し直す（履歴へは戻さない）
 //! - 消した直後の 1 件だけ、[`UNDO_WINDOW`] の間は元の位置に戻せる（[`Shelf::undo_delete`]）。次の行を消すと、
 //!   前に消した行はもう戻せない。時間が過ぎたら消した中身も手放す（パスワードなどをメモリに残し続けないため）
@@ -14,7 +16,7 @@ use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 use crate::pins::{Pin, PinStore};
-use crate::{ClipImage, Content, Entry, History, Observed, Pasteboard};
+use crate::{ClipImage, Content, Entry, History, Observed, Pasteboard, RestoreAs};
 
 /// 消した行を戻せる時間。画面の「消しました ⌘Z で戻す」も、この間だけ出す
 pub const UNDO_WINDOW: Duration = Duration::from_secs(5);
@@ -186,6 +188,18 @@ impl Shelf {
         }
     }
 
+    /// `item` が書式も覚えている行か（ピン留めの行と画像の行は覚えない）
+    pub fn has_formatting(&self, item: Item) -> bool {
+        match item {
+            Item::Pinned(_) => false,
+            Item::History(i) => self
+                .history
+                .entries()
+                .get(i)
+                .is_some_and(Entry::has_formatting),
+        }
+    }
+
     /// `item` をピン留めできるか（またはもう外せるか）。履歴の画像はピン留めできない
     pub fn can_toggle_pin(&self, item: Item) -> bool {
         match self.get(item) {
@@ -353,14 +367,26 @@ impl Shelf {
         board: &dyn Pasteboard,
         at: SystemTime,
     ) -> Option<Content> {
+        self.restore_as(item, board, at, RestoreAs::AsCopied)
+    }
+
+    /// [`Shelf::restore`] と同じだが、戻し方を `how` で選ぶ（[`History::restore_as`]）。
+    /// [`RestoreAs::Tidied`] ならピン留めの行も整えた文字列を戻す。並びと保存している文字列は変えない
+    pub fn restore_as(
+        &mut self,
+        item: Item,
+        board: &dyn Pasteboard,
+        at: SystemTime,
+        how: RestoreAs,
+    ) -> Option<Content> {
         match item {
-            Item::History(i) => self.history.restore(i, board, at),
+            Item::History(i) => self.history.restore_as(i, board, at, how),
             Item::Pinned(i) => {
                 let pin = self.pins.get_mut(i)?;
                 pin.copied_at = at;
-                board.write_text(&pin.text);
+                let written = crate::write_as(board, &Content::Text(pin.text.clone()), None, how);
                 self.history.note_own_write(board);
-                Some(Content::Text(pin.text.clone()))
+                Some(written)
             }
         }
     }

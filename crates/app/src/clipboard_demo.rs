@@ -5,7 +5,9 @@ use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 use clipboard_history::image::sample;
-use clipboard_history::{ClipImage, FakePasteboard, History, ImageFormat, Pin};
+use clipboard_history::{
+    ClipImage, FakePasteboard, FormatKind, Formatting, History, ImageFormat, Pin,
+};
 use gpui::Context;
 
 use crate::clipboard::ClipboardScreen;
@@ -19,6 +21,8 @@ pub enum Step {
     Up,
     Down,
     Enter,
+    /// ⇧Enter。選んでいる行を整えて、書式を付けずに戻す
+    ShiftEnter,
     /// ⌘P。選んでいる行をピン留めする（ピン留めの行なら外す）
     TogglePin,
     /// ⌘⌫。選んでいる行を消す
@@ -76,6 +80,52 @@ const FAKE_COPIES: &[(u64, &str)] = &[
         "長い文章の例: 一覧の 1 行に収まらない長さの文字列は、右端で切って末尾に省略の記号を付けます。時刻の列には重なりません。",
     ),
 ];
+
+/// `formatted` と `tidy` の台本で履歴に混ぜる、書式付きでコピーしたことにする作り物の文字列。
+/// 左はコピーしてから経った秒数。Web のページや文書からコピーしたときのように、前後の空白・改行や、行末の空白、
+/// 何行も続く空行を付けてある
+const FAKE_FORMATTED: &[(u64, &str)] = &[
+    (
+        45,
+        "\n   見本の製品ページの見出し   \n\n\n\n本文の 1 行目です。   \n    字下げした補足の行\n\n",
+    ),
+    (
+        8 * 60,
+        "見本の議事録  \n- 決まったこと: 次回は 10 日\n- 宿題: 資料の見直し\n\n",
+    ),
+    (3 * 3_600 + 5 * 60, "  架空の会社案内の住所欄  "),
+];
+
+/// 作り物の書式（RTF と HTML）。中身は `text` を太字にしただけのもの
+fn fake_formatting(text: &str) -> Option<Formatting> {
+    let escaped = text.replace('&', "&amp;").replace('<', "&lt;");
+    Formatting::keep(vec![
+        (FormatKind::Rtf, b"{\\rtf1\\ansi {\\b sample}}".to_vec()),
+        (
+            FormatKind::Html,
+            format!("<b style=\"font-size:18px;color:#c03\">{escaped}</b>").into_bytes(),
+        ),
+    ])
+}
+
+/// 作り物の文字列に、書式付きの作り物の文字列（[`FAKE_FORMATTED`]）を混ぜた履歴と、一番新しい文字列が残っている偽のクリップボード
+pub fn fake_history_with_formatting(now: SystemTime) -> (History, Rc<FakePasteboard>) {
+    let at = |ago: u64| now - Duration::from_secs(ago);
+    let clipboard = Rc::new(FakePasteboard::new(Some(FAKE_COPIES[0].1)));
+    let mut copies: Vec<(u64, &str, bool)> = FAKE_COPIES
+        .iter()
+        .map(|(ago, text)| (*ago, *text, false))
+        .chain(FAKE_FORMATTED.iter().map(|(ago, text)| (*ago, *text, true)))
+        .collect();
+    copies.sort_by_key(|(ago, ..)| std::cmp::Reverse(*ago));
+    let mut history = History::default();
+    for (ago, text, formatted) in copies {
+        let formatting = formatted.then(|| fake_formatting(text)).flatten();
+        history.push_formatted(text, formatting, at(ago));
+    }
+    history.note_own_write(&*clipboard);
+    (history, clipboard)
+}
 
 /// 作り物のピン留め。左はピン留めしてから経った秒数（ピン留めした順に並べる）
 const FAKE_PINS: &[(u64, &str)] = &[
@@ -543,6 +593,32 @@ pub fn scenario(name: &str, now: SystemTime) -> Option<Demo> {
                 steps,
             });
         }
+        // 書式付きでコピーした行に「書式あり」の印が付いた一覧。書式付きの 1 行目（上から 2 行目）を選んでおく
+        "formatted" => {
+            let (history, clipboard) = fake_history_with_formatting(now);
+            return Some(Demo {
+                history,
+                pins,
+                clipboard,
+                steps: vec![Step::Wait(ms(300)), Step::Down],
+            });
+        }
+        // 書式付きの行（上から 2 行目）を選び、⇧Enter で整えて戻す。整えた文字列が知らせに出る
+        "tidy" => {
+            let (history, clipboard) = fake_history_with_formatting(now);
+            // record.sh は起動から 2 秒待って録り始めるので、最初の状態が映るよう間を置く
+            return Some(Demo {
+                history,
+                pins,
+                clipboard,
+                steps: vec![
+                    Step::Wait(ms(2_500)),
+                    Step::Down,
+                    Step::Wait(ms(1_200)),
+                    Step::ShiftEnter,
+                ],
+            });
+        }
         "concealed" => {
             // 印の無いコピーで印付きのコピーを挟む。画面は 0.5 秒ごとに見に行くので、1 件ずつ見えるよう間を空ける
             let gap = ms(700);
@@ -609,6 +685,7 @@ impl ClipboardScreen {
             Step::Up => self.select_previous(cx),
             Step::Down => self.select_next(cx),
             Step::Enter => self.restore_selected(cx),
+            Step::ShiftEnter => self.restore_selected_tidied(cx),
             Step::TogglePin => self.toggle_pin_selected(cx),
             Step::Delete => self.delete_selected(cx),
             Step::Undo => self.undo_delete(cx),

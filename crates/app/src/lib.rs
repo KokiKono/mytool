@@ -23,6 +23,8 @@ mod clipboard_preview_tests;
 #[cfg(test)]
 mod clipboard_tests;
 #[cfg(test)]
+mod clipboard_tidy_tests;
+#[cfg(test)]
 mod clipboard_wrap_tests;
 #[cfg(test)]
 mod launcher_files_tests;

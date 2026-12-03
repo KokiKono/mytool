@@ -8,6 +8,8 @@
 //! - 新しいコピーかどうかは、中身ではなくクリップボードの変更回数で見分ける（同じ文字列を続けてコピーしても時刻が今になる）
 //! - 「履歴に残さないで」の印（[`CONCEALED_TYPES`]）が付いたコピーは、文字列でも画像でも入れない。中身も読まない
 //! - 履歴は保存しない（アプリを終了すると消える）。保存するのはピン留め（[`pins`]）だけで、画像はピン留めできない
+//! - 文字列と一緒に書式（RTF・HTML）が載っていれば、上限の中で書式も覚える（[`formatting`]）。そのまま戻す
+//!   （[`RestoreAs::AsCopied`]）と書式も付けて戻し、整えて戻す（[`RestoreAs::Tidied`]）と [`tidy`] で整えた文字列だけを戻す
 //!
 //! ピン留めと履歴を合わせた一覧の規則は [`shelf`] にある。画像 1 枚の扱いは [`image`] にある。
 //! 選んでいる行の中身を全部見せるプレビューの規則（時刻・文字数の書き方、一致した部分の位置）は [`detail`] にある。
@@ -16,6 +18,7 @@
 use std::time::{Duration, SystemTime};
 
 pub mod detail;
+pub mod formatting;
 pub mod image;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -23,12 +26,17 @@ mod pasteboard;
 pub mod pins;
 pub mod scrollbar;
 pub mod shelf;
+pub mod tidy;
 pub mod wrap;
+
+#[cfg(test)]
+mod restore_tests;
 
 pub use detail::{
     DETAIL_CHARS_LIMIT, Detail, FixedOffset, TimeZone, char_count, char_count_label,
     copied_at_label, cut_notice, detail_text, match_ranges,
 };
+pub use formatting::{FORMATTING_BYTES_LIMIT, FormatKind, Formatting, HTML_TYPE, RTF_TYPE};
 pub use image::{ClipImage, IMAGE_WORD, ImageFormat, PNG_TYPE, TIFF_TYPE};
 #[cfg(target_os = "macos")]
 pub use macos::{SystemPasteboard, SystemTimeZone};
@@ -38,6 +46,7 @@ pub use pasteboard::{
 pub use pins::{FilePinStore, MemoryPinStore, Pin, PinStore};
 pub use scrollbar::Thumb;
 pub use shelf::{Changed, Clip, Item, Listing, Shelf, Toggled, UNDO_WINDOW};
+pub use tidy::tidy;
 pub use wrap::{Measure, VisualLine, visible_lines, wrap_text};
 
 /// 何も指定しないときに覚えておく件数。
@@ -111,12 +120,55 @@ impl Content {
 pub struct Entry {
     pub content: Content,
     pub copied_at: SystemTime,
+    /// コピーしたときに文字列と一緒に載っていた書式。無い・大きすぎて覚えなかったときは `None`
+    pub formatting: Option<Formatting>,
 }
 
 impl Entry {
     /// 文字列の行ならその文字列
     pub fn text(&self) -> Option<&str> {
         self.content.text()
+    }
+
+    /// 書式も覚えている行か
+    pub fn has_formatting(&self) -> bool {
+        self.formatting.is_some()
+    }
+}
+
+/// 履歴の行をクリップボードへ戻すときの戻し方。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoreAs {
+    /// コピーしたときのまま戻す（Enter）。書式を覚えていれば書式も付ける
+    AsCopied,
+    /// 文字列を [`tidy`] で整え、書式を付けずに戻す（⇧Enter）。画像は [`RestoreAs::AsCopied`] と同じに戻す
+    Tidied,
+}
+
+/// `content`（と書式）を、`how` の戻し方でクリップボードへ書き、書いた中身を返す。整えた文字列なら整えた後の文字列を返す
+pub(crate) fn write_as(
+    board: &dyn Pasteboard,
+    content: &Content,
+    formatting: Option<&Formatting>,
+    how: RestoreAs,
+) -> Content {
+    match (content, how) {
+        (Content::Text(text), RestoreAs::Tidied) => {
+            let tidied = tidy(text);
+            board.write_text(&tidied);
+            Content::Text(tidied)
+        }
+        (Content::Text(text), RestoreAs::AsCopied) => {
+            match formatting {
+                Some(f) => board.write_formatted_text(text, f.representations()),
+                None => board.write_text(text),
+            }
+            content.clone()
+        }
+        (Content::Image(image), _) => {
+            board.write_image(&image.representations());
+            content.clone()
+        }
     }
 }
 
@@ -193,16 +245,31 @@ impl History {
 
     /// コピーされた文字列を先頭に入れる。入れた（または先頭へ移した）ら true。
     pub fn push(&mut self, text: &str, at: SystemTime) -> bool {
-        self.push_content(Content::Text(text.to_string()), at)
+        self.push_content(Content::Text(text.to_string()), None, at)
+    }
+
+    /// 書式付きでコピーされた文字列を先頭に入れる。同じ文字列があれば、書式も今回のものに置き換える
+    pub fn push_formatted(
+        &mut self,
+        text: &str,
+        formatting: Option<Formatting>,
+        at: SystemTime,
+    ) -> bool {
+        self.push_content(Content::Text(text.to_string()), formatting, at)
     }
 
     /// コピーされた画像を先頭に入れる。入れた（または先頭へ移した）ら true。
     /// 1 枚で画像の上限を超えるものは入れない（入れても、すぐに自分が押し出されるため）
     pub fn push_image(&mut self, image: ClipImage, at: SystemTime) -> bool {
-        self.push_content(Content::Image(image), at)
+        self.push_content(Content::Image(image), None, at)
     }
 
-    fn push_content(&mut self, content: Content, at: SystemTime) -> bool {
+    fn push_content(
+        &mut self,
+        content: Content,
+        formatting: Option<Formatting>,
+        at: SystemTime,
+    ) -> bool {
         match &content {
             Content::Text(text) if text.trim().is_empty() => return false,
             Content::Image(image) if image.byte_len() > self.image_bytes_limit => return false,
@@ -216,6 +283,7 @@ impl History {
             Entry {
                 content,
                 copied_at: at,
+                formatting,
             },
         );
         self.entries.truncate(self.limit);
@@ -274,9 +342,9 @@ impl History {
             return Observed::Concealed;
         }
         match content {
-            Some(Content::Text(text)) if !accept(&text) => Observed::Added,
-            Some(content) => {
-                if self.push_content(content, at) {
+            Some((Content::Text(text), _)) if !accept(&text) => Observed::Added,
+            Some((content, formatting)) => {
+                if self.push_content(content, formatting, at) {
                     Observed::Added
                 } else {
                     Observed::Skipped
@@ -288,15 +356,30 @@ impl History {
 
     /// 履歴の `index` 番目をクリップボードへ書き戻す。もう一度コピーしたのと同じく先頭へ移し、
     /// 書き戻しで進んだ変更回数は自分の書き込みとして覚えるので、次に [`History::observe`] しても重ねて数えない。
-    /// 画像は PNG と TIFF の両方で書く（[`ClipImage::representations`]）。戻した中身を返す。
+    /// 画像は PNG と TIFF の両方で書く（[`ClipImage::representations`]）。書式を覚えていれば書式も付ける。戻した中身を返す。
     pub fn restore(
         &mut self,
         index: usize,
         board: &dyn Pasteboard,
         at: SystemTime,
     ) -> Option<Content> {
-        let content = self.entries.get(index)?.content.clone();
+        self.restore_as(index, board, at, RestoreAs::AsCopied)
+    }
+
+    /// [`History::restore`] と同じだが、戻し方を `how` で選ぶ。[`RestoreAs::Tidied`] なら整えた文字列だけを書き、
+    /// 整えた後の文字列を返す。履歴に残すのはコピーしたときのままの中身と書式（整えた文字列を別の行として足さない）
+    pub fn restore_as(
+        &mut self,
+        index: usize,
+        board: &dyn Pasteboard,
+        at: SystemTime,
+        how: RestoreAs,
+    ) -> Option<Content> {
+        if index >= self.entries.len() {
+            return None;
+        }
         let entry = self.entries.remove(index);
+        let written = write_as(board, &entry.content, entry.formatting.as_ref(), how);
         self.entries.insert(
             0,
             Entry {
@@ -304,9 +387,8 @@ impl History {
                 ..entry
             },
         );
-        write_content(board, &content);
         self.last_change = Some(board.change_count());
-        Some(content)
+        Some(written)
     }
 
     /// 自分でクリップボードへ書いた分の変更回数を覚える。次に [`History::observe`] しても新しいコピーとして数えない。
@@ -347,6 +429,7 @@ impl History {
             Entry {
                 content: Content::Text(text.to_string()),
                 copied_at: at,
+                formatting: None,
             },
         );
         self.entries.truncate(self.limit);
@@ -402,11 +485,15 @@ impl History {
     }
 }
 
-/// 載っている中身を読む。文字列（空白だけでないもの）があれば文字列、無ければ PNG か TIFF の画像。
-/// 文字列と画像が両方載っていれば、画像のバイト列は読まない
-fn read_content(board: &dyn Pasteboard, types: &[String]) -> Option<Content> {
+/// 載っている中身を読む。文字列（空白だけでないもの）があれば文字列と、一緒に載っている書式（覚えるものだけ。
+/// [`Formatting::keep`]）、無ければ PNG か TIFF の画像。文字列と画像が両方載っていれば、画像のバイト列は読まない
+fn read_content(board: &dyn Pasteboard, types: &[String]) -> Option<(Content, Option<Formatting>)> {
     if let Some(text) = board.text().filter(|t| !t.trim().is_empty()) {
-        return Some(Content::Text(text));
+        let formats = formatting::formats_on_board(types)
+            .into_iter()
+            .filter_map(|kind| Some((kind, board.formatting(kind)?)))
+            .collect();
+        return Some((Content::Text(text), Formatting::keep(formats)));
     }
     if !types
         .iter()
@@ -415,15 +502,9 @@ fn read_content(board: &dyn Pasteboard, types: &[String]) -> Option<Content> {
         return None;
     }
     let (format, bytes) = board.image()?;
-    ClipImage::new(format, bytes).ok().map(Content::Image)
-}
-
-/// `content` をクリップボードへ書く
-fn write_content(board: &dyn Pasteboard, content: &Content) {
-    match content {
-        Content::Text(text) => board.write_text(text),
-        Content::Image(image) => board.write_image(&image.representations()),
-    }
+    ClipImage::new(format, bytes)
+        .ok()
+        .map(|image| (Content::Image(image), None))
 }
 
 /// `text` が `query`（前後の空白を落として小文字にしたもの）を含むか。`query` が空なら常に true。
@@ -739,6 +820,12 @@ mod tests {
         fn write_text(&self, text: &str) {
             self.inner.write_text(text);
         }
+        fn formatting(&self, kind: FormatKind) -> Option<Vec<u8>> {
+            self.inner.formatting(kind)
+        }
+        fn write_formatted_text(&self, text: &str, formatting: &[(FormatKind, Vec<u8>)]) {
+            self.inner.write_formatted_text(text, formatting);
+        }
         fn image(&self) -> Option<(ImageFormat, Vec<u8>)> {
             self.image_reads.set(self.image_reads.get() + 1);
             self.inner.image()
@@ -770,6 +857,12 @@ mod tests {
         }
         fn write_text(&self, text: &str) {
             self.inner.write_text(text);
+        }
+        fn formatting(&self, kind: FormatKind) -> Option<Vec<u8>> {
+            self.inner.formatting(kind)
+        }
+        fn write_formatted_text(&self, text: &str, formatting: &[(FormatKind, Vec<u8>)]) {
+            self.inner.write_formatted_text(text, formatting);
         }
         fn image(&self) -> Option<(ImageFormat, Vec<u8>)> {
             self.inner.image()
