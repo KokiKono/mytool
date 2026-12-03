@@ -577,6 +577,28 @@ mod tests {
     }
 
     #[test]
+    fn every_kinsoku_character_is_moved() {
+        // 一覧のどの字も、幅 10（全角 5 字）の行の終わり・行の頭に来る位置に置くと、次の行へ送られる
+        for open in "（(「『【〔〈《［[｛{〖〘〚‘“〝｢".chars() {
+            let text = format!("あいうえ{open}か");
+            assert_eq!(
+                wrap(&text, 10.)[0],
+                (0., "あいうえ"),
+                "「{open}」が行の終わりに残る"
+            );
+        }
+        for head in "ぁぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮヵヶｧｨｩｪｫｬｭｮｯーｰ々ゝゞヽヾ".chars()
+        {
+            let text = format!("あいうえお{head}");
+            assert_eq!(
+                wrap(&text, 10.)[0],
+                (0., "あいうえ"),
+                "「{head}」が行の頭に来る"
+            );
+        }
+    }
+
+    #[test]
     fn only_the_visible_lines_and_a_margin_are_drawn() {
         // 1 行 20、見えている高さ 100。一番上なら 0〜4 行目が見え、後ろに 2 行足す
         assert_eq!(visible_lines(1_000, 20., 0., 100., 2), 0..7);
