@@ -18,13 +18,17 @@ use request::{
     Ask, AskError, Conversation, Notice, Received, Reply, Role, Ticket, restore_input, store::Store,
 };
 
+use hootl::Runs;
+use hootl::host::MemoryHost;
+use hootl::marks::MemoryLaunchStore;
+
 use crate::asker::Asker;
 use crate::text_area::{self, TextArea};
 
 mod saved_list;
 
 use saved_list::SavedList;
-pub use saved_list::{NoLibrary, NoTrash, SavedRow, TRASH_NOTICE};
+pub use saved_list::{LAUNCH_NOTICE, LaunchView, NoLibrary, NoTrash, SavedRow, TRASH_NOTICE};
 
 actions!(composer, [NewRequest, CancelNewRequest]);
 
@@ -67,6 +71,24 @@ pub enum Step {
     TrashSaved,
     /// 直前にゴミ箱へ移した条件書を戻す（⌘Z と同じ）
     UndoTrash,
+    /// 一覧で選んでいる条件書で回を起動する前に確かめる（⌘R と同じ）
+    LaunchSaved,
+    /// 起動を確かめる表示で起動する（Enter と同じ）
+    ConfirmLaunch,
+    /// 起動を確かめる表示を閉じる（Esc と同じ）
+    CancelLaunch,
+}
+
+/// 回を起動する先が分からないときの起動。テストで本物の設定を読まず、本物のプロセスも走らせないよう、
+/// `Composer::new` はこれで始める。設定ファイルが無いので、⌘R では設定の書き方を出す
+fn no_runs() -> Runs {
+    Runs::new(
+        PathBuf::from("hootl/settings.json"),
+        None,
+        Rc::new(MemoryHost::default()),
+        Box::new(MemoryLaunchStore::default()),
+    )
+    .0
 }
 
 /// 会話の背景色。一覧の上端のぼかしもこの色から透明へ変える
@@ -114,6 +136,10 @@ pub struct Composer {
     now: Rc<dyn Fn() -> SystemTime>,
     /// 一覧の日時の表記で日の区切りを決める、地域の時刻と UTC との差（秒）。本物は OS から取る
     local_offset: Rc<dyn Fn(SystemTime) -> i64>,
+    /// 一覧から HOOTL の回を起動する操作と「起動済み」の印
+    runs: Runs,
+    /// 回の起動を確かめる表示を出しているあいだのフォーカスの置き場。Enter・Esc をその表示で受ける
+    launch_focus: FocusHandle,
 }
 
 impl Composer {
@@ -142,6 +168,8 @@ impl Composer {
             saved_focus: cx.focus_handle(),
             now: Rc::new(SystemTime::now),
             local_offset: Rc::new(request::saved::local_offset),
+            runs: no_runs(),
+            launch_focus: cx.focus_handle(),
         }
     }
 
@@ -152,7 +180,8 @@ impl Composer {
 
     /// 「新しい要望」。まだ条件書にしていない会話があれば、片付ける前に画面の中で確かめる
     pub fn new_request(&mut self, cx: &mut Context<Self>) {
-        if self.confirming {
+        // 回の起動を確かめているあいだは、一覧も会話も片付けない
+        if self.confirming || self.is_launch_dialog_open() {
             return;
         }
         // 一覧を開いたまま押されたら、一覧を閉じてから会話を片付ける
@@ -309,6 +338,8 @@ impl Composer {
     pub fn focus_input(&self, window: &mut Window, cx: &mut App) {
         if self.confirming {
             window.focus(&self.focus_handle);
+        } else if self.is_launch_dialog_open() {
+            window.focus(&self.launch_focus);
         } else if self.saved.is_some() {
             window.focus(&self.saved_focus);
         } else {
@@ -364,6 +395,9 @@ impl Composer {
             Some(Step::CloseSavedList) => self.close_saved_list(cx),
             Some(Step::TrashSaved) => self.trash_selected_saved(cx),
             Some(Step::UndoTrash) => self.undo_trash_saved(cx),
+            Some(Step::LaunchSaved) => self.launch_selected_saved(cx),
+            Some(Step::ConfirmLaunch) => self.confirm_launch_saved(cx),
+            Some(Step::CancelLaunch) => self.cancel_launch_saved(cx),
             None => return,
         }
         self.next_step(cx);
@@ -985,6 +1019,7 @@ impl Render for Composer {
                     .children(self.render_saved_list(cx)),
             )
             .when(self.confirming, |root| root.child(self.render_confirm(cx)))
+            .children(self.render_launch_dialog(cx))
     }
 }
 

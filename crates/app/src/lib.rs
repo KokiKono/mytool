@@ -37,6 +37,8 @@ mod new_request_tests;
 #[cfg(test)]
 mod resident_tests;
 #[cfg(test)]
+mod saved_list_launch_tests;
+#[cfg(test)]
 mod saved_list_tests;
 #[cfg(test)]
 mod saved_list_trash_tests;

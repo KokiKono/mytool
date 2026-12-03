@@ -147,16 +147,20 @@ fn cmd_o_lists_titles_and_dates_newest_first(cx: &mut TestAppContext) {
                 title: "新しい条件書".into(),
                 has_title: true,
                 detail: "11 月 24 日".into(),
+                // 起動したことの無い条件書には印が無い
+                launched: None,
             },
             SavedRow {
                 title: "conditions-20261122-120000Z.md".into(),
                 has_title: false,
                 detail: "題なし · 11 月 22 日".into(),
+                launched: None,
             },
             SavedRow {
                 title: "古い条件書".into(),
                 has_title: true,
                 detail: "11 月 20 日".into(),
+                launched: None,
             },
         ]
     );

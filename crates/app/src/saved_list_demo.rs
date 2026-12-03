@@ -14,6 +14,10 @@ use crate::composer::NoTrash;
 use request::store::{RequestStore, file_stem};
 use request::trash::Trash;
 
+use hootl::Runs;
+use hootl::host::MemoryHost;
+use hootl::marks::{Marks, MemoryLaunchStore};
+
 /// 作り物のゴミ箱の場所。ゴミ箱へ移した条件書は、この下に同じ名前で置いたことにする
 const TRASH_DIR: &str = "/demo/.Trash";
 
@@ -136,7 +140,13 @@ pub fn library(name: &str, data_dir: &Path, now: SystemTime) -> (Rc<dyn Library>
         | "saved-list-tour"
         | "saved-list-trashed"
         | "saved-list-trash-tour"
-        | "saved-list-trashed-all" => {
+        | "saved-list-trashed-all"
+        | "saved-list-launch-confirm"
+        | "saved-list-launch-again"
+        | "saved-list-launched"
+        | "saved-list-launch-unset"
+        | "saved-list-launch-no-script"
+        | "saved-list-launch-tour" => {
             let mut library = MemoryLibrary::default();
             library.add(&dir, ago(25 * MIN), CALC);
             library.add(&dir, ago(DAY + 3 * HOUR), CLIPBOARD);
@@ -154,4 +164,42 @@ pub fn library(name: &str, data_dir: &Path, now: SystemTime) -> (Rc<dyn Library>
         }
         _ => (Rc::new(store), Rc::new(NoTrash)),
     }
+}
+
+/// デモの台本 `name` で使う回の起動。本物の `hootl.sh` は走らせず、起動しようとした内容を覚えるだけの偽物にする。
+///
+/// - 設定ファイルは作り物のホームの下の `~/src/mytool` を指し、そこに `scripts/hootl.sh` があることにする
+/// - `saved-list-launch-unset` は設定ファイルが無い、`saved-list-launch-no-script` は置き場にスクリプトが無い状態
+/// - 起動の台本では、3 行目の条件書（キー設定）を 3 日前に起動したことにして、「起動済み」の印が残っている様子を見せる
+pub fn runs(name: &str, data_dir: &Path, library: &dyn Library, now: SystemTime) -> Runs {
+    let home = crate::demo::home();
+    let settings = hootl::settings::path_in(data_dir);
+    let repo = home.join("src/mytool");
+    let host = MemoryHost::default();
+    if name != "saved-list-launch-unset" {
+        host.put(&settings, r#"{ "repo": "~/src/mytool" }"#);
+    }
+    if name != "saved-list-launch-no-script" {
+        host.touch(repo.join(hootl::SCRIPT));
+    }
+    let docs = library.list().unwrap_or_default();
+    for doc in &docs {
+        host.touch(&doc.path);
+    }
+    let mut marks = Marks::default();
+    if name.starts_with("saved-list-launch")
+        && let Some(keymap) = docs.get(2)
+    {
+        marks.record(
+            &keymap.path,
+            now - Duration::from_secs(3 * 24 * 60 * 60 + 2 * 60 * 60),
+        );
+    }
+    Runs::new(
+        settings,
+        Some(home),
+        Rc::new(host),
+        Box::new(MemoryLaunchStore::with(marks)),
+    )
+    .0
 }

@@ -10,6 +10,7 @@ clipboard_history = { path = "../clipboard_history" }
 futures = "0.3"
 gpui.workspace = true
 chat_view = { path = "../chat_view" }
+hootl = { path = "../hootl" }
 launcher = { path = "../launcher" }
 request = { path = "../request" }
 resident = { path = "../resident" }
