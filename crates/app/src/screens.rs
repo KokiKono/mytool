@@ -22,6 +22,9 @@ use gpui::{
     AnyView, App, AppContext, Application, Bounds, Pixels, Size, Window, WindowBounds,
     WindowHandle, WindowKind, WindowOptions, point, px, size,
 };
+use hootl::Runs;
+use hootl::host::SystemHost;
+use hootl::marks::FileLaunchStore;
 use request::claude::ClaudeCli;
 use request::store::{self, RequestStore};
 use request::trash::SystemTrash;
@@ -329,8 +332,15 @@ fn demo_composer(name: &str, data_dir: &std::path::Path, cx: &mut App) -> gpui::
         // 置き場所の表記も作り物のホームを基準にする
         composer.set_home(demo::home());
         let (library, trash) = saved_list_demo::library(name, data_dir, SystemTime::now());
-        composer.set_library(library);
+        composer.set_library(library.clone());
         composer.set_trash(trash);
+        // 回の起動は偽物にし、本物の hootl.sh は走らせない。設定と「起動済み」の印もメモリに置く
+        composer.set_runs(saved_list_demo::runs(
+            name,
+            data_dir,
+            &*library,
+            SystemTime::now(),
+        ));
         composer.run_script(steps, cx);
         composer
     })
@@ -350,6 +360,16 @@ fn run_resident(screen: Option<&str>) {
     // 「保存した条件書」の一覧は、条件書の保存先と同じ置き場を読む
     let library = Rc::new(RequestStore::new(&data_dir));
     let home = std::env::var_os("HOME").map(PathBuf::from);
+    // 一覧から HOOTL の回を起動する。リポジトリの置き場は hootl/settings.json に利用者が書き、印は hootl/launches.json に置く
+    let (runs, marks_error) = Runs::new(
+        hootl::settings::path_in(&data_dir),
+        home.clone(),
+        Rc::new(SystemHost::new(SystemHost::log_in(&data_dir))),
+        Box::new(FileLaunchStore::new(&data_dir)),
+    );
+    if let Some(e) = marks_error {
+        eprintln!("「起動済み」の印を読めないので、印の無い状態で始める: {e}");
+    }
     let apps: Rc<dyn AppSource> = Rc::new(DirSource::standard(home.as_deref()));
     // 壊れていたら既定で起動する（FileShortcutStore::load）
     let shortcut_store: Rc<dyn ShortcutStore> = Rc::new(FileShortcutStore::new(&data_dir));
@@ -367,6 +387,7 @@ fn run_resident(screen: Option<&str>) {
                 composer.set_library(library);
                 // 一覧で消した条件書は、すぐには消さず macOS のゴミ箱へ移す
                 composer.set_trash(Rc::new(SystemTrash));
+                composer.set_runs(runs);
                 composer
             }),
             clipboard: cx.new(|cx| {

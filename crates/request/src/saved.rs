@@ -195,6 +195,38 @@ pub fn saved_label(at: SystemTime, now: SystemTime, offset: i64) -> String {
     }
 }
 
+/// 何かをした時刻を、いつだったかと時刻が両方分かる短い表記にする。「起動済み」の印のように、
+/// 数日前でも時刻まで知りたいもの向け。日の区切りは [`saved_label`] と同じく地域の時刻で数える。
+///
+/// - 今日・昨日: 「今日 14:05」「昨日 9:30」
+/// - それより前（未来も）: 同じ年なら「11 月 3 日 14:05」、違う年なら「2025 年 11 月 3 日 14:05」
+pub fn moment_label(at: SystemTime, now: SystemTime, offset: i64) -> String {
+    let local = |t: SystemTime| -> i64 {
+        let secs = match t.duration_since(UNIX_EPOCH) {
+            Ok(d) => d.as_secs() as i64,
+            Err(e) => -(e.duration().as_secs() as i64),
+        };
+        secs + offset
+    };
+    let (at, now) = (local(at), local(now));
+    let (day, today) = (at.div_euclid(86_400), now.div_euclid(86_400));
+    let rem = at.rem_euclid(86_400);
+    let clock = format!("{}:{:02}", rem / 3600, rem % 3600 / 60);
+    match today - day {
+        0 => format!("今日 {clock}"),
+        1 => format!("昨日 {clock}"),
+        _ => {
+            let (y, m, d) = civil_from_days(day);
+            let (this_year, _, _) = civil_from_days(today);
+            if y == this_year {
+                format!("{m} 月 {d} 日 {clock}")
+            } else {
+                format!("{y} 年 {m} 月 {d} 日 {clock}")
+            }
+        }
+    }
+}
+
 /// `at` の時点の、利用者の地域の時刻と UTC との差（秒）。夏時間のある地域でも、その日の差を返す
 pub fn local_offset(at: SystemTime) -> i64 {
     let secs = at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) as libc::time_t;
@@ -330,6 +362,30 @@ mod tests {
     fn write(dir: &Path, name: &str, text: &[u8]) {
         fs::create_dir_all(dir).unwrap();
         fs::write(dir.join(name), text).unwrap();
+    }
+
+    #[test]
+    fn the_moment_label_always_has_the_clock() {
+        // NOW は日本時間で 2026-12-02 14:05
+        assert_eq!(moment_label(at(NOW - 60), at(NOW), JST), "今日 14:04");
+        // 日本時間の 0:00 を越えた直前は昨日
+        assert_eq!(
+            moment_label(at(NOW - 14 * 3600 - 6 * 60), at(NOW), JST),
+            "昨日 23:59"
+        );
+        assert_eq!(
+            moment_label(at(NOW - 3 * 86_400), at(NOW), JST),
+            "11 月 29 日 14:05"
+        );
+        assert_eq!(
+            moment_label(at(NOW - 365 * 86_400), at(NOW), JST),
+            "2025 年 12 月 2 日 14:05"
+        );
+        // 時計がずれて未来になっても、日付と時刻を出す
+        assert_eq!(
+            moment_label(at(NOW + 2 * 86_400), at(NOW), JST),
+            "12 月 4 日 14:05"
+        );
     }
 
     #[test]

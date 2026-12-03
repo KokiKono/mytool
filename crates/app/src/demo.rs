@@ -304,6 +304,49 @@ pub fn scenario(name: &str) -> Option<(ScriptedAssistant, Vec<Step>)> {
                 Step::Wait(READ * 3),
             ],
         ),
+        // 一覧で 2 行目の条件書を選び、⌘R で回を起動する前に確かめる表示を出したところ
+        "saved-list-launch-confirm" => (
+            vec![],
+            vec![Step::OpenSavedList, Step::SelectSaved(1), Step::LaunchSaved],
+        ),
+        // 3 日前に起動済みの条件書（3 行目）を、もう一度起動しようとしたところ。前に起動した時刻を添える
+        "saved-list-launch-again" => (
+            vec![],
+            vec![Step::OpenSavedList, Step::SelectSaved(2), Step::LaunchSaved],
+        ),
+        // 2 行目の条件書で回を起動した直後。画面下の知らせと、行の「起動済み」の印が出る
+        "saved-list-launched" => (
+            vec![],
+            vec![
+                Step::OpenSavedList,
+                Step::SelectSaved(1),
+                Step::LaunchSaved,
+                Step::ConfirmLaunch,
+            ],
+        ),
+        // 設定ファイルにリポジトリの置き場が無いときに ⌘R を押したところ。何をどこに書くかを出す
+        "saved-list-launch-unset" => (vec![], vec![Step::OpenSavedList, Step::LaunchSaved]),
+        // 設定ファイルの置き場に scripts/hootl.sh が無いときに ⌘R を押したところ
+        "saved-list-launch-no-script" => (vec![], vec![Step::OpenSavedList, Step::LaunchSaved]),
+        // ⌘R で確かめる表示を出し、Esc でやめ、もう一度 ⌘R から Enter で起動するまでを録る台本
+        "saved-list-launch-tour" => (
+            vec![],
+            vec![
+                // 録り始める前に起動を待つ分も、一覧を出したままにしておく
+                Step::OpenSavedList,
+                Step::Wait(READ * 6),
+                Step::SelectSaved(1),
+                Step::Wait(READ * 2),
+                Step::LaunchSaved,
+                Step::Wait(READ * 3),
+                Step::CancelLaunch,
+                Step::Wait(READ * 2),
+                Step::LaunchSaved,
+                Step::Wait(READ * 3),
+                Step::ConfirmLaunch,
+                Step::Wait(READ * 4),
+            ],
+        ),
         _ => return None,
     };
     Some((ScriptedAssistant::new(behaviors), steps))

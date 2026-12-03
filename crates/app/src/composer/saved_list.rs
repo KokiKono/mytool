@@ -18,6 +18,11 @@ use request::trash::Trash;
 
 use super::{BACKGROUND, Composer};
 
+mod launch;
+
+use launch::LaunchDialog;
+pub use launch::{LAUNCH_NOTICE, LaunchView};
+
 actions!(
     saved_list,
     [
@@ -29,6 +34,7 @@ actions!(
         RevealSelected,
         TrashSelected,
         UndoTrash,
+        LaunchSelected,
     ]
 );
 
@@ -56,7 +62,10 @@ pub(super) fn bind_keys(cx: &mut App) {
         // 一覧の行を消すキー。Finder の「ゴミ箱に入れる」と同じ ⌘⌫ にする
         KeyBinding::new("cmd-backspace", TrashSelected, Some(CONTEXT)),
         KeyBinding::new("cmd-z", UndoTrash, Some(CONTEXT)),
+        // 回を走らせる（Run）。Xcode などの「実行」と同じ ⌘R にする
+        KeyBinding::new("cmd-r", LaunchSelected, Some(CONTEXT)),
     ]);
+    launch::bind_keys(cx);
 }
 
 /// 一覧を開いているあいだの状態。閉じたら捨て、次に開くときは置き場を読み直す
@@ -71,6 +80,10 @@ pub(super) struct SavedList {
     preview_scroll: ScrollHandle,
     /// ゴミ箱へ移してから [`UNDO_WINDOW`] 経ったら、戻せる案内を消す。新しく移したり戻したりしたら捨てる
     _forget: Option<Task<()>>,
+    /// 回の起動を確かめる表示。出していなければ `None`
+    launch: Option<LaunchDialog>,
+    /// 直前に回を起動した条件書の題。「回を起動しました」の知らせを、選びを変えるまで出す
+    launched: Option<String>,
 }
 
 /// 置き場が分からないときの一覧。テストで本物の置き場を読まないよう、`Composer::new` はこれで始める
@@ -116,6 +129,8 @@ pub struct SavedRow {
     pub has_title: bool,
     /// 「今日 14:05」「3 日前」のような保存した日時。題の無いファイルは「題なし」と添える
     pub detail: String,
+    /// 回を起動したことがあれば「起動済み 今日 15:10」。最後に起動した時刻を出す
+    pub launched: Option<String>,
 }
 
 impl Composer {
@@ -146,6 +161,10 @@ impl Composer {
 
     /// 「保存した条件書」。開いていれば閉じる。片付ける前に確かめる表示を出しているあいだは何もしない
     pub fn toggle_saved_list(&mut self, cx: &mut Context<Self>) {
+        // 回の起動を確かめているあいだは閉じない。Esc で確かめる表示を閉じてから
+        if self.is_launch_dialog_open() {
+            return;
+        }
         if self.saved.is_some() {
             self.close_saved_list(cx);
         } else {
@@ -169,6 +188,8 @@ impl Composer {
             list_scroll: ScrollHandle::new(),
             preview_scroll: ScrollHandle::new(),
             _forget: None,
+            launch: None,
+            launched: None,
         });
         self.load_preview();
         self.refocus = true;
@@ -197,6 +218,7 @@ impl Composer {
                 let when = saved::saved_label(doc.saved_at, now, offset);
                 let (title, has_title) = row_title(doc);
                 SavedRow {
+                    launched: self.launched_label(doc),
                     title,
                     has_title,
                     detail: if has_title {
@@ -229,7 +251,7 @@ impl Composer {
     /// 一覧の下に出すキーの説明。選べる条件書が無いときは、戻り方だけにする
     pub fn saved_hint(&self) -> &'static str {
         if self.browser().and_then(Browser::selected).is_some() {
-            "↑↓ で選ぶ / Enter で開く / ⌘Enter で Finder / ⌘⌫ でゴミ箱へ / esc で戻る"
+            "↑↓ で選ぶ / Enter で開く / ⌘Enter で Finder / ⌘R で回を起動 / ⌘⌫ でゴミ箱へ / esc で戻る"
         } else {
             "esc で会話に戻る"
         }
@@ -276,6 +298,7 @@ impl Composer {
             Ok(false) => return,
             Ok(true) => {
                 saved.open_error = None;
+                saved.launched = None;
                 saved._forget = Some(cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(UNDO_WINDOW).await;
                     let _ = this.update(cx, |this, cx| this.forget_trashed_saved(cx));
@@ -340,6 +363,7 @@ impl Composer {
             return;
         }
         saved.open_error = None;
+        saved.launched = None;
         self.show_selected();
         cx.notify();
     }
@@ -472,6 +496,9 @@ impl Composer {
                     cx.listener(|this, _: &TrashSelected, _, cx| this.trash_selected_saved(cx)),
                 )
                 .on_action(cx.listener(|this, _: &UndoTrash, _, cx| this.undo_trash_saved(cx)))
+                .on_action(
+                    cx.listener(|this, _: &LaunchSelected, _, cx| this.launch_selected_saved(cx)),
+                )
                 .absolute()
                 .top_0()
                 .left_0()
@@ -574,6 +601,18 @@ impl Composer {
                         })
                         .child(row.detail),
                 )
+                .children(row.launched.map(|label| {
+                    div()
+                        .debug_selector(move || format!("saved-launched-{ix}"))
+                        .truncate()
+                        .text_xs()
+                        .text_color(if is_selected {
+                            rgb(0xc9f0c4)
+                        } else {
+                            rgb(0x8fcf88)
+                        })
+                        .child(format!("▶ {label}"))
+                }))
                 // 1 回押すと選び、2 回続けて押すと開く
                 .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                     this.select_saved(ix, cx);
@@ -671,6 +710,7 @@ impl Composer {
             .flex_col()
             .gap_1()
             .children(self.render_trash_notice(cx))
+            .children(self.render_launch_notice())
             .children(saved.open_error.clone().map(|message| {
                 div()
                     .debug_selector(|| "saved-open-error".into())
@@ -696,6 +736,14 @@ impl Composer {
                     )
                     .when(can_open, |row| {
                         row.child(Self::button(
+                            "saved-launch",
+                            "回を起動",
+                            true,
+                            false,
+                            cx,
+                            Self::launch_selected_saved,
+                        ))
+                        .child(Self::button(
                             "saved-reveal",
                             "Finder で表示",
                             true,
