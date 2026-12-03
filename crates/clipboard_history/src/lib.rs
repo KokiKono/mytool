@@ -11,6 +11,7 @@
 //!
 //! ピン留めと履歴を合わせた一覧の規則は [`shelf`] にある。画像 1 枚の扱いは [`image`] にある。
 //! 選んでいる行の中身を全部見せるプレビューの規則（時刻・文字数の書き方、一致した部分の位置）は [`detail`] にある。
+//! プレビューの本文の折り返し（ぶら下げ字下げ・行頭禁則）は [`wrap`]、右端のスクロールバーのつまみは [`scrollbar`] にある。
 
 use std::time::{Duration, SystemTime};
 
@@ -20,7 +21,9 @@ pub mod image;
 mod macos;
 mod pasteboard;
 pub mod pins;
+pub mod scrollbar;
 pub mod shelf;
+pub mod wrap;
 
 pub use detail::{
     DETAIL_CHARS_LIMIT, Detail, FixedOffset, TimeZone, char_count, char_count_label,
@@ -33,7 +36,9 @@ pub use pasteboard::{
     CONCEALED_TYPES, ChangeCount, FakePasteboard, Pasteboard, TEXT_TYPE, is_concealed,
 };
 pub use pins::{FilePinStore, MemoryPinStore, Pin, PinStore};
+pub use scrollbar::Thumb;
 pub use shelf::{Changed, Clip, Item, Listing, Shelf, Toggled, UNDO_WINDOW};
+pub use wrap::{Measure, VisualLine, visible_lines, wrap_text};
 
 /// 何も指定しないときに覚えておく件数。
 pub const DEFAULT_LIMIT: usize = 100;

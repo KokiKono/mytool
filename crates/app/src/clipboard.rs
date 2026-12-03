@@ -2,22 +2,26 @@
 //! ここは見た目と操作と、縮小画像を裏で作って覚えておくことだけを持つ。行を消す・戻す規則（戻せる時間など）も
 //! `clipboard_history::Shelf` にあり、ここは消した直後の案内を出して、時間が来たら消すだけ。
 //! 右側のプレビューに出す時刻・文字数の書き方と、検索に一致した部分の位置も `clipboard_history::detail` にある。
+//! プレビューの本文をどこで折り返すか（ぶら下げ字下げ・行頭禁則）は `clipboard_history::wrap`、右端のスクロールバーの
+//! つまみの位置は `clipboard_history::scrollbar` にあり、ここは字の幅を実際のフォントで測って渡し、決まった行を並べるだけ。
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use clipboard_history::{
-    Clip, ClipImage, Content, History, Item, Listing, MemoryPinStore, NEWLINE_MARK, Observed,
-    PREVIEW_CHARS, Pasteboard, PinStore, Shelf, TimeZone, UNDO_WINDOW, char_count_label,
-    copied_at_label, cut_notice, detail_text, match_ranges, relative_time,
+    Clip, ClipImage, Content, History, Item, Listing, Measure, MemoryPinStore, NEWLINE_MARK,
+    Observed, PREVIEW_CHARS, Pasteboard, PinStore, Shelf, Thumb, TimeZone, UNDO_WINDOW, VisualLine,
+    char_count_label, copied_at_label, cut_notice, detail_text, match_ranges, relative_time,
+    scrollbar, visible_lines, wrap_text,
 };
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    HighlightStyle, Image, ImageFormat, IntoElement, KeyBinding, ObjectFit, Pixels, Render,
-    ScrollHandle, SharedString, StyledText, Subscription, Task, Window, actions, div, img, point,
-    prelude::*, px, rgb,
+    AnyElement, App, Bounds, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    HighlightStyle, Hsla, Image, ImageFormat, IntoElement, KeyBinding, ObjectFit, Pixels, Render,
+    ScrollHandle, SharedString, StyledText, Subscription, Task, TextRun, Window, actions, canvas,
+    div, fill, font, img, point, prelude::*, px, rgb, size,
 };
 
 use crate::screens::ScreenEvent;
@@ -55,6 +59,22 @@ pub const LIST_WIDTH: Pixels = px(360.);
 
 /// 右のプレビューの、余白（左右 12 ずつ）と区切り線（1）を除いた中身の幅。画像の大きさをここから決める
 const DETAIL_INNER_WIDTH: f32 = 640. - 360. - 2. * 12. - 1.;
+
+/// 画面の文字。プレビューの折り返しも、この字の幅で測る
+const FONT_FAMILY: &str = "Menlo";
+const FONT_SIZE: Pixels = px(13.);
+/// 1 行の高さ。プレビューの見た目の行はどれもこの高さにする
+const LINE_HEIGHT: Pixels = px(19.);
+
+/// プレビューの本文の周りの余白
+const DETAIL_PADDING: f32 = 12.;
+
+/// プレビューの、見えている行の前後に余分に描く行の数。速くスクロールしても端が空いて見えないように
+const DETAIL_LINES_MARGIN: usize = 20;
+
+/// プレビューの右端のスクロールバーの太さと、右端からの間。本文の右の余白（12）の中に収める
+const SCROLLBAR_WIDTH: f32 = 4.;
+const SCROLLBAR_INSET: f32 = 3.;
 
 /// プレビューに出す画像の高さの上限。縦長の画像でも、下の大きさがスクロールせずに見えるように
 const DETAIL_IMAGE_MAX_HEIGHT: f32 = 300.;
@@ -175,6 +195,12 @@ pub struct ClipboardScreen {
     list: ScrollHandle,
     /// プレビューの本文のスクロール。選び直すと先頭に戻す
     detail: ScrollHandle,
+    /// 前に折り返したプレビューの本文。本文も幅も同じなら測り直さない
+    wrapped: Option<Wrapped>,
+    /// 直前にプレビューで描いた見た目の行の範囲（テスト用）
+    drawn_lines: std::ops::Range<usize>,
+    /// 直前に描いたスクロールバーのつまみ（テスト用）
+    thumb: Rc<Cell<Option<Thumb>>>,
     focus_handle: FocusHandle,
     _poll: Option<Task<()>>,
     _search_changed: Subscription,
@@ -247,6 +273,9 @@ impl ClipboardScreen {
             _undo_timer: None,
             list: ScrollHandle::new(),
             detail: ScrollHandle::new(),
+            wrapped: None,
+            drawn_lines: 0..0,
+            thumb: Rc::new(Cell::new(None)),
             focus_handle: cx.focus_handle(),
             _poll: None,
             _search_changed: search_changed,
@@ -417,6 +446,13 @@ impl ClipboardScreen {
         self.scroll_detail_to_top();
     }
 
+    /// 右のプレビューを `dy`（ピクセル）だけ下へスクロールする（デモとテスト用）。行きすぎた分は描くときに一番下で止まる
+    pub fn scroll_preview_by(&mut self, dy: f32, cx: &mut Context<Self>) {
+        let offset = self.detail.offset();
+        self.detail.set_offset(point(offset.x, offset.y - px(dy)));
+        cx.notify();
+    }
+
     /// プレビューを先頭から見せる。前に選んでいた行の途中の位置のまま、別の行の中身を出さないように
     fn scroll_detail_to_top(&self) {
         self.detail.set_offset(point(px(0.), px(0.)));
@@ -476,6 +512,43 @@ impl ClipboardScreen {
             body,
             copied_at: copied_at_label(copied_at, (self.now)(), &*self.zone),
         })
+    }
+
+    /// 直前に描いたプレビューのスクロールバーのつまみ。中身が収まっていて出していなければ None（テスト用）
+    pub fn scrollbar_thumb(&self) -> Option<Thumb> {
+        self.thumb.get()
+    }
+
+    /// 直前に描いたプレビューの本文の、見た目の行ごとの字下げの幅と文字列（テスト用）
+    pub fn preview_lines(&self) -> Vec<(f32, String)> {
+        self.wrapped.as_ref().map_or_else(Vec::new, |w| {
+            w.lines
+                .iter()
+                .map(|l| (l.indent, w.text[l.range.clone()].to_string()))
+                .collect()
+        })
+    }
+
+    /// 直前にプレビューで描いた見た目の行の範囲。見えている行の前後だけを描く（テスト用）
+    pub fn drawn_preview_lines(&self) -> std::ops::Range<usize> {
+        self.drawn_lines.clone()
+    }
+
+    /// 前と同じ本文・幅なら前の結果を使い、違えば測り直して折り返す
+    fn wrapped_lines(&mut self, text: &str, width: f32, window: &Window) -> Rc<Vec<VisualLine>> {
+        if let Some(w) = &self.wrapped
+            && w.width == width
+            && w.text == text
+        {
+            return w.lines.clone();
+        }
+        let lines = Rc::new(wrap_text(text, width, &mut FontMeasure { window }));
+        self.wrapped = Some(Wrapped {
+            text: text.to_string(),
+            width,
+            lines: lines.clone(),
+        });
+        lines
     }
 
     /// プレビューの画像を作り終えた画像の hash（テスト用）
@@ -961,7 +1034,7 @@ impl ClipboardScreen {
 
     /// 右のプレビュー。選んでいる行の中身を全部出し、下にコピーした時刻と文字数（画像なら出さない）を出す。
     /// 中身が長ければプレビューの中だけでスクロールする。行が無ければ枠だけを出す
-    fn render_detail(&self) -> AnyElement {
+    fn render_detail(&mut self, window: &Window) -> AnyElement {
         let pane = div()
             .id("detail")
             .debug_selector(|| "detail".into())
@@ -981,7 +1054,11 @@ impl ClipboardScreen {
                 matches,
                 count,
                 cut,
-            } => (Self::render_detail_text(text, matches), Some(count), cut),
+            } => (
+                self.render_detail_text(text, matches, window),
+                Some(count),
+                cut,
+            ),
             PreviewBody::Image {
                 hash,
                 width,
@@ -1002,14 +1079,20 @@ impl ClipboardScreen {
         };
         pane.child(
             div()
-                .id("detail-body")
-                .debug_selector(|| "detail-body".into())
+                .relative()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&self.detail)
-                .p_3()
-                .child(content),
+                .child(
+                    div()
+                        .id("detail-body")
+                        .debug_selector(|| "detail-body".into())
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.detail)
+                        .p(px(DETAIL_PADDING))
+                        .child(content),
+                )
+                .child(self.render_scrollbar()),
         )
         .child(
             div()
@@ -1052,19 +1135,121 @@ impl ClipboardScreen {
         .into_any_element()
     }
 
-    /// プレビューの本文。改行はそのまま、長い行は折り返す。検索語に一致した部分は地の色を付けて強調する
-    fn render_detail_text(text: String, matches: Vec<std::ops::Range<usize>>) -> AnyElement {
+    /// プレビューの本文。改行はそのまま、長い行は `clipboard_history::wrap` の決まりで折り返し、見た目の 1 行ずつ並べる。
+    /// 折り返した行は、ぶら下げの幅だけ左を空ける。検索語に一致した部分は地の色を付けて強調する。
+    /// 行はどれも同じ高さなので、見えている行の前後だけを描き、残りは同じ高さの空きで埋める
+    fn render_detail_text(
+        &mut self,
+        text: String,
+        matches: Vec<std::ops::Range<usize>>,
+        window: &Window,
+    ) -> AnyElement {
         let found = HighlightStyle {
             color: Some(rgb(0x1e1e1e).into()),
             background_color: Some(rgb(0xe0b84a).into()),
             ..Default::default()
         };
-        let highlights: Vec<_> = matches.into_iter().map(|r| (r, found)).collect();
+        let viewport = window.viewport_size();
+        let lines = self.wrapped_lines(&text, detail_text_width(viewport.width), window);
+        let line_height = f32::from(LINE_HEIGHT);
+        // 見えている高さは窓の高さを超えないので、窓の高さ分を描けば足りる。スクロールの量は、一番下より先を
+        // 指していても（行きすぎたホイールや台本のスクロール。GPUI が一番下に戻すのは描いた後）、最後の行が入るところで止める
+        let height = f32::from(viewport.height);
+        let bottom = (lines.len() as f32 * line_height - height).max(0.);
+        let scrolled = (-f32::from(self.detail.offset().y) - DETAIL_PADDING).min(bottom);
+        let shown = visible_lines(
+            lines.len(),
+            line_height,
+            scrolled,
+            height,
+            DETAIL_LINES_MARGIN,
+        );
+        self.drawn_lines = shown.clone();
+        let above = shown.start as f32 * line_height;
+        let below = (lines.len() - shown.end) as f32 * line_height;
+        let rows = lines[shown.clone()].iter().zip(shown).map(|(line, i)| {
+            let highlights: Vec<_> = matches
+                .iter()
+                .filter_map(|m| {
+                    let start = m.start.max(line.range.start);
+                    let end = m.end.min(line.range.end);
+                    (start < end).then(|| (start - line.range.start..end - line.range.start, found))
+                })
+                .collect();
+            // 字下げは外側の余白で空け、内側（`detail-line-<行>`）が本文の字の頭になる
+            div()
+                .flex_none()
+                .h(LINE_HEIGHT)
+                .pl(px(line.indent))
+                .flex()
+                .flex_row()
+                .whitespace_nowrap()
+                .child(
+                    div()
+                        .debug_selector(move || format!("detail-line-{i}"))
+                        .flex_none()
+                        .child(
+                            StyledText::new(text[line.range.clone()].to_string())
+                                .with_highlights(highlights),
+                        ),
+                )
+        });
         div()
             .id("detail-text")
             .debug_selector(|| "detail-text".into())
             .w_full()
-            .child(StyledText::new(text).with_highlights(highlights))
+            .flex()
+            .flex_col()
+            .child(div().flex_none().h(px(above)))
+            .children(rows)
+            .child(div().flex_none().h(px(below)))
+            .into_any_element()
+    }
+
+    /// プレビューの右端のスクロールバー。本文が見えている高さに収まらないときだけ、つまみを描く。
+    /// 位置は描く直前（本文の大きさとスクロールの量が決まった後）に [`ScrollHandle`] から読むので、選び直した直後や
+    /// 窓の大きさを変えた直後も、そのときの本文に合う
+    fn render_scrollbar(&self) -> AnyElement {
+        let handle = self.detail.clone();
+        let painted = self.thumb.clone();
+        div()
+            .absolute()
+            .top_0()
+            .right_0()
+            .bottom_0()
+            .w(px(SCROLLBAR_WIDTH + SCROLLBAR_INSET))
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, _| {
+                        let viewport = handle.bounds().size.height;
+                        let content = viewport + handle.max_offset().height;
+                        let thumb = scrollbar::thumb(
+                            f32::from(viewport),
+                            f32::from(content),
+                            -f32::from(handle.offset().y),
+                        );
+                        painted.set(thumb);
+                        if let Some(thumb) = thumb {
+                            let origin = point(
+                                bounds.right() - px(SCROLLBAR_INSET + SCROLLBAR_WIDTH),
+                                bounds.top() + px(thumb.top),
+                            );
+                            window.paint_quad(
+                                fill(
+                                    Bounds::new(
+                                        origin,
+                                        size(px(SCROLLBAR_WIDTH), px(thumb.height)),
+                                    ),
+                                    rgb(0x5a5a5a),
+                                )
+                                .corner_radii(px(SCROLLBAR_WIDTH / 2.)),
+                            );
+                        }
+                    },
+                )
+                .size_full(),
+            )
             .into_any_element()
     }
 
@@ -1142,10 +1327,10 @@ impl ClipboardScreen {
 }
 
 impl Render for ClipboardScreen {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.request_detail_image(cx);
         let children = self.render_list(cx);
-        let detail = self.render_detail();
+        let detail = self.render_detail(window);
         let pinned = self.shelf.pins().len();
         let total = pinned + self.shelf.history().len();
         let count = if self.query.trim().is_empty() {
@@ -1163,9 +1348,9 @@ impl Render for ClipboardScreen {
             .flex_col()
             .bg(rgb(0x1e1e1e))
             .text_color(rgb(0xe6e6e6))
-            .font_family("Menlo")
-            .text_size(px(13.))
-            .line_height(px(19.))
+            .font_family(FONT_FAMILY)
+            .text_size(FONT_SIZE)
+            .line_height(LINE_HEIGHT)
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_dismiss))
@@ -1274,6 +1459,67 @@ impl EventEmitter<ScreenEvent> for ClipboardScreen {}
 impl Focusable for ClipboardScreen {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+/// 前に折り返したプレビューの本文と、そのときの幅と結果
+struct Wrapped {
+    text: String,
+    width: f32,
+    lines: Rc<Vec<VisualLine>>,
+}
+
+/// 窓の幅が `window_width` のときの、プレビューの本文に使える幅。左の一覧・区切り線（1）・左右の余白を除いた分
+fn detail_text_width(window_width: Pixels) -> f32 {
+    f32::from(window_width) - f32::from(LIST_WIDTH) - 1. - 2. * DETAIL_PADDING
+}
+
+/// 字の幅を、画面と同じフォント（[`FONT_FAMILY`]、[`FONT_SIZE`]）で実際に組んで測る。
+/// フォントに無い字（日本語など）は、GPUI が代わりのフォントで組んだ幅になる
+struct FontMeasure<'a> {
+    window: &'a Window,
+}
+
+impl Measure for FontMeasure<'_> {
+    fn positions(&mut self, line: &str) -> Vec<f32> {
+        let run = TextRun {
+            len: line.len(),
+            font: font(FONT_FAMILY),
+            color: Hsla::default(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = self.window.text_system().shape_line(
+            SharedString::new(line.to_string()),
+            FONT_SIZE,
+            &[run],
+            None,
+        );
+        // 字の左端は、その字の最初のグリフの位置。グリフの無い字（前の字と合わせて 1 つに組まれた結合文字など）は
+        // 前の字と同じ位置にして、幅 0 とみなす
+        let mut glyphs = shaped
+            .runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter())
+            .map(|g| (g.index, f32::from(g.position.x)))
+            .peekable();
+        let mut out = Vec::with_capacity(line.len() + 1);
+        let mut x = 0f32;
+        for (byte, _) in line.char_indices() {
+            while let Some(&(index, gx)) = glyphs.peek() {
+                if index > byte {
+                    break;
+                }
+                if index == byte {
+                    x = x.max(gx);
+                }
+                glyphs.next();
+            }
+            out.push(x);
+        }
+        out.push(f32::from(shaped.width).max(x));
+        out
     }
 }
 

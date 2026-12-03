@@ -27,6 +27,8 @@ pub enum Step {
     Undo,
     /// 検索欄を空にする
     ClearSearch,
+    /// 右のプレビューを、この高さ（ピクセル）だけ下へスクロールする
+    ScrollPreview(u32),
     /// ほかのアプリが文字列をコピーしたことにする。`types` は文字列のほかに載せる型（「履歴に残さないで」の印など）
     Copy {
         text: String,
@@ -161,6 +163,25 @@ pub const FAKE_MEMO: &str = "週次の打ち合わせメモ（作り物）
 
 次回は 12 月 10 日 15:00 から。
 資料が間に合わないときは、前日までにひと言ください。";
+
+/// 折り返しの台本で履歴に足す、作り物の長い箇条書きのメモ。箇条書き・入れ子・中黒・番号付きの長い項目で、
+/// 折り返した行が本文の頭にそろうこと（ぶら下げ字下げ）と、「。」「、」「）」が行の頭に来ないこと（行頭禁則）を見せる。
+/// プレビューの高さに収まらない長さにして、右端のスクロールバーも出す
+pub const FAKE_WRAP_MEMO: &str = "リリース前の確認メモ（作り物）
+
+- 一覧の行を選ぶと、右のプレビューに中身が全部出る。長い行は折り返して続きを見せる。
+- 箇条書きの 2 行目以降は、1 行目の本文の頭にそろえる。印の下に字が回り込まないので、項目の切れ目が分かる。
+  - 入れ子の項目も、自分の字下げの位置にそろえる。深くしても読める。
+・中黒の項目も同じ。句読点や閉じ括弧（「。」や「）」など）が行の頭に来ないよう、折り返す位置を前にずらす。
+1. 番号付きの手順も、番号の後ろの本文の頭にそろえる。手順が長くなっても番号だけが左に見える。
+2. 次の手順。プレビューの高さを超えたら、右端に細いスクロールバーが出る。
+3. 最後の手順（ここまで来たら確認は終わり）。
+
+印の無い行は、折り返しても左端から続ける。普通の文章はこれまでどおり読める。
+
+宿題
+- 見本さんが、確認の手順を次回までに書き足す（担当: 見本さん）。
+- 例示さんが、次の会議室を取る。";
 
 /// プレビューの台本で [`FAKE_MEMO`] をコピーしたことにする時刻（何秒前か）。一覧では「cargo test」の次に並ぶ
 const FAKE_MEMO_AGO: u64 = 60;
@@ -386,6 +407,41 @@ pub fn scenario(name: &str, now: SystemTime) -> Option<Demo> {
                 steps: vec![Step::Down, Step::Down],
             });
         }
+        // 長い箇条書きのメモを選び、折り返した行が本文の頭にそろい、句読点が行の頭に来ず、右端にスクロールバーが出たところ。
+        // 一覧はピン留め 1 行・「cargo test」・メモの順
+        // `preview-wrap-scrolled` は下までスクロールして、つまみが下端へ動いたところ。
+        // `preview-wrap-scroll` は動画用で、少しずつ下まで送り、上へ戻す。収まる行（cargo test）を選ぶとつまみが消える
+        "preview-wrap" | "preview-wrap-scrolled" | "preview-wrap-scroll" => {
+            let (mut history, clipboard) = fake_history_with_images(now);
+            history.insert_by_time(FAKE_WRAP_MEMO, now - Duration::from_secs(FAKE_MEMO_AGO));
+            let mut steps = vec![Step::Down, Step::Down];
+            match name {
+                "preview-wrap-scrolled" => steps.push(Step::ScrollPreview(10_000)),
+                "preview-wrap-scroll" => {
+                    // record.sh は起動から 2 秒待って録り始めるので、最初の状態が映るよう間を置く
+                    steps.insert(0, Step::Wait(ms(2_500)));
+                    // メモを選んで、つまみが上端にある状態を見せてから送る
+                    steps.push(Step::Wait(ms(1_200)));
+                    for _ in 0..8 {
+                        steps.extend([Step::Wait(ms(250)), Step::ScrollPreview(30)]);
+                    }
+                    steps.extend([
+                        Step::Wait(ms(1_200)),
+                        Step::Up,
+                        Step::Wait(ms(1_500)),
+                        Step::Down,
+                        Step::Wait(ms(1_500)),
+                    ]);
+                }
+                _ => {}
+            }
+            return Some(Demo {
+                history,
+                pins: fake_pins(now)[..1].to_vec(),
+                clipboard,
+                steps,
+            });
+        }
         // 画像の行（1280×720）を選び、プレビューに大きく出したところ
         "preview-image" => {
             let (history, clipboard) = fake_history_for_preview(now);
@@ -559,6 +615,7 @@ impl ClipboardScreen {
             Step::ClearSearch => self
                 .search()
                 .update(cx, |search, cx| search.set_text(String::new(), cx)),
+            Step::ScrollPreview(dy) => self.scroll_preview_by(dy as f32, cx),
         }
     }
 }
