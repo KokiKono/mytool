@@ -16,7 +16,7 @@ use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 use crate::pins::{Pin, PinStore};
-use crate::{ClipImage, Content, Entry, History, Observed, Pasteboard, RestoreAs};
+use crate::{ClipImage, Content, Entry, History, Kind, Observed, Pasteboard, RestoreAs};
 
 /// 消した行を戻せる時間。画面の「消しました ⌘Z で戻す」も、この間だけ出す
 pub const UNDO_WINDOW: Duration = Duration::from_secs(5);
@@ -227,16 +227,22 @@ impl Shelf {
     /// `query` を含むピン留めと履歴。並びはそれぞれの並び（ピン留めした順・新しい順）のまま。
     /// 大文字と小文字は区別しない。前後の空白は無視し、空なら全件を返す
     pub fn search(&self, query: &str) -> Listing {
+        self.search_in(Kind::All, query)
+    }
+
+    /// [`Shelf::search`] の結果を、さらに種類 `kind` の行だけに絞る。ピン留めの行も履歴の行と同じ規則
+    /// （[`Kind::includes`]）で絞る。並びは変えない
+    pub fn search_in(&self, kind: Kind, query: &str) -> Listing {
         let query = query.trim().to_lowercase();
         Listing {
             pinned: self
                 .pins
                 .iter()
                 .enumerate()
-                .filter(|(_, p)| crate::contains(&p.text, &query))
+                .filter(|(_, p)| kind.includes_text(&p.text) && crate::contains(&p.text, &query))
                 .map(|(i, _)| i)
                 .collect(),
-            history: self.history.search(&query),
+            history: self.history.search_in(kind, &query),
         }
     }
 
@@ -721,6 +727,69 @@ mod tests {
         assert_eq!(listing.history, [1]);
         assert_eq!(s.search("ふつう").history, [0]);
         assert_eq!(s.search("8×8").len(), 0);
+    }
+
+    #[test]
+    fn kind_narrows_the_pins_and_the_history_by_the_same_rule() {
+        use crate::ImageFormat;
+        use crate::image::sample::solid_image;
+
+        let (mut s, _) = open(history(&[
+            (0, "https://example.com/pinned"),
+            (1, "ピン留めのメモ"),
+            (2, "画像の貼り方メモ"),
+            (3, "  https://example.com/docs  "),
+            (4, "資料は https://example.com にあります"),
+        ]));
+        s.history
+            .push_image(solid_image(8, 8, [1, 2, 3], ImageFormat::Png), t(5));
+        // 履歴は新しい順に: 画像, 資料は…, docs の URL, 画像の貼り方, ピン留めのメモ, pinned の URL
+        s.toggle_pin(Item::History(5), t(10)); // pinned の URL
+        s.toggle_pin(Item::History(4), t(11)); // ピン留めのメモ
+        // ピン留め: [pinned の URL, ピン留めのメモ]
+        // 履歴: [画像, 資料は…, docs の URL, 画像の貼り方]
+
+        let all = s.search_in(Kind::All, "");
+        assert_eq!((all.pinned.len(), all.history.len()), (2, 4));
+        assert_eq!(all, s.search(""));
+
+        let urls = s.search_in(Kind::Url, "");
+        assert_eq!(urls.pinned, [0]);
+        assert_eq!(texts(&s)[urls.history[0]], "  https://example.com/docs  ");
+        assert_eq!(urls.history.len(), 1);
+
+        // 文に URL を含むだけの行は「文字」
+        let text = s.search_in(Kind::Text, "");
+        assert_eq!(text.pinned, [1]);
+        assert_eq!(text.history, [1, 3]);
+
+        // ピン留めは文字列だけなので、「画像」には残らない
+        let images = s.search_in(Kind::Image, "");
+        assert_eq!(images.pinned, Vec::<usize>::new());
+        assert_eq!(images.history, [0]);
+    }
+
+    #[test]
+    fn kind_and_query_both_apply() {
+        use crate::ImageFormat;
+        use crate::image::sample::solid_image;
+
+        let (mut s, _) = open(history(&[
+            (0, "https://example.com/docs"),
+            (1, "docs のメモ"),
+        ]));
+        s.history
+            .push_image(solid_image(8, 8, [1, 2, 3], ImageFormat::Png), t(2));
+        // 履歴: [画像, docs のメモ, docs の URL]
+
+        assert_eq!(s.search_in(Kind::Url, "DOCS").history, [2]);
+        assert_eq!(s.search_in(Kind::Text, "docs").history, [1]);
+        assert_eq!(s.search_in(Kind::All, "docs").history, [1, 2]);
+        // 画像の行は検索の文字では当たらないので、「画像」で何か打つと 0 件になる
+        assert!(s.search_in(Kind::Image, "docs").is_empty());
+        // 「画像」と打ったときだけは画像の行に当たる（検索の決まりのまま）
+        assert_eq!(s.search_in(Kind::Image, "画像").history, [0]);
+        assert!(s.search_in(Kind::Url, "メモ").is_empty());
     }
 
     // ---- 消す・戻す ----
