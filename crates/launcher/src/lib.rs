@@ -9,6 +9,7 @@
 //! - [`fit`] — 行の幅に収まらない名前を、末尾を「…」にして切る
 //! - [`icons`] — 候補の行に出すアイコンを取り出す部分（[`icons::IconSource`]）と、一度読んだものを覚えておく規則（[`icons::IconCache`]）
 //! - [`web`] — 打った URL を開く行と、打った言葉をブラウザで検索する行。ブラウザで開く部分（[`web::BrowserOpener`]）は trait の向こうに置く
+//! - [`system`] — 画面のロック・スリープ・ゴミ箱を空にするなどのシステムの操作の一覧と名前。操作を行う部分（[`system::SystemRunner`]）は trait の向こうに置く
 //! - [`usage`] — 開いた回数と最後に開いた時刻の記録と、そこから出すよく使う度合い。保存は [`usage::UsageStore`] の向こうに置く
 
 pub mod bundle;
@@ -19,8 +20,9 @@ pub mod icons;
 pub mod matcher;
 mod source;
 mod state;
+pub mod system;
 pub mod usage;
 pub mod web;
 
 pub use source::{AppEntry, AppSource, DirSource, FileOpener, OpenCommand, Opener};
-pub use state::{FREQUENT_LIMIT, Hit, Launcher, MatchedName, Selected};
+pub use state::{FREQUENT_LIMIT, Hit, Launcher, MatchedName, Selected, SystemStep, Target};

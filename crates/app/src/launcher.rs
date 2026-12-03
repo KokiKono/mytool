@@ -1,5 +1,5 @@
 //! アプリやファイルを名前で探して開くランチャーの画面。絞り込みと並べ方、計算式の答え、ファイルを引くまでの待ち方と古い結果の捨て方、
-//! URL を開く行とブラウザで検索する行の出し方は `launcher` crate に任せ、ここは描くこととキーの受け取り、時間が来たら索引を引くことだけにする。
+//! URL を開く行とブラウザで検索する行の出し方、システムの操作の一覧と確かめる状態は `launcher` crate に任せ、ここは描くこととキーの受け取り、時間が来たら索引を引くことだけにする。
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -18,9 +18,12 @@ use launcher::calc::CalcRow;
 use launcher::files::{FileHit, FileIndex};
 use launcher::fit::{self, ELLIPSIS};
 use launcher::icons::{ICON_PIXELS, Icon, IconCache, IconSource};
+use launcher::system::{self, SystemAction, SystemRunner};
 use launcher::usage::{self, MemoryUsageStore, UsageStore};
 use launcher::web::{BrowserOpener, WebRow, WebSettings};
-use launcher::{AppEntry, FileOpener, Hit, Launcher, MatchedName, Opener, Selected};
+use launcher::{
+    AppEntry, FileOpener, Hit, Launcher, MatchedName, Opener, Selected, SystemStep, Target,
+};
 
 use crate::screens::ScreenEvent;
 use crate::text_area::{self, TextArea};
@@ -69,6 +72,8 @@ pub enum Notice {
     Revealed(String),
     /// 打った言葉をブラウザで検索した。中身は言葉。常駐の起動ではすぐ画面を隠すので、デモでだけ目に入る
     Searched(String),
+    /// システムの操作を行った。中身は操作の名前。常駐の起動ではすぐ画面を隠すので、デモでだけ目に入る
+    Ran(String),
 }
 
 /// デモで流す操作。
@@ -86,17 +91,34 @@ pub enum Step {
     CmdEnter,
     /// →
     Right,
+    /// Esc
+    Escape,
 }
 
 /// 候補の行に出す文字と、強調するバイトの範囲。
 /// - 表示名は常に出す。ファイル名で一致したときだけ「Calculator.app」のようにファイル名を添え、強調はファイル名の側に付ける
 /// - フォルダは `/Applications`・`/System/Applications` の直下でないアプリにだけ出す（[`AppEntry::folder_label`]）
+/// - システムの操作の行は、別名で一致したときだけ別名を添え（「Lock Screen」）、右端に「システム」の札を出す
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RowText {
     pub name: (String, Vec<Range<usize>>),
     pub file_name: Option<(String, Vec<Range<usize>>)>,
     pub folder: Option<String>,
+    /// 右端に枠で囲んで出す札。システムの操作の行の「システム」
+    pub badge: Option<&'static str>,
 }
+
+/// 行の左に出すもの。アプリとファイルはアイコン、システムの操作は印
+enum RowIcon {
+    Image(Icon<Arc<Image>>),
+    Mark(&'static str),
+}
+
+/// システムの操作の行の右端に出す札
+pub const SYSTEM_BADGE: &str = "システム";
+
+/// システムの操作の行で、アイコンの代わりに出す印
+pub const SYSTEM_MARK: &str = "⚙";
 
 impl RowText {
     /// ファイルの行。名前と、置き場所を短くした表記（[`FileHit::location_label`]）を出す
@@ -105,12 +127,37 @@ impl RowText {
             name: (hit.name.clone(), hit.highlights.clone()),
             file_name: None,
             folder: Some(hit.location_label(home)),
+            badge: None,
+        }
+    }
+
+    /// システムの操作の行
+    pub fn system(action: SystemAction, hit: &Hit) -> Self {
+        let (name, alias) = match hit.matched {
+            MatchedName::Alias(_) => (
+                (action.name().to_string(), vec![]),
+                Some((
+                    system::label(action, hit.matched).to_string(),
+                    hit.highlights.clone(),
+                )),
+            ),
+            MatchedName::Name | MatchedName::FileName => {
+                ((action.name().to_string(), hit.highlights.clone()), None)
+            }
+        };
+        Self {
+            name,
+            file_name: alias,
+            folder: None,
+            badge: Some(SYSTEM_BADGE),
         }
     }
 
     pub fn new(app: &AppEntry, hit: &Hit, home: Option<&Path>) -> Self {
         let (name, file_name) = match hit.matched {
-            MatchedName::Name => ((app.name.clone(), hit.highlights.clone()), None),
+            MatchedName::Name | MatchedName::Alias(_) => {
+                ((app.name.clone(), hit.highlights.clone()), None)
+            }
             MatchedName::FileName => (
                 (app.name.clone(), vec![]),
                 // 強調の範囲はファイル名の先頭からなので、後ろに「.app」を足してもずれない
@@ -121,6 +168,7 @@ impl RowText {
             name,
             file_name,
             folder: app.folder_label(home),
+            badge: None,
         }
     }
 
@@ -149,6 +197,8 @@ mod row_metrics {
     pub const ICON_GAP: f32 = 12.;
     /// 測った幅と描いた幅の丸めの差で、切った後もはみ出さないための余裕
     pub const SLACK: f32 = 2.;
+    /// 札の文字の左右の余白（`px_1`）と枠（`border_1`）
+    pub const BADGE_PADDING: f32 = 2. * 4. + 2. * 1.;
 }
 
 /// 行の文字の大きさ。画面全体の `text_size(px(14.))` と、添える文字の `text_xs()`（0.75rem）
@@ -212,6 +262,8 @@ pub struct LauncherView {
     files: Option<(Rc<dyn FileIndex>, Rc<dyn FileOpener>)>,
     /// URL の行と検索の行を出すときの、検索の URL の雛形と、ブラウザで開く部分（[`Self::enable_web`]）
     web: Option<(String, Rc<dyn BrowserOpener>)>,
+    /// システムの操作を行う部分（[`Self::enable_system`]）。無ければ操作の行を出さない
+    system: Option<Rc<dyn SystemRunner>>,
     /// 行の左に出すアイコンを取り出す部分（[`Self::enable_icons`]）。無ければアイコンの場所を空けるだけにする
     icons: Option<Arc<dyn IconSource>>,
     /// 一度読んだアイコン。画面を隠して出し直しても捨てない
@@ -276,6 +328,7 @@ impl LauncherView {
             home: None,
             files: None,
             web: None,
+            system: None,
             icons: None,
             icon_cache: IconCache::default(),
             _debounce: None,
@@ -317,6 +370,13 @@ impl LauncherView {
         self.web = Some((settings.search_url, browser));
     }
 
+    /// 画面のロック・スリープ・ゴミ箱を空にするなどの操作を、アプリの候補に混ぜて出す。Enter で `runner` に行わせる。
+    /// 取り消せない操作は、1 度目の Enter で画面の下に問いを出し、もう一度 Enter で行い、Esc でやめる
+    pub fn enable_system(&mut self, runner: Rc<dyn SystemRunner>) {
+        self.state.enable_system();
+        self.system = Some(runner);
+    }
+
     /// 行の左にアイコンを出すようにする。アイコンは描く行が出たときに別のスレッドで `source` から読み、読めるまでは空きを出す
     pub fn enable_icons(&mut self, source: Arc<dyn IconSource>) {
         self.icons = Some(source);
@@ -333,8 +393,10 @@ impl LauncherView {
         let Some(source) = &self.icons else {
             return;
         };
+        // システムの操作の行は印を出すので、アイコンを読まない
         let apps = (0..self.state.shown_hit_count())
-            .map(|i| self.state.app(&self.state.hits()[i]).path.as_path());
+            .filter_map(|i| self.state.app(&self.state.hits()[i]))
+            .map(|app| app.path.as_path());
         let files = self.state.file_hits().iter().map(|f| f.path.as_path());
         let start = self.icon_cache.request(apps.chain(files));
         for path in start {
@@ -415,6 +477,9 @@ impl LauncherView {
         if let Some((template, _)) = &self.web {
             self.state.enable_web(template.clone());
         }
+        if self.system.is_some() {
+            self.state.enable_system();
+        }
         self._debounce = None;
         self.notice = None;
         self.input
@@ -469,6 +534,7 @@ impl LauncherView {
             Step::Enter => self.confirm(&Confirm, window, cx),
             Step::CmdEnter => self.reveal(&Reveal, window, cx),
             Step::Right => self.expand_apps(&ExpandApps, window, cx),
+            Step::Escape => self.dismiss(&Dismiss, window, cx),
             Step::Wait(_) | Step::Type(_) => {}
         }
     }
@@ -601,10 +667,41 @@ impl LauncherView {
             Some(Selected::App(_)) => self.open_selected(cx),
             Some(Selected::File(_)) => self.open_selected_file(cx),
             Some(Selected::Web(_)) => self.open_selected_web(cx),
+            Some(Selected::System(_)) => self.run_selected_system(cx),
             Some(Selected::MoreApps(_)) => {
                 self.expand_selected_more(cx);
             }
         }
+    }
+
+    /// 操作の行で Enter を押したとき。確かめが要る操作は、1 度目は問いを出すだけにし、確かめている間の Enter で行う
+    fn run_selected_system(&mut self, cx: &mut Context<Self>) {
+        let Some(runner) = &self.system else {
+            return;
+        };
+        let Some(step) = self.state.run_selected_system(&**runner) else {
+            return;
+        };
+        match step {
+            // 問いは画面の下に出す（[`Self::render_confirmation`]）。前の知らせは問いと紛れるので消す
+            SystemStep::Asking(_) => self.notice = None,
+            SystemStep::Ran(action, Ok(())) => {
+                // 行えたものだけを数える。保存に失敗しても、行ったことは知らせる
+                self.state.record_system(action, SystemTime::now());
+                if let Err(e) = self.usage_store.save(self.state.usage()) {
+                    eprintln!("ランチャーの記録を保存できなかった: {e}");
+                }
+                self.notice = Some(Notice::Ran(action.name().to_string()));
+                cx.emit(ScreenEvent::Done);
+            }
+            SystemStep::Ran(action, Err(e)) => {
+                self.notice = Some(Notice::Failed(format!(
+                    "「{}」を行えなかった: {e}",
+                    action.name()
+                )));
+            }
+        }
+        cx.notify();
     }
 
     pub fn open_selected(&mut self, cx: &mut Context<Self>) {
@@ -636,6 +733,11 @@ impl LauncherView {
         if self.composing(cx) {
             return;
         }
+        // 操作を確かめている間の Esc は、問いを取り下げるだけにして、画面は閉じない
+        if self.state.cancel_confirmation() {
+            cx.notify();
+            return;
+        }
         cx.emit(ScreenEvent::Dismissed);
     }
 
@@ -643,10 +745,15 @@ impl LauncherView {
     /// gpui 0.2.2 の `text_ellipsis` は、縮められた幅で測り直さないので「…」が出ない。そのため幅を自分で測って切る
     pub fn row_text(&self, index: usize, window: &Window) -> RowText {
         let hit = &self.state.hits()[index];
-        Self::fit_row(
-            RowText::new(self.state.app(hit), hit, self.home.as_deref()),
-            window,
-        )
+        let row = match hit.target {
+            Target::System(action) => RowText::system(action, hit),
+            Target::App(_) => RowText::new(
+                self.state.app(hit).expect("アプリの候補"),
+                hit,
+                self.home.as_deref(),
+            ),
+        };
+        Self::fit_row(row, window)
     }
 
     /// ファイルの候補の行に出す文字。切り方は [`Self::row_text`] と同じ
@@ -668,6 +775,9 @@ impl LauncherView {
             - SLACK;
         if let Some(folder) = &row.folder {
             available -= text_width(window, folder, &[], small) + FOLDER_GAP;
+        }
+        if let Some(badge) = row.badge {
+            available -= text_width(window, badge, &[], small) + BADGE_PADDING + FOLDER_GAP;
         }
         if let Some((file, bold)) = &row.file_name {
             available -= text_width(window, file, bold, small) + FILE_NAME_GAP;
@@ -699,6 +809,9 @@ impl LauncherView {
             + text_width(window, name, bold, px(NAME_SIZE));
         if let Some(folder) = &row.folder {
             width += FOLDER_GAP + text_width(window, folder, &[], small);
+        }
+        if let Some(badge) = row.badge {
+            width += FOLDER_GAP + BADGE_PADDING + text_width(window, badge, &[], small);
         }
         if let Some((file, bold)) = &row.file_name {
             width += FILE_NAME_GAP + text_width(window, file, bold, small);
@@ -883,13 +996,16 @@ impl LauncherView {
     fn render_hit(&self, index: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let row = self.row_text(index, window);
         let hit = &self.state.hits()[index];
-        let icon = self.icon(&self.state.app(hit).path);
+        let icon = match self.state.app(hit) {
+            Some(app) => RowIcon::Image(self.icon(&app.path)),
+            None => RowIcon::Mark(SYSTEM_MARK),
+        };
         self.render_row("hit", index, self.state.row_of_hit(index), row, icon, cx)
     }
 
     fn render_file(&self, index: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let row = self.file_row_text(index, window);
-        let icon = self.icon(&self.state.file_hits()[index].path);
+        let icon = RowIcon::Image(self.icon(&self.state.file_hits()[index].path));
         self.render_row("file", index, self.state.row_of_file(index), row, icon, cx)
     }
 
@@ -900,7 +1016,7 @@ impl LauncherView {
         index: usize,
         row_index: usize,
         row: RowText,
-        icon: Icon<Arc<Image>>,
+        icon: RowIcon,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let selected = self.state.selected_index() == Some(row_index);
@@ -940,6 +1056,27 @@ impl LauncherView {
                 })
                 .child(folder)
         });
+        let badge = row.badge.map(|badge| {
+            div()
+                .debug_selector(move || format!("{kind}-{index}-badge"))
+                .flex_none()
+                .whitespace_nowrap()
+                .px_1()
+                .rounded_sm()
+                .border_1()
+                .border_color(if selected {
+                    rgb(0x8fa8d6)
+                } else {
+                    rgb(0x5a5a5a)
+                })
+                .text_xs()
+                .text_color(if selected {
+                    rgb(0xdbe5f7)
+                } else {
+                    rgb(0xa0a0a0)
+                })
+                .child(badge)
+        });
         div()
             .id((kind, index))
             .debug_selector(move || format!("{kind}-{index}"))
@@ -957,7 +1094,10 @@ impl LauncherView {
                 this.state.select(row_index);
                 this.confirm_selected(cx);
             }))
-            .child(Self::render_icon(format!("{kind}-{index}-icon"), icon))
+            .child(match icon {
+                RowIcon::Image(icon) => Self::render_icon(format!("{kind}-{index}-icon"), icon),
+                RowIcon::Mark(mark) => Self::render_mark(format!("{kind}-{index}-mark"), mark),
+            })
             .child(
                 div()
                     .flex_1()
@@ -980,6 +1120,7 @@ impl LauncherView {
                     .children(file_name),
             )
             .children(folder)
+            .children(badge)
             .into_any_element()
     }
 
@@ -1072,6 +1213,21 @@ impl LauncherView {
         }
     }
 
+    /// システムの操作の行の左に、アイコンの代わりに出す印。アプリのアイコンと見分けられるよう、枠の中に記号を置く
+    fn render_mark(selector: String, mark: &'static str) -> AnyElement {
+        Self::icon_slot(selector.into())
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(0x5a6b8a))
+            .bg(rgb(0x26303f))
+            .text_color(rgb(0xc5d4ee))
+            .child(mark)
+            .into_any_element()
+    }
+
     /// 何も打っていないときの、よく使うアプリと残りの見出し
     fn render_section(selector: &'static str, label: &'static str, gap_above: bool) -> AnyElement {
         Self::section(selector, label, gap_above).into_any_element()
@@ -1114,20 +1270,30 @@ impl LauncherView {
             && (self.state.files_searching() || !self.state.file_hits().is_empty())
     }
 
-    /// 画面の右下に出す件数。アプリは「ほかのアプリ」の行にまとめた分も数える
+    /// 画面の右下に出す件数。アプリは「ほかのアプリ」の行にまとめた分も数える。システムの操作は「操作 N 件」と分けて数える
     pub fn count_label(&self) -> String {
-        let count = self.state.hits().len();
+        let hits = self.state.hits();
+        let actions = hits
+            .iter()
+            .filter(|h| matches!(h.target, Target::System(_)))
+            .count();
+        let count = hits.len() - actions;
+        // システムの操作はアプリと分けて数える。1 件も無ければ今までどおりの書き方にする
+        let apps = if actions > 0 {
+            format!("アプリ {count} 件・操作 {actions} 件")
+        } else {
+            format!("アプリ {count} 件")
+        };
         // 「=」で始めたときはアプリを探していないので、件数の代わりにそのことを出す
         if self.state.is_calc_only() {
             "「=」で計算だけ".to_string()
         } else if self.state.calc().is_some() {
             // 答えの行は件数に入れない。何の件数かが分かるよう「アプリ」を付ける
-            format!("アプリ {count} 件")
+            apps
         } else if self.state.files_active() {
-            format!(
-                "アプリ {count} 件・ファイル {} 件",
-                self.state.file_hits().len()
-            )
+            format!("{apps}・ファイル {} 件", self.state.file_hits().len())
+        } else if actions > 0 {
+            apps
         } else {
             format!("{count} 件")
         }
@@ -1184,6 +1350,40 @@ impl LauncherView {
             .into_any_element()
     }
 
+    /// 1 度目の Enter の後に、画面の下に出す問い。OS のダイアログは出さず、この画面の中で確かめる
+    fn render_confirmation(action: SystemAction) -> AnyElement {
+        div()
+            .id("launcher-confirm")
+            .debug_selector(|| "launcher-confirm".into())
+            .mx_3()
+            .mb_2()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(0xc9a227))
+            .bg(rgb(0x3a3220))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .child(
+                div()
+                    .debug_selector(|| "launcher-confirm-question".into())
+                    .flex_1()
+                    .font_weight(FontWeight::BOLD)
+                    .child(action.question()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(rgb(0xe8d9a8))
+                    .child("Enter で行う / Esc でやめる"),
+            )
+            .into_any_element()
+    }
+
     fn render_notice(notice: &Notice) -> AnyElement {
         let (bg, border, text) = match notice {
             Notice::Opened(name) => (rgb(0x1f3324), rgb(0x4c9a5c), format!("「{name}」を開いた")),
@@ -1203,6 +1403,7 @@ impl LauncherView {
                 rgb(0x4c9a5c),
                 format!("「{words}」をブラウザで検索した"),
             ),
+            Notice::Ran(name) => (rgb(0x1f3324), rgb(0x4c9a5c), format!("「{name}」を行った")),
         };
         div()
             .id("launcher-notice")
@@ -1238,6 +1439,13 @@ impl Render for LauncherView {
                 "↑↓ で選ぶ / Enter か → で全部のアプリを出す / Esc で閉じる"
             }
             Some(Selected::Web(_)) => "↑↓ で選ぶ / Enter でブラウザで開く / Esc で閉じる",
+            Some(Selected::System(_)) if self.state.confirming().is_some() => {
+                "Enter で行う / Esc でやめる"
+            }
+            Some(Selected::System(action)) if action.needs_confirmation() => {
+                "↑↓ で選ぶ / Enter で確かめる / Esc で閉じる"
+            }
+            Some(Selected::System(_)) => "↑↓ で選ぶ / Enter で行う / Esc で閉じる",
             _ => "↑↓ で選ぶ / Enter で開く / Esc で閉じる",
         };
         let count_label = self.count_label();
@@ -1351,6 +1559,7 @@ impl Render for LauncherView {
                     .children(calc)
                     .children(rows),
             )
+            .children(self.state.confirming().map(Self::render_confirmation))
             .children(self.notice.as_ref().map(Self::render_notice))
             .child(
                 div()

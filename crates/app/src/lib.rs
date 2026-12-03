@@ -33,6 +33,8 @@ mod launcher_files_tests;
 #[cfg(test)]
 mod launcher_icons_tests;
 #[cfg(test)]
+mod launcher_system_tests;
+#[cfg(test)]
 mod launcher_tests;
 #[cfg(test)]
 mod launcher_web_tests;

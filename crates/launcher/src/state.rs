@@ -4,6 +4,10 @@
 //! アプリの候補（[`Launcher::hits`]）、ファイルの候補（[`Launcher::file_hits`]）、ブラウザで検索する行（[`Launcher::web`] が
 //! [`WebRow::Search`]。あれば 1 行）の順に並ぶ。選択位置（[`Launcher::selected_index`]）はこの並び全体で数える。
 //!
+//! アプリの候補には、[`Launcher::enable_system`] を呼んだときだけ、画面のロックなどのシステムの操作（[`SystemAction`]）も混ぜる。
+//! 操作もアプリと同じ規則で絞り込み、同じ開いた記録でよく使うものを上に出す。確かめが要る操作は、1 度目の Enter で
+//! [`Launcher::confirming`] に入り、2 度目の Enter で行う
+//!
 //! URL の行と検索の行は、[`Launcher::enable_web`] を呼んだときだけ出す。URL の行は打った文字を開くことがいちばんありそうなので
 //! 一番上に置いて選び、検索の行はほかの候補を押しのけないよう一番下に置く。ほかに候補が無いときは、検索の行が唯一の行なので選ばれる
 //!
@@ -20,6 +24,7 @@ use crate::calc::{self, CalcRow};
 use crate::files::{FileHit, FileLookup};
 use crate::matcher::{self, Match};
 use crate::source::{AppEntry, AppSource, Opener};
+use crate::system::{self, SystemAction, SystemRunner};
 use crate::usage::Usage;
 use crate::web::{self, BrowserOpener, WebRow};
 
@@ -36,13 +41,22 @@ pub enum MatchedName {
     Name,
     /// ファイル名（[`AppEntry::file_name`]）
     FileName,
+    /// システムの操作の別名（[`SystemAction::aliases`] の何番目か）
+    Alias(usize),
+}
+
+/// 候補が指すもの。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// [`Launcher::apps`] の何番目か
+    App(usize),
+    System(SystemAction),
 }
 
 /// 候補 1 件。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hit {
-    /// [`Launcher::apps`] の何番目か
-    pub app: usize,
+    pub target: Target,
     pub matched: MatchedName,
     /// 一致したほうの名前のうち、強調するバイトの範囲
     pub highlights: Vec<Range<usize>>,
@@ -53,6 +67,8 @@ pub struct Hit {
 pub enum Selected<'a> {
     Calc(&'a CalcRow),
     App(&'a AppEntry),
+    /// システムの操作の行
+    System(SystemAction),
     File(&'a FileHit),
     /// アプリの候補の残りをまとめた「ほかのアプリ N 件」の行。中身はまとめたアプリの数
     MoreApps(usize),
@@ -86,6 +102,19 @@ pub struct Launcher {
     web: Option<WebRow>,
     /// 打ち直してから、利用者が ↑↓ やクリックで選ぶ行を動かした。打ち直すと下ろす
     moved: bool,
+    /// システムの操作も候補に混ぜる（[`Self::enable_system`]）
+    system: bool,
+    /// 1 度目の Enter を押して、確かめている操作。打ち直す・選ぶ行を動かすと下ろす
+    confirming: Option<SystemAction>,
+}
+
+/// 操作の行で Enter を押した結果。
+#[derive(Debug)]
+pub enum SystemStep {
+    /// 確かめが要るので、まだ行わずに問いを出す
+    Asking(SystemAction),
+    /// 行った（行おうとした）
+    Ran(SystemAction, io::Result<()>),
 }
 
 impl Launcher {
@@ -112,6 +141,8 @@ impl Launcher {
             search_template: None,
             web: None,
             moved: false,
+            system: false,
+            confirming: None,
         };
         this.refresh();
         this
@@ -124,6 +155,17 @@ impl Launcher {
     /// `app` を `now` に開いたことを記録する。並びは変えない（次に開いたときに反映する）
     pub fn record_open(&mut self, app: &AppEntry, now: SystemTime) {
         self.usage.record_open(&app.path, now);
+    }
+
+    /// 操作 `action` を `now` に行ったことを記録する。アプリと同じ記録に入れ、よく使う度合いを同じ規則で測る
+    pub fn record_system(&mut self, action: SystemAction, now: SystemTime) {
+        self.usage.record_open(&action.usage_key(), now);
+    }
+
+    /// 画面のロック・スリープなどのシステムの操作を、アプリの候補に混ぜて出すようにする
+    pub fn enable_system(&mut self) {
+        self.system = true;
+        self.refresh();
     }
 
     /// [`Self::hits`] の先頭の何件が「よく使う」アプリか。打っているときは 0
@@ -324,7 +366,7 @@ impl Launcher {
     /// 選んでいるアプリの行が、アプリの候補の何番目か
     fn selected_hit(&self) -> Option<usize> {
         match self.selected_row()? {
-            Selected::App(_) => Some(self.selected - self.head_rows()),
+            Selected::App(_) | Selected::System(_) => Some(self.selected - self.head_rows()),
             _ => None,
         }
     }
@@ -357,8 +399,20 @@ impl Launcher {
         self.head_rows() + hit
     }
 
-    pub fn app(&self, hit: &Hit) -> &AppEntry {
-        &self.apps[hit.app]
+    /// 候補が指すアプリ。システムの操作なら `None`
+    pub fn app(&self, hit: &Hit) -> Option<&AppEntry> {
+        match hit.target {
+            Target::App(i) => Some(&self.apps[i]),
+            Target::System(_) => None,
+        }
+    }
+
+    /// 候補の行に出す名前（アプリの表示名か、操作の名前）
+    pub fn hit_name(&self, hit: &Hit) -> &str {
+        match hit.target {
+            Target::App(i) => &self.apps[i].name,
+            Target::System(action) => action.name(),
+        }
     }
 
     /// 選んでいる行が上から何番目か（URL の行・計算式の答えの行・検索の行も数える）。行が無ければ `None`
@@ -382,16 +436,21 @@ impl Launcher {
         if self.row_of_more_apps() == Some(i) {
             return Some(Selected::MoreApps(self.folded_count()));
         }
-        Some(Selected::App(self.app(&self.hits[i - self.head_rows()])))
+        Some(match self.hits[i - self.head_rows()].target {
+            Target::App(app) => Selected::App(&self.apps[app]),
+            Target::System(action) => Selected::System(action),
+        })
     }
 
     /// 選んでいるアプリ。計算式の答えの行やファイルの行を選んでいるときは `None`
     pub fn selected(&self) -> Option<&AppEntry> {
         match self.selected_row()? {
             Selected::App(app) => Some(app),
-            Selected::Calc(_) | Selected::File(_) | Selected::MoreApps(_) | Selected::Web(_) => {
-                None
-            }
+            Selected::Calc(_)
+            | Selected::File(_)
+            | Selected::MoreApps(_)
+            | Selected::Web(_)
+            | Selected::System(_) => None,
         }
     }
 
@@ -407,22 +466,58 @@ impl Launcher {
     pub fn select_next(&mut self) {
         self.moved = true;
         if self.selected + 1 < self.row_count() {
-            self.selected += 1;
+            self.move_to(self.selected + 1);
         }
     }
 
     /// 1 つ上を選ぶ。一番上では止まる
     pub fn select_previous(&mut self) {
         self.moved = true;
-        self.selected = self.selected.saturating_sub(1);
+        self.move_to(self.selected.saturating_sub(1));
     }
 
     /// 行全体の `index` 番目を選ぶ
     pub fn select(&mut self, index: usize) {
         if index < self.row_count() {
             self.moved = true;
-            self.selected = index;
+            self.move_to(index);
         }
+    }
+
+    /// 選ぶ行を変える。別の行に移ったら、確かめていた操作をやめる。確かめている行を選び直しただけ（クリックの 2 度目など）ならやめない
+    fn move_to(&mut self, index: usize) {
+        if index != self.selected {
+            self.confirming = None;
+        }
+        self.selected = index;
+    }
+
+    /// 1 度目の Enter を押して、確かめている操作。確かめていないか、選んでいる行がその操作でなくなっていれば `None`
+    pub fn confirming(&self) -> Option<SystemAction> {
+        let action = self.confirming?;
+        (self.selected_row() == Some(Selected::System(action))).then_some(action)
+    }
+
+    /// 確かめていた操作をやめる。確かめていなければ何もせず `false`
+    pub fn cancel_confirmation(&mut self) -> bool {
+        let active = self.confirming().is_some();
+        self.confirming = None;
+        active
+    }
+
+    /// 選んでいる操作を行う。確かめが要る操作は、1 度目は [`SystemStep::Asking`] を返して確かめる状態にし、
+    /// 確かめている間にもう一度呼ぶと行う。操作の行を選んでいなければ何もせず `None`。
+    /// 開いた記録は付けない（行えたときに呼び出し側が [`Self::record_system`] で付ける）
+    pub fn run_selected_system(&mut self, runner: &dyn SystemRunner) -> Option<SystemStep> {
+        let Some(Selected::System(action)) = self.selected_row() else {
+            return None;
+        };
+        if action.needs_confirmation() && self.confirming() != Some(action) {
+            self.confirming = Some(action);
+            return Some(SystemStep::Asking(action));
+        }
+        self.confirming = None;
+        Some(SystemStep::Ran(action, runner.run(action)))
     }
 
     /// 選んでいるアプリを開く。開いたアプリを返す。アプリを選んでいなければ何もせず `None`
@@ -448,6 +543,7 @@ impl Launcher {
     fn refresh(&mut self) {
         self.selected = 0;
         self.moved = false;
+        self.confirming = None;
         self.apps_expanded = false;
         self.keep_folded = false;
         let (calc, calc_only) = calc::row_for_query(&self.query);
@@ -466,36 +562,63 @@ impl Launcher {
             return;
         }
         let query = &self.query;
-        let mut found: Vec<(usize, MatchedName, Match)> = self
+        let mut found: Vec<(Target, MatchedName, Match)> = self
             .apps
             .iter()
             .enumerate()
-            .filter_map(|(i, app)| best_match(query, app).map(|(which, m)| (i, which, m)))
+            .filter_map(|(i, app)| {
+                best_match(query, app).map(|(which, m)| (Target::App(i), which, m))
+            })
             .collect();
+        if self.system {
+            found.extend(SystemAction::ALL.into_iter().filter_map(|action| {
+                system::best_match(query, action)
+                    .map(|(which, m)| (Target::System(action), which, m))
+            }));
+        }
         let typed = !query.trim().is_empty();
-        let usage = |i: usize| self.usage.rank_score(&self.apps[i].path, self.now);
+        let usage = |t: Target| match t {
+            Target::App(i) => self.usage.rank_score(&self.apps[i].path, self.now),
+            Target::System(action) => self.usage.rank_score(&action.usage_key(), self.now),
+        };
+        // 名前が同じときの並びを決めるための順番。アプリが先、操作は一覧の順
+        let order = |t: Target| match t {
+            Target::App(i) => i,
+            Target::System(action) => {
+                self.apps.len()
+                    + SystemAction::ALL
+                        .iter()
+                        .position(|a| *a == action)
+                        .unwrap_or(0)
+            }
+        };
         if typed {
             // 同じ段の中は、よく使う → 一致の点数 → 一致した名前が短い（打った文字が占める割合が大きい）→ 一致した名前の順
-            found.sort_by_cached_key(|(i, which, m)| {
-                let matched = name_of(&self.apps[*i], *which);
+            found.sort_by_cached_key(|(t, which, m)| {
+                let matched = self.matched_text(*t, *which);
                 let (tier, score) = m.rank();
                 (
                     tier,
-                    Reverse(usage(*i)),
+                    Reverse(usage(*t)),
                     score,
                     matched.chars().count(),
                     matched.to_lowercase(),
-                    *i,
+                    order(*t),
                 )
             });
             self.frequent = 0;
         } else {
             // 名前の順に並べてから、よく使うものを上限まで先頭に移す。度合いが同じなら名前の順
-            found.sort_by_cached_key(|(i, _, _)| (self.apps[*i].name.to_lowercase(), *i));
+            found.sort_by_cached_key(|(t, _, _)| {
+                (
+                    self.matched_text(*t, MatchedName::Name).to_lowercase(),
+                    order(*t),
+                )
+            });
             let mut frequent: Vec<(usize, u64)> = found
                 .iter()
                 .enumerate()
-                .map(|(pos, (i, _, _))| (pos, usage(*i)))
+                .map(|(pos, (t, _, _))| (pos, usage(*t)))
                 .filter(|(_, score)| *score > 0)
                 .collect();
             frequent.sort_by_key(|(pos, score)| (Reverse(*score), *pos));
@@ -504,24 +627,32 @@ impl Launcher {
             self.frequent = top.len();
             let rest: Vec<usize> = (0..found.len()).filter(|p| !top.contains(p)).collect();
             top.extend(rest);
-            let mut slots: Vec<Option<(usize, MatchedName, Match)>> =
+            let mut slots: Vec<Option<(Target, MatchedName, Match)>> =
                 found.into_iter().map(Some).collect();
             found = top.into_iter().filter_map(|p| slots[p].take()).collect();
         }
         self.hits = found
             .into_iter()
-            .map(|(i, matched, m)| Hit {
-                app: i,
+            .map(|(target, matched, m)| Hit {
+                target,
                 matched,
-                highlights: matcher::byte_ranges(name_of(&self.apps[i], matched), &m.positions),
+                highlights: matcher::byte_ranges(self.matched_text(target, matched), &m.positions),
             })
             .collect();
+    }
+
+    /// 候補 `target` の、`which` の名前
+    fn matched_text(&self, target: Target, which: MatchedName) -> &str {
+        match target {
+            Target::App(i) => name_of(&self.apps[i], which),
+            Target::System(action) => system::label(action, which),
+        }
     }
 }
 
 fn name_of(app: &AppEntry, which: MatchedName) -> &str {
     match which {
-        MatchedName::Name => &app.name,
+        MatchedName::Name | MatchedName::Alias(_) => &app.name,
         MatchedName::FileName => &app.file_name,
     }
 }
@@ -558,7 +689,7 @@ mod tests {
     }
 
     fn shown(l: &Launcher) -> Vec<&str> {
-        l.hits().iter().map(|h| l.app(h).name.as_str()).collect()
+        l.hits().iter().map(|h| l.hit_name(h)).collect()
     }
 
     #[test]
@@ -641,7 +772,7 @@ mod tests {
     fn shown_with_field(l: &Launcher) -> Vec<(&str, MatchedName)> {
         l.hits()
             .iter()
-            .map(|h| (l.app(h).name.as_str(), h.matched))
+            .map(|h| (l.hit_name(h), h.matched))
             .collect()
     }
 
@@ -1461,5 +1592,257 @@ mod tests {
         assert!(l.is_calc_only());
         assert_eq!(l.web(), None);
         assert!(matches!(l.selected_row(), Some(Selected::Calc(_))));
+    }
+
+    // ---- システムの操作 ----
+
+    fn with_system(names: &[&str]) -> Launcher {
+        let mut l = launcher(names);
+        l.enable_system();
+        l
+    }
+
+    #[test]
+    fn system_actions_stay_hidden_until_enabled() {
+        let mut l = launcher(&["Mail"]);
+        l.set_query("lock");
+        assert!(l.hits().is_empty());
+    }
+
+    #[test]
+    fn finds_actions_by_the_english_alias_and_highlights_the_alias() {
+        let mut l = with_system(&["Mail", "Clock"]);
+        l.set_query("lock");
+        // 「Lock Screen」は別名の先頭で一致するので、途中で一致する「Clock」より上
+        assert_eq!(shown(&l), ["画面をロック", "Clock"]);
+        let hit = &l.hits()[0];
+        assert_eq!(hit.target, Target::System(SystemAction::LockScreen));
+        assert_eq!(hit.matched, MatchedName::Alias(0));
+        assert_eq!(hit.highlights, vec![0..4]);
+        assert_eq!(l.app(hit), None);
+        assert_eq!(
+            l.selected_row(),
+            Some(Selected::System(SystemAction::LockScreen))
+        );
+        // アプリを開く操作の対象にはしない
+        assert_eq!(l.selected(), None);
+    }
+
+    #[test]
+    fn finds_actions_by_the_japanese_name() {
+        let mut l = with_system(&["Mail"]);
+        l.set_query("スリープ");
+        // 名前の先頭で一致する「スリープ」が、途中で一致する「画面をスリープ」より上
+        assert_eq!(shown(&l), ["スリープ", "画面をスリープ"]);
+        assert_eq!(l.hits()[0].matched, MatchedName::Name);
+
+        l.set_query("ごみ");
+        assert_eq!(shown(&l), ["ゴミ箱を空にする"]);
+    }
+
+    #[test]
+    fn every_listed_action_can_be_found_by_both_names() {
+        let mut l = with_system(&[]);
+        for (query, name) in [
+            ("画面をロック", "画面をロック"),
+            ("lock", "画面をロック"),
+            ("スリープ", "スリープ"),
+            ("sleep", "スリープ"),
+            ("画面をスリープ", "画面をスリープ"),
+            ("display sleep", "画面をスリープ"),
+            ("ゴミ箱を空にする", "ゴミ箱を空にする"),
+            ("empty trash", "ゴミ箱を空にする"),
+            ("ログアウト", "ログアウト"),
+            ("logout", "ログアウト"),
+            ("再起動", "再起動"),
+            ("restart", "再起動"),
+            ("システム終了", "システム終了"),
+            ("shutdown", "システム終了"),
+        ] {
+            l.set_query(query);
+            assert_eq!(shown(&l).first(), Some(&name), "「{query}」");
+        }
+    }
+
+    #[test]
+    fn empty_query_lists_actions_among_the_apps_by_name() {
+        let l = with_system(&["Mail", "メモ"]);
+        // アプリも操作も、名前の文字の順に混ぜて並ぶ（英字 → かな → 漢字）
+        assert_eq!(
+            shown(&l),
+            [
+                "Mail",
+                "ゴミ箱を空にする",
+                "システム終了",
+                "スリープ",
+                "メモ",
+                "ログアウト",
+                "再起動",
+                "画面をスリープ",
+                "画面をロック",
+            ]
+        );
+        assert_eq!(l.hits().len(), 2 + SystemAction::ALL.len());
+    }
+
+    #[test]
+    fn frequently_run_actions_rise_like_frequent_apps() {
+        let mut usage = Usage::default();
+        for _ in 0..4 {
+            usage.record_open(&SystemAction::LockScreen.usage_key(), day(27));
+        }
+        usage.record_open(Path::new("/Apps/Mail.app"), day(27));
+        let mut l = Launcher::with_usage(
+            vec![
+                AppEntry::new("Mail", "/Apps/Mail.app"),
+                AppEntry::new("Notes", "/Apps/Notes.app"),
+            ],
+            usage,
+            day(28),
+        );
+        l.enable_system();
+        // 何も打っていないときは「よく使う」に、開いた回数の多い順で並ぶ
+        assert_eq!(l.frequent_count(), 2);
+        assert_eq!(&shown(&l)[..2], ["画面をロック", "Mail"]);
+
+        // 打っているときも、同じ段の中でよく使うものが上に来る。「画面」はどちらも名前の先頭で一致し、
+        // 記録が無ければ短い「画面をロック」が上だが、「画面をスリープ」を 2 回行うと「画面をスリープ」が上に来る
+        let mut fresh = with_system(&[]);
+        fresh.set_query("画面");
+        assert_eq!(shown(&fresh), ["画面をロック", "画面をスリープ"]);
+        let mut l = Launcher::with_usage(vec![], Usage::default(), day(28));
+        l.record_system(SystemAction::DisplaySleep, day(28));
+        l.record_system(SystemAction::DisplaySleep, day(28));
+        // 記録は並びをすぐには変えない（アプリと同じ）。次に開いたときに反映する
+        let mut l = Launcher::with_usage(vec![], l.usage().clone(), day(28));
+        l.enable_system();
+        l.set_query("画面");
+        assert_eq!(shown(&l), ["画面をスリープ", "画面をロック"]);
+    }
+
+    #[test]
+    fn lock_runs_at_once_without_asking() {
+        let mut l = with_system(&[]);
+        l.set_query("lock");
+        let runner = system::RecordingSystem::default();
+        let step = l.run_selected_system(&runner).unwrap();
+        assert!(matches!(
+            step,
+            SystemStep::Ran(SystemAction::LockScreen, Ok(()))
+        ));
+        assert_eq!(runner.ran(), [SystemAction::LockScreen]);
+        assert_eq!(l.confirming(), None);
+    }
+
+    #[test]
+    fn emptying_the_trash_asks_first_and_runs_on_the_second_enter() {
+        let mut l = with_system(&[]);
+        l.set_query("empty trash");
+        let runner = system::RecordingSystem::default();
+        let first = l.run_selected_system(&runner).unwrap();
+        assert!(matches!(
+            first,
+            SystemStep::Asking(SystemAction::EmptyTrash)
+        ));
+        assert_eq!(l.confirming(), Some(SystemAction::EmptyTrash));
+        assert!(runner.ran().is_empty());
+
+        let second = l.run_selected_system(&runner).unwrap();
+        assert!(matches!(
+            second,
+            SystemStep::Ran(SystemAction::EmptyTrash, Ok(()))
+        ));
+        assert_eq!(runner.ran(), [SystemAction::EmptyTrash]);
+        assert_eq!(l.confirming(), None);
+    }
+
+    #[test]
+    fn every_action_that_needs_asking_asks_and_the_others_do_not() {
+        for action in SystemAction::ALL {
+            let mut l = with_system(&[]);
+            l.set_query(action.name());
+            assert_eq!(l.selected_row(), Some(Selected::System(action)));
+            let runner = system::RecordingSystem::default();
+            let step = l.run_selected_system(&runner).unwrap();
+            assert_eq!(
+                matches!(step, SystemStep::Asking(_)),
+                action.needs_confirmation(),
+                "{action:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cancelling_the_question_runs_nothing() {
+        let mut l = with_system(&[]);
+        l.set_query("restart");
+        let runner = system::RecordingSystem::default();
+        l.run_selected_system(&runner);
+        assert!(l.cancel_confirmation());
+        assert_eq!(l.confirming(), None);
+        // 確かめていないときにやめても、やめるものは無い（Esc は画面を閉じるのに使う）
+        assert!(!l.cancel_confirmation());
+        // やめた後の Enter は、また問いから始める
+        let again = l.run_selected_system(&runner).unwrap();
+        assert!(matches!(again, SystemStep::Asking(SystemAction::Restart)));
+        assert!(runner.ran().is_empty());
+    }
+
+    #[test]
+    fn moving_or_typing_drops_the_question() {
+        let mut l = with_system(&["Reboot Helper"]);
+        l.set_query("reboot");
+        // 一致した名前が短い「再起動」（別名 Reboot）が上
+        assert_eq!(shown(&l), ["再起動", "Reboot Helper"]);
+        let runner = system::RecordingSystem::default();
+        l.run_selected_system(&runner);
+        assert_eq!(l.confirming(), Some(SystemAction::Restart));
+
+        // 一番上で ↑ を押しても行は動かないので、問いは残る
+        l.select_previous();
+        assert_eq!(l.confirming(), Some(SystemAction::Restart));
+        // 同じ行のクリック（選び直し）でも残る
+        l.select(0);
+        assert_eq!(l.confirming(), Some(SystemAction::Restart));
+
+        l.select_next();
+        assert_eq!(l.confirming(), None);
+        l.select_previous();
+        // 戻ってきても、問いからやり直す
+        assert!(matches!(
+            l.run_selected_system(&runner),
+            Some(SystemStep::Asking(SystemAction::Restart))
+        ));
+        l.set_query("reboo");
+        assert_eq!(l.confirming(), None);
+        assert!(runner.ran().is_empty());
+    }
+
+    #[test]
+    fn running_needs_an_action_row() {
+        let mut l = with_system(&["Mail"]);
+        l.set_query("mail");
+        assert!(
+            l.run_selected_system(&system::RecordingSystem::default())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_failed_run_is_reported_and_not_retried_without_asking_again() {
+        let mut l = with_system(&[]);
+        l.set_query("shutdown");
+        let runner = system::RecordingSystem::failing();
+        l.run_selected_system(&runner);
+        let ran = l.run_selected_system(&runner).unwrap();
+        assert!(matches!(
+            ran,
+            SystemStep::Ran(SystemAction::ShutDown, Err(_))
+        ));
+        assert!(matches!(
+            l.run_selected_system(&runner),
+            Some(SystemStep::Asking(SystemAction::ShutDown))
+        ));
+        assert_eq!(runner.ran(), [SystemAction::ShutDown]);
     }
 }

@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use ::launcher::files::Spotlight;
+use ::launcher::system::{MacSystem, RecordingSystem};
 use ::launcher::usage::{FileUsageStore, MemoryUsageStore};
 use ::launcher::web::WebSettings;
 use ::launcher::{AppSource, DirSource, OpenCommand};
@@ -219,6 +220,8 @@ pub fn open_demo(
                     view.enable_icons(Arc::new(FakeIcons::default()));
                     // ブラウザも偽物にする。利用者の設定ファイルは読まず、既定の雛形で検索の URL を作る
                     view.enable_web(WebSettings::default(), Rc::new(FakeBrowser::default()));
+                    // システムの操作も偽物にする。行おうとしたことを覚えるだけで、画面のロックやゴミ箱を空にすることはしない
+                    view.enable_system(Rc::new(RecordingSystem::default()));
                     view.run_script(steps, window, cx);
                     view
                 })
@@ -425,6 +428,8 @@ fn run_resident(screen: Option<&str>) {
                     eprintln!("ランチャーの検索の設定を使えないので、既定の雛形で検索する: {e}");
                 });
                 view.enable_web(web, Rc::new(OpenCommand));
+                // 画面のロック・スリープ・ゴミ箱を空にするなどの操作も、アプリと同じ一覧に出す
+                view.enable_system(Rc::new(MacSystem));
                 view
             }),
             settings: cx.new(|cx| SettingsView::new(shortcut_store.load(), cx)),

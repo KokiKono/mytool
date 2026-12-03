@@ -70,7 +70,7 @@ fn app_row(view: &Entity<LauncherView>, cx: &mut VisualTestContext, name: &str) 
         let s = v.state();
         s.hits()
             .iter()
-            .position(|h| s.app(h).name == name)
+            .position(|h| s.hit_name(h) == name)
             .unwrap_or_else(|| panic!("{name} が候補に無い"))
     })
 }
@@ -89,7 +89,7 @@ fn 読めるまでは同じ大きさの空きを出し_読めたら絵を出す(
     });
     let first = view.read_with(cx, |v, _| {
         let s = v.state();
-        s.app(&s.hits()[0]).path.clone()
+        s.app(&s.hits()[0]).unwrap().path.clone()
     });
     assert!(!icon_ready(&view, cx, &first), "まだ読んでいない");
     let slot = cx
