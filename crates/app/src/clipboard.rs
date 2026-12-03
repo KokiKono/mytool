@@ -1157,9 +1157,11 @@ impl ClipboardScreen {
                         d.text_color(rgb(0xa0a0a0))
                             .hover(|d| d.bg(rgb(0x2a2a2a)).text_color(rgb(0xe6e6e6)))
                     })
-                    .on_click(
-                        cx.listener(move |this, _: &ClickEvent, _, cx| this.set_kind(kind, cx)),
-                    )
+                    // 押すと検索欄からフォーカスが外れるので戻す。続けて打った文字と Tab が検索欄に効くように
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.set_kind(kind, cx);
+                        this.focus_search(window, cx);
+                    }))
                     .child(kind.label())
                     .into_any_element()
             }))

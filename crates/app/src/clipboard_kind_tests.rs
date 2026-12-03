@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use clipboard_history::image::sample::solid_image;
 use clipboard_history::{FakePasteboard, History, ImageFormat, Kind, MemoryPinStore, Pin};
-use gpui::{Entity, TestAppContext, VisualTestContext};
+use gpui::{Entity, Focusable, TestAppContext, VisualTestContext};
 
 use crate::clipboard::{self, ClipboardScreen};
 use crate::text_area;
@@ -171,6 +171,17 @@ fn clicking_a_kind_switches_to_it(cx: &mut TestAppContext) {
     cx.simulate_click(image.center(), gpui::Modifiers::none());
     assert_eq!(kind(&screen, cx), Kind::Image);
     assert_eq!(listed(&screen, cx).len(), 2);
+    // 押した後も検索欄にフォーカスが残り、Tab と打った文字が効く
+    cx.simulate_keystrokes("tab");
+    assert_eq!(kind(&screen, cx), Kind::Url);
+    let focused = cx.update(|window, cx| {
+        let search = screen.read(cx).search().clone();
+        search.focus_handle(cx).is_focused(window)
+    });
+    assert!(focused, "押した後も検索欄にフォーカスが残る");
+    type_search(&screen, cx, "docs");
+    assert_eq!(listed(&screen, cx), ["▶ https://example.com/docs"]);
+    type_search(&screen, cx, "");
 
     let all = cx.debug_bounds("kind-0").unwrap();
     cx.simulate_click(all.center(), gpui::Modifiers::none());
