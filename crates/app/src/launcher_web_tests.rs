@@ -233,6 +233,12 @@ fn the_demo_scenarios_end_in_the_states_they_are_shot_for(cx: &mut TestAppContex
             true,
         ),
         (
+            "web-localhost",
+            "localhost:3000",
+            WebRow::Open("http://localhost:3000".into()),
+            true,
+        ),
+        (
             "web-search-empty",
             "折り鶴の折り方",
             WebRow::Search("折り鶴の折り方".into()),

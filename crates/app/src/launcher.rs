@@ -312,7 +312,8 @@ impl LauncherView {
         let usage = usage::load_or_fresh(&*usage_store, |e| {
             eprintln!("ランチャーの記録を読めなかったので、空の記録から始める: {e}");
         });
-        let input = cx.new(|cx| TextArea::new("アプリの名前か計算式（例: 12*3）を入力", cx));
+        let input =
+            cx.new(|cx| TextArea::new("アプリ・ファイル・操作の名前、計算式、URL を入力", cx));
         let observe = cx.observe(&input, |this, input, cx| {
             // 貼り付けで改行が入っても、1 行の検索語として扱う
             let query = input.read(cx).text().replace('\n', " ");
@@ -1528,7 +1529,7 @@ impl Render for LauncherView {
                 let row = self.render_hit(i, window, cx);
                 let header = match i {
                     0 if frequent > 0 => Some(("section-frequent", "よく使う")),
-                    i if frequent > 0 && i == frequent => Some(("section-rest", "すべてのアプリ")),
+                    i if frequent > 0 && i == frequent => Some(("section-rest", "すべて")),
                     _ => None,
                 };
                 match header {

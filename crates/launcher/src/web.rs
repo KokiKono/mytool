@@ -1,7 +1,7 @@
 //! ランチャーに打った URL を開き、打った言葉をブラウザで検索するための部分。
 //!
 //! - [`row_for_query`] — 打った文字から、「開く: <URL>」の行か「ブラウザで検索: <言葉>」の行かを決める
-//! - [`url_from`] — 打った文字が URL か。スキームが無ければ `https://` を補う
+//! - [`url_from`] — 打った文字が URL か。スキームが無ければ `https://`（手元のサーバーは `http://`）を補う
 //! - [`search_url`] — 検索の URL を雛形（`{query}` を置き換える）から作る。言葉はパーセントエンコードする
 //! - [`WebSettings`] — 雛形を変えるための設定ファイル（`launcher/web.json`）
 //! - [`BrowserOpener`] — 既定のブラウザで URL を開く部分。OS に触るので trait の向こうに置く
@@ -68,6 +68,9 @@ pub fn row_for_query(query: &str, calc_like: bool) -> Option<WebRow> {
 /// - 「名前.トップレベルドメイン」で始まり（`example.com`、`docs.example.co.jp/path`）、空白を含まなければ、先頭に `https://` を補う。
 ///   トップレベルドメインは [`KNOWN_TLDS`] にあるものだけを見る。`notes.txt`・`main.rs`・`Safari.app` のような
 ///   ファイル名を打ってファイルやアプリを探しているときに、URL の行が一番上に出て選ばれてしまわないようにするため
+/// - `localhost` か IPv4 アドレス（`192.168.0.10`）で始まり、空白を含まなければ、先頭に `http://` を補う。
+///   開発中に手元や同じネットワークで動かすサーバーは https でないことが多く、`https://` を補うと開けないため。
+///   IPv4 アドレスは、0〜255 の数を「.」で 4 つつないだものだけにする。`1.5`・`3.14`（小数）や `1.2.3`（バージョン番号）は URL にしない
 pub fn url_from(text: &str) -> Option<String> {
     let text = text.trim();
     if text.is_empty() || text.chars().any(char::is_whitespace) {
@@ -87,6 +90,9 @@ pub fn url_from(text: &str) -> Option<String> {
         Some(_) => return None,
         None => host,
     };
+    if host.eq_ignore_ascii_case("localhost") || is_ipv4(host) {
+        return Some(format!("http://{text}"));
+    }
     let labels: Vec<&str> = host.split('.').collect();
     if labels.len() < 2 || !labels.iter().all(|l| is_label(l)) {
         return None;
@@ -95,6 +101,20 @@ pub fn url_from(text: &str) -> Option<String> {
     KNOWN_TLDS
         .contains(&tld.as_str())
         .then(|| format!("https://{text}"))
+}
+
+/// `192.168.0.10` のような IPv4 アドレスか。0〜255 の数を「.」で 4 つつなぐ。
+/// 0 で始まる 2 桁以上の数（`010`）は、8 進数と読むソフトがあって行き先が紛れるので外す
+fn is_ipv4(host: &str) -> bool {
+    let parts: Vec<&str> = host.split('.').collect();
+    parts.len() == 4
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && p.len() <= 3
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && (p.len() == 1 || !p.starts_with('0'))
+                && p.parse::<u16>().is_ok_and(|n| n <= 255)
+        })
 }
 
 /// ドメインの 1 区切り。英数字（日本語ドメインのため英字以外の文字も）と「-」でできていて、「-」で始まらず終わらない
@@ -259,6 +279,42 @@ mod tests {
     }
 
     #[test]
+    fn adds_http_to_local_servers() {
+        for (text, url) in [
+            ("localhost", "http://localhost"),
+            ("localhost:3000", "http://localhost:3000"),
+            (
+                "localhost:3000/path?q=1#top",
+                "http://localhost:3000/path?q=1#top",
+            ),
+            ("LocalHost:8080", "http://LocalHost:8080"),
+            ("localhost/admin", "http://localhost/admin"),
+            ("192.168.0.10", "http://192.168.0.10"),
+            ("127.0.0.1:8080/admin", "http://127.0.0.1:8080/admin"),
+            ("10.0.0.1", "http://10.0.0.1"),
+            ("0.0.0.0:5173", "http://0.0.0.0:5173"),
+            ("255.255.255.255", "http://255.255.255.255"),
+            ("  localhost:3000  ", "http://localhost:3000"),
+        ] {
+            assert_eq!(url_from(text).as_deref(), Some(url), "{text:?}");
+        }
+        // スキームから打てば、打ったとおりに開く（https の手元のサーバーも開ける）
+        assert_eq!(
+            url_from("https://localhost:8443").as_deref(),
+            Some("https://localhost:8443")
+        );
+        // 計算式として扱う文字の判定とは別に、開く行を出す
+        assert_eq!(
+            row_for_query("localhost:3000", false),
+            Some(WebRow::Open("http://localhost:3000".into()))
+        );
+        assert_eq!(
+            WebRow::Open("http://localhost:3000".into()).label(),
+            "開く: http://localhost:3000"
+        );
+    }
+
+    #[test]
     fn rejects_text_that_is_not_a_url() {
         for text in [
             // 空白を含む
@@ -268,7 +324,6 @@ mod tests {
             "https://",
             // ドメインが無い・1 区切りだけ
             "notes",
-            "localhost",
             ".com",
             "example.",
             "example..com",
@@ -287,7 +342,24 @@ mod tests {
             // 数（計算式や小数）
             "1.5",
             "3.14",
-            "10.0.0.1",
+            "1.5+2",
+            // バージョン番号や、IPv4 アドレスに足りない・余る・範囲を超える数
+            "1.2.3",
+            "1.2.3.4.5",
+            "256.0.0.1",
+            "192.168.0.",
+            "192.168..1",
+            "010.0.0.1",
+            "1.2.3.4a",
+            "1.2.3.-4",
+            // localhost の後ろが続く名前・ポートが数でないもの
+            "localhosts",
+            "localhost:abc",
+            "localhost.txt",
+            // IPv6 アドレスと、.local の名前は扱わない
+            "::1",
+            "[::1]:8080",
+            "printer.local",
             // メールアドレスや、ポートが数でないもの
             "someone@example.com",
             "example.com:abc",
