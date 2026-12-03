@@ -30,6 +30,8 @@ pub trait Host {
 /// `hootl.sh` が止まった（ログインしていない・道具が見つからない）ときの理由が消えないよう、`log` に書き足しておく。
 pub struct SystemHost {
     log: PathBuf,
+    /// 起動するシェルに足す環境変数。テストでホームとシェルの設定の置き場を一時フォルダへ移すために使う
+    env: Vec<(String, PathBuf)>,
 }
 
 /// 起動に使うシェル。macOS の既定のシェルで、利用者がほかのシェルを使っていても必ずある
@@ -38,7 +40,23 @@ const SHELL: &str = "/bin/zsh";
 impl SystemHost {
     /// `log` は回の記録ができる前の出力を書き足すファイル
     pub fn new(log: PathBuf) -> Self {
-        Self { log }
+        Self {
+            log,
+            env: Vec::new(),
+        }
+    }
+
+    /// テスト用。ログインシェルが読む利用者の設定（`~/.zshenv`・`~/.zprofile`・`~/.zlogin`）の代わりに、
+    /// `home` の下（空の一時フォルダ）を読ませる。起動のしかたそのものは本物と同じ
+    #[cfg(test)]
+    fn isolated(log: PathBuf, home: &Path) -> Self {
+        Self {
+            log,
+            env: vec![
+                ("HOME".into(), home.to_path_buf()),
+                ("ZDOTDIR".into(), home.to_path_buf()),
+            ],
+        }
     }
 
     /// mytool のデータの置き場（`data_dir`）の下の、起動の出力を書き足すファイルの場所
@@ -87,6 +105,7 @@ impl Host for SystemHost {
             .arg(&launch.conditions)
             .arg(&launch.base)
             .current_dir(&launch.repo)
+            .envs(self.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
@@ -181,7 +200,7 @@ mod tests {
         fs::write(
             &script,
             format!(
-                "#!/bin/sh\necho \"出力はログへ\"\nprintf '%s\\n' \"$PWD\" \"$@\" > '{}.tmp'\nmv '{0}.tmp' '{0}'\n",
+                "#!/bin/sh\necho \"出力はログへ\"\nprintf '%s\\n' \"$PWD\" \"$@\" \"$(ps -o pgid= -p $$ | tr -d ' ')\" > '{}.tmp'\nmv '{0}.tmp' '{0}'\n",
                 out.display()
             ),
         )
@@ -189,7 +208,7 @@ mod tests {
         fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let conditions = tmp.path().join("条件書 1.md");
         let log = tmp.path().join("logs/launch.log");
-        let host = SystemHost::new(log.clone());
+        let host = SystemHost::isolated(log.clone(), tmp.path());
 
         host.spawn(&Launch {
             repo: repo.clone(),
@@ -213,7 +232,19 @@ mod tests {
             fs::canonicalize(lines[0]).unwrap(),
             fs::canonicalize(&repo).unwrap()
         );
-        assert_eq!(&lines[1..], [conditions.to_str().unwrap(), "main"]);
+        assert_eq!(&lines[1..3], [conditions.to_str().unwrap(), "main"]);
+        // 自分のプロセスグループで走る。アプリ（ここではテストのプロセス）と同じグループだと、
+        // アプリを閉じたときやアプリへ届いたシグナルで一緒に止まりうる
+        let ours = Command::new("ps")
+            .args(["-o", "pgid=", "-p", &std::process::id().to_string()])
+            .output()
+            .unwrap();
+        let ours = String::from_utf8(ours.stdout).unwrap().trim().to_string();
+        assert!(!lines[3].is_empty());
+        assert_ne!(
+            lines[3], ours,
+            "スクリプトがアプリと同じプロセスグループで走った"
+        );
         let log = fs::read_to_string(&log).unwrap();
         assert!(log.starts_with("== "), "{log}");
         assert!(log.contains("出力はログへ"), "{log}");
@@ -224,7 +255,7 @@ mod tests {
         // スクリプトが無くても、シェルは起動できるので spawn は成功する。理由はログに残る
         let tmp = tempfile::tempdir().unwrap();
         let log = tmp.path().join("launch.log");
-        let host = SystemHost::new(log.clone());
+        let host = SystemHost::isolated(log.clone(), tmp.path());
         host.spawn(&Launch {
             repo: tmp.path().to_path_buf(),
             script: tmp.path().join("scripts/hootl.sh"),
@@ -246,7 +277,7 @@ mod tests {
     #[test]
     fn spawn_fails_when_the_repo_is_gone() {
         let tmp = tempfile::tempdir().unwrap();
-        let host = SystemHost::new(tmp.path().join("launch.log"));
+        let host = SystemHost::isolated(tmp.path().join("launch.log"), tmp.path());
         let repo = tmp.path().join("gone");
         assert!(
             host.spawn(&Launch {

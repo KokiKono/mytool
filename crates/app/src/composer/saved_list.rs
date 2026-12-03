@@ -725,14 +725,24 @@ impl Composer {
                     .items_center()
                     .gap_2()
                     .child(
-                        // 狭い窓では切らずに折り返し、右の操作と重ねない
+                        // 狭い窓では切らずに折り返し、右の操作と重ねない。「⌘⌫ で / ゴミ箱へ」のように
+                        // 1 つの操作の途中で行が分かれないよう、操作ごとに区切り、その間でだけ折り返す
                         div()
                             .debug_selector(|| "saved-hint".into())
                             .flex_1()
                             .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
                             .text_xs()
                             .text_color(rgb(0x8a8a8a))
-                            .child(hint),
+                            .children(hint.split(" / ").enumerate().map(|(ix, item)| {
+                                div().whitespace_nowrap().child(if ix == 0 {
+                                    item.to_string()
+                                } else {
+                                    format!(" / {item}")
+                                })
+                            })),
                     )
                     .when(can_open, |row| {
                         row.child(Self::button(
