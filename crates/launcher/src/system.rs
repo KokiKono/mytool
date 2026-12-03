@@ -299,6 +299,13 @@ mod tests {
             command_for(SystemAction::DisplaySleep),
             ("pmset", vec!["displaysleepnow"])
         );
+        // 画面のロックは OS の「画面をロック」のキー（⌃⌘Q）、ゴミ箱は Finder に空にさせる
+        let (program, args) = command_for(SystemAction::LockScreen);
+        assert_eq!(program, "osascript");
+        assert!(args[1].contains(r#"keystroke "q" using {control down, command down}"#));
+        let (program, args) = command_for(SystemAction::EmptyTrash);
+        assert_eq!(program, "osascript");
+        assert!(args[1].contains(r#"tell application "Finder" to empty trash"#));
         // ログアウト・再起動・システム終了は「確かめずに行う」ほうの Apple Event
         for (action, event) in [
             (SystemAction::LogOut, "aevtrlgo"),
