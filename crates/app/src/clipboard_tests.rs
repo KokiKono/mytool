@@ -111,6 +111,7 @@ fn rows_show_a_one_line_preview_and_a_relative_time(cx: &mut TestAppContext) {
                 selected: true,
                 pinned: false,
                 image: None,
+                formatted: false,
             },
             Row {
                 preview: "一行目⏎二行目".into(),
@@ -118,6 +119,7 @@ fn rows_show_a_one_line_preview_and_a_relative_time(cx: &mut TestAppContext) {
                 selected: false,
                 pinned: false,
                 image: None,
+                formatted: false,
             },
         ]
     );

@@ -368,6 +368,7 @@ fn the_key_help_includes_delete_and_fits_a_640_wide_window_without_overlap(
     cx: &mut TestAppContext,
 ) {
     assert!(KEY_HELP.contains(&"⌘⌫ で消す"));
+    assert!(KEY_HELP.contains(&"⇧Enter で整えて戻す"));
     let clock = TestClock::at(100);
     let h = history(&[(0, "a")]);
     let (_screen, cx) = open(cx, h, Rc::new(MemoryPinStore::default()), &clock);
@@ -375,12 +376,13 @@ fn the_key_help_includes_delete_and_fits_a_640_wide_window_without_overlap(
     assert_eq!(window.width, gpui::px(640.));
 
     // debug_bounds は 'static の名前しか受けないので、キーの説明の数だけ並べておく
-    const SELECTORS: [&str; 5] = [
+    const SELECTORS: [&str; 6] = [
         "key-help-0",
         "key-help-1",
         "key-help-2",
         "key-help-3",
         "key-help-4",
+        "key-help-5",
     ];
     assert_eq!(SELECTORS.len(), KEY_HELP.len());
     let bounds: Vec<_> = SELECTORS

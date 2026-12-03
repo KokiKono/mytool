@@ -4,6 +4,7 @@
 use objc2_app_kit::{NSPasteboard, NSPasteboardType, NSPasteboardTypeString};
 use objc2_foundation::{NSData, NSString};
 
+use crate::formatting::FormatKind;
 use crate::image::ImageFormat;
 use crate::pasteboard::{ChangeCount, Pasteboard};
 
@@ -47,6 +48,27 @@ impl Pasteboard for SystemPasteboard {
         // SAFETY: AppKit が定める定数を読むだけ
         let ty = unsafe { NSPasteboardTypeString };
         board.setString_forType(&NSString::from_str(text), ty);
+    }
+
+    fn formatting(&self, kind: FormatKind) -> Option<Vec<u8>> {
+        let data = self
+            .board()
+            .dataForType(&NSString::from_str(kind.pasteboard_type()))?;
+        Some(data.to_vec())
+    }
+
+    fn write_formatted_text(&self, text: &str, formatting: &[(FormatKind, Vec<u8>)]) {
+        let board = self.board();
+        board.clearContents();
+        // SAFETY: AppKit が定める定数を読むだけ
+        let ty = unsafe { NSPasteboardTypeString };
+        board.setString_forType(&NSString::from_str(text), ty);
+        for (kind, bytes) in formatting {
+            board.setData_forType(
+                Some(&NSData::with_bytes(bytes)),
+                &NSString::from_str(kind.pasteboard_type()),
+            );
+        }
     }
 
     fn image(&self) -> Option<(ImageFormat, Vec<u8>)> {

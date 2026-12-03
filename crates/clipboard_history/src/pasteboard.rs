@@ -4,6 +4,7 @@
 
 use std::cell::{Cell, RefCell};
 
+use crate::formatting::FormatKind;
 use crate::image::ImageFormat;
 
 /// クリップボードの変更回数（`NSPasteboard.changeCount`）。中身が書き換わるたびに OS が 1 つ以上進める。
@@ -41,8 +42,12 @@ pub trait Pasteboard {
     fn types(&self) -> Vec<String>;
     /// 今の中身が文字列ならそれを返す。画像などは `None`
     fn text(&self) -> Option<String>;
-    /// 中身を `text` に置き換える。変更回数は進む
+    /// 中身を `text` に置き換える（書式は付けない）。変更回数は進む
     fn write_text(&self, text: &str);
+    /// 今の中身に載っている `kind` の書式のバイト列。載っていなければ `None`
+    fn formatting(&self, kind: FormatKind) -> Option<Vec<u8>>;
+    /// 中身を `text` と書式 `formatting` に置き換える（1 回のコピーとして、変更回数は進む）
+    fn write_formatted_text(&self, text: &str, formatting: &[(FormatKind, Vec<u8>)]);
     /// 今の中身に載っている画像のバイト列。PNG があれば PNG、無ければ TIFF。どちらも無ければ `None`
     fn image(&self) -> Option<(ImageFormat, Vec<u8>)>;
     /// 中身を画像に置き換える。`representations` の形式をすべて載せる（1 回のコピーとして、変更回数は進む）
@@ -57,6 +62,8 @@ pub struct FakePasteboard {
     text: RefCell<Option<String>>,
     /// 載っている画像（載せた順）
     images: RefCell<Vec<(ImageFormat, Vec<u8>)>>,
+    /// 文字列と一緒に載っている書式（載せた順）
+    formats: RefCell<Vec<(FormatKind, Vec<u8>)>>,
 }
 
 impl FakePasteboard {
@@ -84,6 +91,16 @@ impl FakePasteboard {
         let mut types = vec![TEXT_TYPE.to_string()];
         types.extend(extra_types.iter().map(|t| t.to_string()));
         self.replace(types, Some(text.to_string()), Vec::new());
+    }
+
+    /// 書式付きの文字列をコピーしたことにする（Web や文書からコピーしたとき）
+    pub fn copy_formatted(&self, text: &str, formats: &[(FormatKind, Vec<u8>)]) {
+        self.write_formatted_text(text, formats);
+    }
+
+    /// 今載っている書式（テストで中身を確かめる用）
+    pub fn formats(&self) -> Vec<(FormatKind, Vec<u8>)> {
+        self.formats.borrow().clone()
     }
 
     /// 文字列でも画像でもないもの（ファイルなど）をコピーしたことにする
@@ -118,6 +135,7 @@ impl FakePasteboard {
         *self.types.borrow_mut() = types;
         *self.text.borrow_mut() = text;
         *self.images.borrow_mut() = images;
+        self.formats.borrow_mut().clear();
         self.change_count.set(self.change_count.get() + 1);
     }
 }
@@ -137,6 +155,25 @@ impl Pasteboard for FakePasteboard {
 
     fn write_text(&self, text: &str) {
         self.copy(text);
+    }
+
+    fn formatting(&self, kind: FormatKind) -> Option<Vec<u8>> {
+        self.formats
+            .borrow()
+            .iter()
+            .find(|(k, _)| *k == kind)
+            .map(|(_, b)| b.clone())
+    }
+
+    fn write_formatted_text(&self, text: &str, formatting: &[(FormatKind, Vec<u8>)]) {
+        let mut types = vec![TEXT_TYPE.to_string()];
+        types.extend(
+            formatting
+                .iter()
+                .map(|(k, _)| k.pasteboard_type().to_string()),
+        );
+        self.replace(types, Some(text.to_string()), Vec::new());
+        *self.formats.borrow_mut() = formatting.to_vec();
     }
 
     fn image(&self) -> Option<(ImageFormat, Vec<u8>)> {
@@ -208,5 +245,22 @@ mod tests {
         // 文字列をコピーすると画像は消える
         board.copy("a");
         assert_eq!(board.image(), None);
+    }
+
+    #[test]
+    fn the_fake_keeps_formatting_until_the_next_copy() {
+        let board = FakePasteboard::new(None);
+        board.copy_formatted("a", &[(FormatKind::Html, b"<b>a</b>".to_vec())]);
+        assert_eq!(board.types(), [TEXT_TYPE, "public.html"]);
+        assert_eq!(
+            board.formatting(FormatKind::Html),
+            Some(b"<b>a</b>".to_vec())
+        );
+        assert_eq!(board.formatting(FormatKind::Rtf), None);
+        assert_eq!(board.change_count(), 1);
+        // 書式なしで書くと書式は消える
+        board.write_text("b");
+        assert_eq!(board.formatting(FormatKind::Html), None);
+        assert_eq!(board.types(), [TEXT_TYPE]);
     }
 }
