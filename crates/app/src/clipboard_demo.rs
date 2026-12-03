@@ -233,6 +233,18 @@ pub const FAKE_WRAP_MEMO: &str = "リリース前の確認メモ（作り物）
 - 見本さんが、確認の手順を次回までに書き足す（担当: 見本さん）。
 - 例示さんが、次の会議室を取る。";
 
+/// 禁則の台本で履歴に足す、作り物のメモ。デモの窓のプレビュー（1 行に全角 19 字）で折り返すと、
+/// 開く括弧「「」「（」が行の終わりに、小書きの仮名「ェ」「ッ」・長音「ー」・繰り返し記号「々」が行の頭に来る行を並べ、
+/// それらを避けて自然な位置で折り返すこと（行末禁則・行頭禁則）を見せる
+pub const FAKE_KINSOKU_MEMO: &str = "折り返しの確認メモ（作り物）
+
+次の打ち合わせでは、まず最初に資料の「確認の手順」を読み合わせる。
+細かい部分は、来週の打ち合わせまでにチェックして直す。
+準備ができたら、画面の右上にある青いロックを外す。
+読みにくい箇所は、次の回でまとめてコピーし、レビューに回す。
+作業の順番は、担当の人がそれぞれ日々（毎朝）確かめる。
+見直しの会には、毎週の決まった曜日に人々が集まる。";
+
 /// プレビューの台本で [`FAKE_MEMO`] をコピーしたことにする時刻（何秒前か）。一覧では「cargo test」の次に並ぶ
 const FAKE_MEMO_AGO: u64 = 60;
 
@@ -490,6 +502,18 @@ pub fn scenario(name: &str, now: SystemTime) -> Option<Demo> {
                 pins: fake_pins(now)[..1].to_vec(),
                 clipboard,
                 steps,
+            });
+        }
+        // 禁則を見せるメモを選び、開く括弧を行の終わりに、「ッ」「ー」などを行の頭に置かずに折り返したところ。
+        // 一覧はピン留め 1 行・「cargo test」・メモの順
+        "preview-kinsoku" => {
+            let (mut history, clipboard) = fake_history_with_images(now);
+            history.insert_by_time(FAKE_KINSOKU_MEMO, now - Duration::from_secs(FAKE_MEMO_AGO));
+            return Some(Demo {
+                history,
+                pins: fake_pins(now)[..1].to_vec(),
+                clipboard,
+                steps: vec![Step::Down, Step::Down],
             });
         }
         // 画像の行（1280×720）を選び、プレビューに大きく出したところ

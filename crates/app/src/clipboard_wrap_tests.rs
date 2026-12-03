@@ -3,10 +3,11 @@
 //! 中身はどれも作り物で、本物のクリップボードには触らない。
 
 use clipboard_history::image::sample;
-use clipboard_history::{ClipImage, History, ImageFormat, wrap::is_closing};
+use clipboard_history::wrap::{is_closing, is_no_start, is_opening};
+use clipboard_history::{ClipImage, History, ImageFormat};
 use gpui::{Modifiers, ScrollDelta, ScrollWheelEvent, TestAppContext, point, px};
 
-use crate::clipboard_demo::FAKE_WRAP_MEMO;
+use crate::clipboard_demo::{FAKE_KINSOKU_MEMO, FAKE_WRAP_MEMO};
 use crate::clipboard_preview_tests::{open, t};
 
 /// 文字列 1 つだけの履歴
@@ -130,6 +131,68 @@ fn closing_marks_never_start_a_wrapped_line(cx: &mut TestAppContext) {
         if !starts[i] {
             let head = line.chars().next().unwrap();
             assert!(!is_closing(head), "{i} 行目が「{head}」で始まる: {lines:?}");
+        }
+    }
+}
+
+#[gpui::test]
+fn opening_marks_never_end_and_small_kana_never_start_a_wrapped_line(cx: &mut TestAppContext) {
+    // 1 行に入る全角の字の数を、「あ」だけの長い行で測る
+    let per_line = {
+        let (screen, cx) = open(cx, one(&"あ".repeat(200)));
+        let lines = screen.read_with(cx, |s, _| s.preview_lines());
+        lines[0].1.chars().count()
+    };
+    assert!(per_line > 5, "{per_line}");
+    let wrapped = |cx: &mut TestAppContext, text: &str| {
+        let (screen, cx) = open(cx, one(text));
+        screen.read_with(cx, |s, _| s.preview_lines())
+    };
+
+    // 1 行分から 1 字引いた「あ」の後ろに「「」。そのまま折り返すと「「」が 1 行目の終わりに残るので、「「」から送る
+    let text = format!("{}「いい」", "あ".repeat(per_line - 1));
+    assert_eq!(
+        wrapped(cx, &text),
+        [
+            (0., "あ".repeat(per_line - 1)),
+            (0., "「いい」".to_string())
+        ]
+    );
+
+    // ちょうど 1 行分の後ろに「ッ」。そのまま折り返すと「ッ」が 2 行目の頭に来るので、最後の「キ」ごと送る
+    let text = format!("{}キッチン", "あ".repeat(per_line - 1));
+    assert_eq!(
+        wrapped(cx, &text),
+        [
+            (0., "あ".repeat(per_line - 1)),
+            (0., "キッチン".to_string())
+        ]
+    );
+
+    // 長音も同じ
+    let text = format!("{}コーヒー", "あ".repeat(per_line - 1));
+    assert_eq!(
+        wrapped(cx, &text),
+        [
+            (0., "あ".repeat(per_line - 1)),
+            (0., "コーヒー".to_string())
+        ]
+    );
+
+    // 禁則のデモのメモ全体でも、行の終わりに開く括弧、行の頭に小書きの仮名・長音・繰り返し記号・閉じる記号は無い
+    let lines = wrapped(cx, FAKE_KINSOKU_MEMO);
+    let starts = starts_of(&lines, FAKE_KINSOKU_MEMO);
+    for (i, (_, line)) in lines.iter().enumerate() {
+        if !starts[i] {
+            let head = line.chars().next().unwrap();
+            assert!(
+                !is_closing(head) && !is_no_start(head),
+                "{i} 行目が「{head}」で始まる: {lines:?}"
+            );
+        }
+        if starts.get(i + 1) == Some(&false) {
+            let tail = line.chars().last().unwrap();
+            assert!(!is_opening(tail), "{i} 行目が「{tail}」で終わる: {lines:?}");
         }
     }
 }
