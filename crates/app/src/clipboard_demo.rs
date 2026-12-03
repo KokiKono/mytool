@@ -33,6 +33,10 @@ pub enum Step {
     ClearSearch,
     /// 右のプレビューを、この高さ（ピクセル）だけ下へスクロールする
     ScrollPreview(u32),
+    /// Tab。絞り込む種類を次へ（すべて → 文字 → 画像 → URL）
+    NextKind,
+    /// ⇧Tab。絞り込む種類を前へ
+    PreviousKind,
     /// ほかのアプリが文字列をコピーしたことにする。`types` は文字列のほかに載せる型（「履歴に残さないで」の印など）
     Copy {
         text: String,
@@ -345,6 +349,26 @@ pub const FAKE_CONCEALED: &[(&str, &str)] = &[
     ),
 ];
 
+/// 種類で絞り込む台本（`kind-*`）で履歴に足す、作り物の URL。左はコピーしてから経った秒数。
+/// 文の中に URL を含むだけの行は「文字」に入ることを見せるため、2 件目は文にしてある
+const FAKE_URLS: &[(u64, &str)] = &[
+    (7 * 60, "https://example.org/blog/2026/12/release-notes"),
+    (
+        30 * 60,
+        "議事録はこちらです https://example.com/notes/weekly",
+    ),
+    (6 * 3_600, "http://localhost:8080/admin/settings"),
+];
+
+/// 種類で絞り込む台本で使う履歴。文字列と画像を混ぜた履歴に、[`FAKE_URLS`] を足す
+pub fn fake_history_with_urls(now: SystemTime) -> (History, Rc<FakePasteboard>) {
+    let (mut history, clipboard) = fake_history_with_images(now);
+    for (ago, text) in FAKE_URLS {
+        history.insert_by_time(text, now - Duration::from_secs(*ago));
+    }
+    (history, clipboard)
+}
+
 /// `delete` の台本で、間違ってコピーしたことにして消す作り物の文字列
 pub const FAKE_MISTAKE: &str = "作り物のパスワード（間違ってコピーした例）";
 
@@ -643,6 +667,33 @@ pub fn scenario(name: &str, now: SystemTime) -> Option<Demo> {
                 ],
             });
         }
+        // 種類で絞り込んだところ。`kind-image` は Tab を 2 回押して「画像」、`kind-url` は ⇧Tab で「URL」、
+        // `kind-none` は「画像」を選んで「メモ」と打ち、画像の行が 0 件になったところ。
+        // `kind-switch` は動画用で、Tab で 1 つずつ回して「すべて」に戻り、⇧Tab で「URL」へ戻る
+        "kind-image" | "kind-url" | "kind-none" | "kind-switch" => {
+            let (history, clipboard) = fake_history_with_urls(now);
+            let steps = match name {
+                "kind-image" => vec![Step::NextKind, Step::NextKind],
+                "kind-url" => vec![Step::PreviousKind],
+                "kind-none" => vec![Step::NextKind, Step::NextKind, Step::Type("メモ".into())],
+                _ => {
+                    // record.sh は起動から 2 秒待って録り始めるので、最初の状態が映るよう間を置く
+                    let mut steps = vec![Step::Wait(ms(2_500))];
+                    for _ in 0..4 {
+                        steps.extend([Step::NextKind, Step::Wait(ms(1_500))]);
+                    }
+                    steps.extend([Step::PreviousKind, Step::Wait(ms(1_000))]);
+                    steps.extend([Step::Down, Step::Wait(ms(1_200))]);
+                    steps
+                }
+            };
+            return Some(Demo {
+                history,
+                pins: fake_pins(now),
+                clipboard,
+                steps,
+            });
+        }
         "concealed" => {
             // 印の無いコピーで印付きのコピーを挟む。画面は 0.5 秒ごとに見に行くので、1 件ずつ見えるよう間を空ける
             let gap = ms(700);
@@ -717,6 +768,8 @@ impl ClipboardScreen {
                 .search()
                 .update(cx, |search, cx| search.set_text(String::new(), cx)),
             Step::ScrollPreview(dy) => self.scroll_preview_by(dy as f32, cx),
+            Step::NextKind => self.next_kind(cx),
+            Step::PreviousKind => self.previous_kind(cx),
         }
     }
 }

@@ -6,6 +6,8 @@
 //! つまみの位置は `clipboard_history::scrollbar` にあり、ここは字の幅を実際のフォントで測って渡し、決まった行を並べるだけ。
 //! ⇧Enter の「整えて戻す」の整え方（`clipboard_history::tidy`）と、書式を覚えるかどうか（`clipboard_history::formatting`）も
 //! `clipboard_history` にあり、ここはキーを受けて戻し方を選び、知らせと「書式あり」の印を出すだけ。
+//! 種類（すべて・文字・画像・URL）の判定と絞り込みも `clipboard_history::kind` にあり、ここは切り替えを出して
+//! Tab・⇧Tab・クリックで選んだ種類を覚えるだけ。
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -14,7 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use clipboard_history::{
-    Clip, ClipImage, Content, History, Item, Listing, Measure, MemoryPinStore, NEWLINE_MARK,
+    Clip, ClipImage, Content, History, Item, Kind, Listing, Measure, MemoryPinStore, NEWLINE_MARK,
     Observed, PREVIEW_CHARS, Pasteboard, PinStore, RestoreAs, Shelf, Thumb, TimeZone, UNDO_WINDOW,
     VisualLine, char_count_label, copied_at_label, cut_notice, detail_text, match_ranges,
     relative_time, scrollbar, visible_lines, wrap_text,
@@ -31,13 +33,22 @@ use crate::text_area::{self, TextArea};
 
 actions!(
     clipboard_history,
-    [Dismiss, TogglePin, DeleteRow, UndoDelete, RestoreTidied]
+    [
+        Dismiss,
+        TogglePin,
+        DeleteRow,
+        UndoDelete,
+        RestoreTidied,
+        NextKind,
+        PreviousKind
+    ]
 );
 
 const CONTEXT: &str = "ClipboardHistory";
 
 /// Esc で画面を隠し、⌘P で選んでいる行をピン留めする（もう一度で外す）。⌘⌫ で選んでいる行を消し、
-/// 消した直後なら ⌘Z で戻す。⇧Enter で選んでいる行を整えて（書式なしで）戻す。入力欄（TextArea）のキーは
+/// 消した直後なら ⌘Z で戻す。⇧Enter で選んでいる行を整えて（書式なしで）戻す。Tab・⇧Tab で絞り込む種類を
+/// 次・前へ切り替える。入力欄（TextArea）のキーは
 /// `text_area::bind_keys` で別に割り当てる。ここで割り当て直すと、後から足したほうが勝つ gpui の決まりで、
 /// ランチャーが上書きした ↑↓ を戻してしまうため
 pub fn bind_keys(cx: &mut App) {
@@ -47,6 +58,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-backspace", DeleteRow, Some(CONTEXT)),
         KeyBinding::new("cmd-z", UndoDelete, Some(CONTEXT)),
         KeyBinding::new("shift-enter", RestoreTidied, Some(CONTEXT)),
+        KeyBinding::new("tab", NextKind, Some(CONTEXT)),
+        KeyBinding::new("shift-tab", PreviousKind, Some(CONTEXT)),
     ]);
 }
 
@@ -122,6 +135,7 @@ pub const KEY_HELP: &[&str] = &[
     "⇧Enter で整えて戻す",
     "⌘P でピン留め・外す",
     "⌘⌫ で消す",
+    "Tab・⇧Tab で種類を切り替える",
     "Esc で閉じる",
 ];
 
@@ -214,7 +228,9 @@ pub struct ClipboardScreen {
     now: Clock,
     search: Entity<TextArea>,
     query: String,
-    /// 検索に合うピン留めと履歴
+    /// 絞り込む種類。開き直すと「すべて」に戻す
+    kind: Kind,
+    /// 検索と種類の両方に合うピン留めと履歴
     matches: Listing,
     /// 上から何行目を選んでいるか（見出しは数えない）
     selected: usize,
@@ -296,6 +312,7 @@ impl ClipboardScreen {
             now,
             search,
             query: String::new(),
+            kind: Kind::All,
             matches,
             selected: 0,
             restored: None,
@@ -431,7 +448,7 @@ impl ClipboardScreen {
         window.focus(&self.search.focus_handle(cx));
     }
 
-    /// 隠していた画面を出し直すときに、前の検索語と知らせを消し、一番新しい履歴を選ぶ。
+    /// 隠していた画面を出し直すときに、前の検索語と知らせを消し、種類を「すべて」に戻して、一番新しい履歴を選ぶ。
     /// 履歴そのものは隠している間もコピーを覚え続けているので、そのまま残す
     pub fn reset(&mut self, cx: &mut Context<Self>) {
         self.restored = None;
@@ -442,6 +459,7 @@ impl ClipboardScreen {
         self.search
             .update(cx, |search, cx| search.set_text(String::new(), cx));
         self.query.clear();
+        self.kind = Kind::All;
         self.refresh_matches();
         self.select(0);
         cx.notify();
@@ -484,7 +502,31 @@ impl ClipboardScreen {
     }
 
     fn refresh_matches(&mut self) {
-        self.matches = self.shelf.search(&self.query);
+        self.matches = self.shelf.search_in(self.kind, &self.query);
+    }
+
+    /// 今絞り込んでいる種類
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    /// 絞り込む種類を `kind` にし、絞り込んだ後の一番上の行を選ぶ
+    pub fn set_kind(&mut self, kind: Kind, cx: &mut Context<Self>) {
+        self.hint = None;
+        self.kind = kind;
+        self.refresh_matches();
+        self.select(0);
+        cx.notify();
+    }
+
+    /// 次の種類へ（Tab）
+    pub fn next_kind(&mut self, cx: &mut Context<Self>) {
+        self.set_kind(self.kind.next(), cx);
+    }
+
+    /// 前の種類へ（⇧Tab）
+    pub fn previous_kind(&mut self, cx: &mut Context<Self>) {
+        self.set_kind(self.kind.previous(), cx);
     }
 
     /// 上から `row` 行目を選び、見えるところまで送る。
@@ -829,6 +871,19 @@ impl ClipboardScreen {
         self.restore_selected_tidied(cx);
     }
 
+    fn on_next_kind(&mut self, _: &NextKind, _: &mut Window, cx: &mut Context<Self>) {
+        // IME の変換中の Tab は変換候補を選ぶのに使うので、種類は変えない
+        if !self.search.read(cx).is_composing() {
+            self.next_kind(cx);
+        }
+    }
+
+    fn on_previous_kind(&mut self, _: &PreviousKind, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.search.read(cx).is_composing() {
+            self.previous_kind(cx);
+        }
+    }
+
     fn on_dismiss(&mut self, _: &Dismiss, _: &mut Window, cx: &mut Context<Self>) {
         // IME の変換中の Esc は変換の取り消しなので、隠さない
         if self.search.read(cx).is_composing() {
@@ -1072,6 +1127,46 @@ impl ClipboardScreen {
             .into_any_element()
     }
 
+    /// 検索欄の右の「すべて / 文字 / 画像 / URL」の切り替え。選んでいるものは選んでいる行と同じ青で塗る
+    fn render_kinds(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("kinds")
+            .debug_selector(|| "kinds".into())
+            .flex_none()
+            .flex()
+            .flex_row()
+            .p_0p5()
+            .gap_0p5()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(0x4a4a4a))
+            .bg(rgb(0x161616))
+            .children(Kind::ORDER.iter().enumerate().map(|(i, &kind)| {
+                let selected = kind == self.kind;
+                div()
+                    .id(("kind", i))
+                    .debug_selector(move || format!("kind-{i}"))
+                    .px_2p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .text_sm()
+                    .cursor_pointer()
+                    .when(selected, |d| d.bg(rgb(0x2f4a7a)).text_color(rgb(0xffffff)))
+                    .when(!selected, |d| {
+                        d.text_color(rgb(0xa0a0a0))
+                            .hover(|d| d.bg(rgb(0x2a2a2a)).text_color(rgb(0xe6e6e6)))
+                    })
+                    // 押すと検索欄からフォーカスが外れるので戻す。続けて打った文字と Tab が検索欄に効くように
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.set_kind(kind, cx);
+                        this.focus_search(window, cx);
+                    }))
+                    .child(kind.label())
+                    .into_any_element()
+            }))
+            .into_any_element()
+    }
+
     /// 「ピン留め」「履歴」の見出し。
     fn render_heading(id: &'static str, title: &'static str) -> AnyElement {
         div()
@@ -1098,21 +1193,41 @@ impl ClipboardScreen {
             .into_any_element()
     }
 
-    fn render_empty(&self) -> AnyElement {
+    /// 一覧に出す行が 1 つも無いときの、目印（debug_selector）・見出し・説明
+    pub fn empty_message(&self) -> (&'static str, SharedString, &'static str) {
         let empty = self.shelf.history().is_empty() && self.shelf.pins().is_empty();
-        let (selector, title, body): (&'static str, SharedString, &str) = if empty {
+        if empty {
             (
                 "empty-history",
                 "まだ履歴がありません".into(),
                 "ほかのアプリで文字列や画像をコピーすると、ここに新しい順に並びます。\n↑↓ で選んで Enter を押すと、それをもう一度クリップボードに入れます。⇧Enter なら前後の空白と書式を除いて入れます。⌘P で文字列を上に固定（ピン留め）できます。",
             )
+        } else if self.kind != Kind::All {
+            let label = self.kind.label();
+            let query = self.query.trim();
+            let title = if query.is_empty() {
+                format!("この種類（{label}）の行はありません")
+            } else {
+                format!("この種類（{label}）で「{query}」を含む行はありません")
+            };
+            let body = match self.kind {
+                Kind::Image if !query.is_empty() => {
+                    "画像の行は、検索欄に「画像」と打ったときだけ当たります。検索欄の文字を消すと、すべての画像の行に戻ります。"
+                }
+                _ => "Tab・⇧Tab で種類を切り替えるか、上の「すべて」を押すと、ほかの行も出ます。",
+            };
+            ("no-kind-match", title.into(), body)
         } else {
             (
                 "no-match",
                 format!("「{}」を含むピン留めと履歴はありません", self.query.trim()).into(),
                 "画像は「画像」で探せます。検索欄の文字を消すと、すべてのピン留めと履歴に戻ります。",
             )
-        };
+        }
+    }
+
+    fn render_empty(&self) -> AnyElement {
+        let (selector, title, body) = self.empty_message();
         div()
             .id("empty")
             .debug_selector(|| selector.into())
@@ -1443,7 +1558,7 @@ impl Render for ClipboardScreen {
         let detail = self.render_detail(window);
         let pinned = self.shelf.pins().len();
         let total = pinned + self.shelf.history().len();
-        let count = if self.query.trim().is_empty() {
+        let count = if self.query.trim().is_empty() && self.kind == Kind::All {
             format!(
                 "ピン留め {pinned} 件・履歴 {} 件",
                 self.shelf.history().len()
@@ -1471,6 +1586,8 @@ impl Render for ClipboardScreen {
             .on_action(cx.listener(Self::on_toggle_pin))
             .on_action(cx.listener(Self::on_delete_row))
             .on_action(cx.listener(Self::on_undo_delete))
+            .on_action(cx.listener(Self::on_next_kind))
+            .on_action(cx.listener(Self::on_previous_kind))
             .child(
                 div()
                     .flex()
@@ -1484,16 +1601,27 @@ impl Render for ClipboardScreen {
                     .child(div().id("count").text_color(rgb(0x8a8a8a)).child(count)),
             )
             .child(
-                div().px_4().pt_3().pb_2().child(
-                    div()
-                        .h(px(19. + 16.))
-                        .p_2()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(rgb(0x4a4a4a))
-                        .bg(rgb(0x161616))
-                        .child(self.search.clone()),
-                ),
+                div()
+                    .px_4()
+                    .pt_3()
+                    .pb_2()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(19. + 16.))
+                            .p_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(0x4a4a4a))
+                            .bg(rgb(0x161616))
+                            .child(self.search.clone()),
+                    )
+                    .child(self.render_kinds(cx)),
             )
             .child(
                 div()

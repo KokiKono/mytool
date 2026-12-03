@@ -12,6 +12,7 @@
 //!   （[`RestoreAs::AsCopied`]）と書式も付けて戻し、整えて戻す（[`RestoreAs::Tidied`]）と [`tidy`] で整えた文字列だけを戻す
 //!
 //! ピン留めと履歴を合わせた一覧の規則は [`shelf`] にある。画像 1 枚の扱いは [`image`] にある。
+//! 一覧を種類（すべて・文字・画像・URL）で絞り込む規則は [`kind`] にある。
 //! 選んでいる行の中身を全部見せるプレビューの規則（時刻・文字数の書き方、一致した部分の位置）は [`detail`] にある。
 //! プレビューの本文の折り返し（ぶら下げ字下げ・行頭禁則）は [`wrap`]、右端のスクロールバーのつまみは [`scrollbar`] にある。
 
@@ -20,6 +21,7 @@ use std::time::{Duration, SystemTime};
 pub mod detail;
 pub mod formatting;
 pub mod image;
+pub mod kind;
 #[cfg(target_os = "macos")]
 mod macos;
 mod pasteboard;
@@ -38,6 +40,7 @@ pub use detail::{
 };
 pub use formatting::{FORMATTING_BYTES_LIMIT, FormatKind, Formatting, HTML_TYPE, RTF_TYPE};
 pub use image::{ClipImage, IMAGE_WORD, ImageFormat, PNG_TYPE, TIFF_TYPE};
+pub use kind::{Kind, is_url};
 #[cfg(target_os = "macos")]
 pub use macos::{SystemPasteboard, SystemTimeZone};
 pub use pasteboard::{
@@ -475,11 +478,16 @@ impl History {
     /// 画像は `query` が「画像」（の頭の部分）のときだけ（[`image::image_matches`]）。
     /// 前後の空白は無視し、空なら全件を返す。
     pub fn search(&self, query: &str) -> Vec<usize> {
+        self.search_in(Kind::All, query)
+    }
+
+    /// [`History::search`] の結果を、さらに種類 `kind` の行だけに絞る（[`Kind::includes`]）
+    pub fn search_in(&self, kind: Kind, query: &str) -> Vec<usize> {
         let query = query.trim().to_lowercase();
         self.entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| e.content.matches(&query))
+            .filter(|(_, e)| kind.includes(&e.content) && e.content.matches(&query))
             .map(|(i, _)| i)
             .collect()
     }

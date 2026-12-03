@@ -19,6 +19,8 @@ mod clipboard_delete_tests;
 #[cfg(test)]
 mod clipboard_image_tests;
 #[cfg(test)]
+mod clipboard_kind_tests;
+#[cfg(test)]
 mod clipboard_preview_tests;
 #[cfg(test)]
 mod clipboard_tests;
