@@ -18,7 +18,7 @@ use crate::text_area;
 const BASE: u64 = 1_796_242_620;
 
 /// 日本時間の 2026-12-03 5:17 から `secs` 秒あと
-fn t(secs: u64) -> SystemTime {
+pub(crate) fn t(secs: u64) -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_secs(BASE + secs)
 }
 
@@ -55,7 +55,7 @@ fn open_at(
     (screen, cx)
 }
 
-fn open(
+pub(crate) fn open(
     cx: &mut TestAppContext,
     history: History,
 ) -> (Entity<ClipboardScreen>, &mut VisualTestContext) {
