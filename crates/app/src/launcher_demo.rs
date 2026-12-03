@@ -522,6 +522,11 @@ pub fn scenario(name: &str) -> Option<Vec<Step>> {
             Step::Type("example.com/docs/getting-started"),
             Step::Wait(Duration::from_millis(1500)),
         ],
+        // 手元のサーバーの URL を打った状態。一番上に「開く: http://localhost:3000」の行が出て選ばれる（https ではなく http を補う）
+        "web-localhost" => vec![
+            Step::Type("localhost:3000"),
+            Step::Wait(Duration::from_millis(1500)),
+        ],
         // アプリ・ファイル・計算のどれにも一致しない言葉。「ブラウザで検索」の行だけが出て選ばれ、下に一致しない旨が出る
         "web-search-empty" => vec![
             Step::Type("折り鶴の折り方"),
