@@ -78,7 +78,7 @@ fn shows(cx: &mut VisualTestContext, selector: &'static str) -> bool {
 fn shown(view: &Entity<LauncherView>, cx: &mut VisualTestContext) -> Vec<String> {
     view.read_with(cx, |v, _| {
         let s = v.state();
-        s.hits().iter().map(|h| s.app(h).name.clone()).collect()
+        s.hits().iter().map(|h| s.hit_name(h).to_string()).collect()
     })
 }
 
@@ -255,11 +255,12 @@ fn rows_matched_by_file_name_show_the_file_name(cx: &mut TestAppContext) {
         assert_eq!(hit.matched, ::launcher::MatchedName::FileName);
         // 表示名は強調せず、添えた「Calculator.app」の「Calc」を強調する
         assert_eq!(
-            RowText::new(s.app(hit), hit, None),
+            RowText::new(s.app(hit).unwrap(), hit, None),
             RowText {
                 name: ("計算機".into(), vec![]),
                 file_name: Some(("Calculator.app".into(), std::iter::once(0..4).collect())),
                 folder: None,
+                badge: None,
             }
         );
     });
@@ -282,11 +283,12 @@ fn rows_matched_by_display_name_do_not_show_the_file_name(cx: &mut TestAppContex
         assert_eq!(hit.matched, ::launcher::MatchedName::Name);
         // 「計算」の 6 バイトを表示名の側で強調し、ファイル名は添えない
         assert_eq!(
-            RowText::new(s.app(hit), hit, None),
+            RowText::new(s.app(hit).unwrap(), hit, None),
             RowText {
                 name: ("計算機".into(), std::iter::once(0..6).collect()),
                 file_name: None,
                 folder: None,
+                badge: None,
             }
         );
     });
@@ -307,7 +309,7 @@ fn folders_are_shown_only_outside_the_common_folders(cx: &mut TestAppContext) {
         (0..s.hits().len())
             .map(|i| {
                 (
-                    s.app(&s.hits()[i]).name.clone(),
+                    s.hit_name(&s.hits()[i]).to_string(),
                     v.row_text(i, window).folder,
                 )
             })

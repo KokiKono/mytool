@@ -92,7 +92,7 @@ fn file_names(view: &Entity<LauncherView>, cx: &mut VisualTestContext) -> Vec<St
 fn app_names(view: &Entity<LauncherView>, cx: &mut VisualTestContext) -> Vec<String> {
     view.read_with(cx, |v, _| {
         let s = v.state();
-        s.hits().iter().map(|h| s.app(h).name.clone()).collect()
+        s.hits().iter().map(|h| s.hit_name(h).to_string()).collect()
     })
 }
 

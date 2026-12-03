@@ -11,6 +11,7 @@ use clipboard_history::ImageFormat;
 use clipboard_history::image::sample;
 use launcher::files::{FileFind, FileIndex};
 use launcher::icons::IconSource;
+use launcher::system::{RecordingSystem, SystemAction};
 use launcher::usage::Usage;
 use launcher::web::BrowserOpener;
 use launcher::{AppEntry, AppSource, FileOpener, Opener};
@@ -102,11 +103,27 @@ const OPENS: &[(&str, u32, u64)] = &[
     ("Clock Face", 3, 40),
 ];
 
-/// 台本ごとの、作り物の開いた記録。「frequent」で始まる台本にだけ持たせ、ほかの台本の見た目は変えない
+/// 「system-frequent」の台本で持たせる、システムの操作の作り物の記録（操作、行った回数、何日前か）。
+/// 「画面をロック」は毎日のように行い、「画面をスリープ」はたまに行う
+const SYSTEM_RUNS: &[(SystemAction, u32, u64)] = &[
+    (SystemAction::LockScreen, 20, 0),
+    (SystemAction::DisplaySleep, 4, 1),
+];
+
+/// 台本ごとの、作り物の開いた記録。「frequent」で始まる台本と「system-frequent」にだけ持たせ、ほかの台本の見た目は変えない
 pub fn usage(scenario: &str, now: SystemTime) -> Usage {
     let mut usage = Usage::default();
-    if !scenario.starts_with("frequent") {
+    let with_system = scenario == "system-frequent";
+    if !scenario.starts_with("frequent") && !with_system {
         return usage;
+    }
+    if with_system {
+        for (action, times, days_ago) in SYSTEM_RUNS {
+            let at = now - Duration::from_secs(days_ago * 24 * 60 * 60);
+            for _ in 0..*times {
+                usage.record_open(&action.usage_key(), at);
+            }
+        }
     }
     let apps = FakeApps.apps();
     for (name, times, days_ago) in OPENS {
@@ -376,6 +393,14 @@ impl BrowserOpener for FakeBrowser {
     }
 }
 
+/// 台本ごとの、システムの操作の偽物。「system-running」だけは結果を届けず、終わるのを待っている様子を出す
+pub fn system_runner(scenario: &str) -> RecordingSystem {
+    match scenario {
+        "system-running" => RecordingSystem::holding(),
+        _ => RecordingSystem::default(),
+    }
+}
+
 /// `MYTOOL_DEMO` の値から、起動時に流す操作を作る。知らない値なら `None`。
 pub fn scenario(name: &str) -> Option<Vec<Step>> {
     let steps = match name {
@@ -512,6 +537,48 @@ pub fn scenario(name: &str) -> Option<Vec<Step>> {
             Step::Wait(Duration::from_millis(3000)),
             Step::Type("paper crane"),
             Step::Wait(Duration::from_millis(1500)),
+            Step::Enter,
+        ],
+        // 「ロック」と打った状態。システムの操作「画面をロック」が、印と「システム」の札を付けて出る
+        "system-lock" => vec![Step::Type("ロック")],
+        // 英語の別名「lock」で探した状態。「画面をロック」に別名「Lock Screen」を添えて強調し、アプリ「Clock Face」と並ぶ
+        "system-lock-en" => vec![Step::Type("lock")],
+        // 「スリープ」と打った状態。「スリープ」と「画面をスリープ」が並ぶ
+        "system-sleep" => vec![Step::Type("スリープ")],
+        // 「ゴミ箱」と打って Enter を押し、画面の下に「ゴミ箱を空にしますか？」の問いが出た状態。デモの操作は偽物で、何も消さない
+        "system-confirm" => vec![
+            Step::Type("ゴミ箱"),
+            Step::Wait(Duration::from_millis(600)),
+            Step::Enter,
+        ],
+        // 「lock」と打って Enter を押し、確かめずにすぐ行った状態。デモの操作は偽物で、画面はロックせず知らせだけを出す
+        "system-run" => vec![
+            Step::Type("lock"),
+            Step::Wait(Duration::from_millis(600)),
+            Step::Enter,
+        ],
+        // 操作をよく行った記録がある状態で、何も打っていない。「よく使う」の見出しの下に、アプリと並んで操作が出る
+        "system-frequent" => vec![],
+        // 「trash」と打って Enter で問いを出し、Esc でやめ、もう一度 Enter で問いを出して Enter で行う流れ（動画用）。
+        // 録画は起動の 2 秒後に始まるので、最初に待つ。デモの操作は偽物で、何も消さない
+        "system-confirm-flow" => vec![
+            Step::Wait(Duration::from_millis(3000)),
+            Step::Type("trash"),
+            Step::Wait(Duration::from_millis(1000)),
+            Step::Enter,
+            Step::Wait(Duration::from_millis(1500)),
+            Step::Escape,
+            Step::Wait(Duration::from_millis(1200)),
+            Step::Enter,
+            Step::Wait(Duration::from_millis(1500)),
+            Step::Enter,
+        ],
+        // 「ゴミ箱」で Enter を 2 回押し、空にし終えるのを待っている状態。デモの操作は偽物で、結果をずっと届けない（何も消さない）
+        "system-running" => vec![
+            Step::Type("ゴミ箱"),
+            Step::Wait(Duration::from_millis(600)),
+            Step::Enter,
+            Step::Wait(Duration::from_millis(600)),
             Step::Enter,
         ],
         _ => return None,
