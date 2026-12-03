@@ -268,6 +268,11 @@ pub struct LauncherView {
     system: Option<Rc<dyn SystemRunner>>,
     /// 始めて、結果を待っている操作。画面を出し直しても（[`Self::reset`]）下ろさない
     system_running: Option<SystemAction>,
+    /// 画面を出し直した回数（[`Self::reset`] で 1 つ増やす）。操作を始めた後に出し直したかを、結果が届いたときに見分ける
+    shown: u64,
+    /// 後から届いた操作の失敗のうち、利用者がまだ見ていないかもしれないもの。待っている間に画面を閉じていても、
+    /// 次に出したときに見せる。見せた・打ち直した・この知らせを出したまま Esc で閉じたら捨てる
+    unseen_failure: Option<Notice>,
     /// 行の左に出すアイコンを取り出す部分（[`Self::enable_icons`]）。無ければアイコンの場所を空けるだけにする
     icons: Option<Arc<dyn IconSource>>,
     /// 一度読んだアイコン。画面を隠して出し直しても捨てない
@@ -316,6 +321,8 @@ impl LauncherView {
                 let due = this.state.set_query_at(&query, now);
                 this.schedule_file_search(due, now, cx);
                 this.notice = None;
+                // 打ち直したなら、出ていた操作の失敗の知らせは見ている
+                this.unseen_failure = None;
                 this.list.scroll_to_item(0);
                 cx.notify();
             }
@@ -334,6 +341,8 @@ impl LauncherView {
             web: None,
             system: None,
             system_running: None,
+            shown: 0,
+            unseen_failure: None,
             icons: None,
             icon_cache: IconCache::default(),
             _debounce: None,
@@ -486,10 +495,12 @@ impl LauncherView {
             self.state.enable_system();
         }
         self._debounce = None;
-        // 操作の結果を待っている間に出し直したときは、待っていることを出し続ける（結果が届いたら知らせに変わる）
-        self.notice = self
-            .system_running
-            .map(|action| Notice::Running(action.name().to_string()));
+        self.shown += 1;
+        // 閉じている間に届いた操作の失敗を見せる。まだ待っているなら、待っていることを出し続ける（結果が届いたら知らせに変わる）
+        self.notice = self.unseen_failure.take().or_else(|| {
+            self.system_running
+                .map(|action| Notice::Running(action.name().to_string()))
+        });
         self.input
             .update(cx, |input, cx| input.set_text(String::new(), cx));
         self.list.scroll_to_item(0);
@@ -702,9 +713,11 @@ impl LauncherView {
             SystemStep::Started(action, run) => {
                 self.system_running = Some(action);
                 self.notice = Some(Notice::Running(action.name().to_string()));
+                let shown = self.shown;
                 cx.spawn(async move |this, cx| {
                     let result = run.await;
-                    let _ = this.update(cx, |this, cx| this.finish_system(action, result, cx));
+                    let _ =
+                        this.update(cx, |this, cx| this.finish_system(action, shown, result, cx));
                 })
                 .detach();
             }
@@ -713,10 +726,13 @@ impl LauncherView {
     }
 
     /// 始めた操作 `action` の結果が届いた。行えたら記録して画面を閉じ、失敗したら画面の中の知らせに出す。
-    /// 待っている間に打ち直していても、結果はその操作のものとして知らせる（知らせに操作の名前を書く）
+    /// - 待っている間に打ち直していても、結果はその操作のものとして知らせる（知らせに操作の名前を書く）
+    /// - `shown` は始めたときの [`Self::shown`]。その後に画面を出し直していたら、利用者は別のことをしているので、行えても画面を閉じない
+    /// - 失敗は、待っている間に画面を閉じていても見えるよう、[`Self::unseen_failure`] にも残す
     fn finish_system(
         &mut self,
         action: SystemAction,
+        shown: u64,
         result: std::io::Result<()>,
         cx: &mut Context<Self>,
     ) {
@@ -729,13 +745,14 @@ impl LauncherView {
                     eprintln!("ランチャーの記録を保存できなかった: {e}");
                 }
                 self.notice = Some(Notice::Ran(action.name().to_string()));
-                cx.emit(ScreenEvent::Done);
+                if shown == self.shown {
+                    cx.emit(ScreenEvent::Done);
+                }
             }
             Err(e) => {
-                self.notice = Some(Notice::Failed(format!(
-                    "「{}」を行えなかった: {e}",
-                    action.name()
-                )));
+                let failed = Notice::Failed(format!("「{}」を行えなかった: {e}", action.name()));
+                self.unseen_failure = Some(failed.clone());
+                self.notice = Some(failed);
             }
         }
         cx.notify();
@@ -774,6 +791,10 @@ impl LauncherView {
         if self.state.cancel_confirmation() {
             cx.notify();
             return;
+        }
+        // 操作の失敗の知らせを出したまま閉じたなら、利用者は見ているので、次に出したときにはもう出さない
+        if self.unseen_failure.is_some() && self.unseen_failure == self.notice {
+            self.unseen_failure = None;
         }
         cx.emit(ScreenEvent::Dismissed);
     }

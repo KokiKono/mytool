@@ -351,3 +351,68 @@ fn a_success_that_arrives_later_records_it_and_closes_the_window(cx: &mut TestAp
         1
     );
 }
+
+#[gpui::test]
+fn a_failure_after_closing_the_window_is_shown_when_it_opens_again(cx: &mut TestAppContext) {
+    let runner = Rc::new(RecordingSystem::holding());
+    let Opened { view, cx, events } = open(cx, runner.clone(), Rc::default(), None);
+    type_and_settle(cx, "ゴミ箱");
+    cx.simulate_keystrokes("enter enter");
+    // 待っている間に Esc で閉じる
+    cx.simulate_keystrokes("escape");
+    assert_eq!(*events.borrow(), [ScreenEvent::Dismissed]);
+
+    assert!(runner.finish(Err(std::io::Error::other("Finder が応えない"))));
+    cx.run_until_parked();
+    // 次に出したときに、閉じている間に届いた失敗を出す
+    view.update(cx, |v, cx| v.reset(FakeApps.apps(), cx));
+    let failed = Some(Notice::Failed(
+        "「ゴミ箱を空にする」を行えなかった: Finder が応えない".into(),
+    ));
+    assert_eq!(view.read_with(cx, |v, _| v.notice().cloned()), failed);
+
+    // 見せた後は、もう出さない
+    view.update(cx, |v, cx| v.reset(FakeApps.apps(), cx));
+    assert_eq!(view.read_with(cx, |v, _| v.notice().cloned()), None);
+}
+
+#[gpui::test]
+fn a_failure_seen_before_closing_is_not_shown_again(cx: &mut TestAppContext) {
+    let runner = Rc::new(RecordingSystem::holding());
+    let Opened { view, cx, .. } = open(cx, runner.clone(), Rc::default(), None);
+    type_and_settle(cx, "ゴミ箱");
+    cx.simulate_keystrokes("enter enter");
+    assert!(runner.finish(Err(std::io::Error::other("Finder が応えない"))));
+    cx.run_until_parked();
+    // 失敗の知らせを出したまま Esc で閉じた
+    cx.simulate_keystrokes("escape");
+    view.update(cx, |v, cx| v.reset(FakeApps.apps(), cx));
+    assert_eq!(view.read_with(cx, |v, _| v.notice().cloned()), None);
+}
+
+#[gpui::test]
+fn a_success_after_opening_the_window_again_does_not_close_it(cx: &mut TestAppContext) {
+    let runner = Rc::new(RecordingSystem::holding());
+    let store = Rc::new(MemoryUsageStore::default());
+    let Opened { view, cx, events } = open(cx, runner.clone(), store.clone(), None);
+    type_and_settle(cx, "ゴミ箱");
+    cx.simulate_keystrokes("enter enter escape");
+    // 閉じて出し直し、別のアプリを探している
+    view.update(cx, |v, cx| v.reset(FakeApps.apps(), cx));
+    type_and_settle(cx, "mail");
+
+    assert!(runner.finish(Ok(())));
+    cx.run_until_parked();
+    // 出し直した画面は閉じない。行えたことは知らせ、記録も付ける
+    assert_eq!(*events.borrow(), [ScreenEvent::Dismissed]);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.notice().cloned()),
+        Some(Notice::Ran("ゴミ箱を空にする".into()))
+    );
+    assert!(
+        store
+            .saved()
+            .get(&SystemAction::EmptyTrash.usage_key())
+            .is_some()
+    );
+}

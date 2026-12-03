@@ -429,4 +429,22 @@ mod tests {
         // 起動できないときも、後から届く結果で分かる
         assert!(block_on(run_command("mytool-no-such-command", vec![])).is_err());
     }
+
+    // 呼んだスレッドでは終わりを待たない。何もせず 2 秒待つだけのコマンド（`sleep 2`）で、すぐ返り、
+    // 最初に問い合わせた時点ではまだ結果が無く、待てば成功が届くことを確かめる
+    #[test]
+    fn starting_a_command_returns_before_it_finishes() {
+        let started = std::time::Instant::now();
+        let mut run = run_command("sleep", vec!["2"]);
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(run.as_mut().poll(&mut cx).is_pending());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(block_on(run).is_ok());
+        assert!(started.elapsed() >= std::time::Duration::from_secs(2));
+    }
 }
