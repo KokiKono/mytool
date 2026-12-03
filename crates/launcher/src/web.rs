@@ -106,17 +106,17 @@ fn is_label(label: &str) -> bool {
 }
 
 /// URL として扱うトップレベルドメイン。よく使われるものに絞る。
-/// ファイルの拡張子と同じ綴りのもの（`app`・`md`・`rs`・`py`・`sh`・`pl`・`ai`・`zip`・`mov` など）は入れない。
+/// ファイルの拡張子と同じ綴りのもの（`app`・`md`・`rs`・`py`・`sh`・`pl`・`ai`・`zip`・`mov`・`in`・`so`・`me` など）は入れない。
 /// それらのドメインは `https://` から打てば開ける
 pub const KNOWN_TLDS: &[&str] = &[
     // 分野別
-    "com", "net", "org", "edu", "gov", "mil", "int", "info", "biz", "dev", "io", "co", "me", "tv",
-    "xyz", "site", "online", "tech", "blog", "cloud", "page", "news", "wiki", "shop", "store",
-    "jobs", "tokyo", "fm", "gg", "ly", "to", "so", //
+    "com", "net", "org", "edu", "gov", "mil", "int", "info", "biz", "dev", "io", "co", "tv", "xyz",
+    "site", "online", "tech", "blog", "cloud", "page", "news", "wiki", "shop", "store", "jobs",
+    "tokyo", "fm", "gg", "ly", "to", //
     // 国・地域別
     "jp", "us", "uk", "de", "fr", "it", "es", "nl", "se", "no", "fi", "dk", "ch", "at", "be", "ie",
-    "eu", "ca", "au", "nz", "br", "mx", "ar", "kr", "cn", "tw", "hk", "sg", "in", "th", "vn", "id",
-    "ph", "my", "ru", "ua", "tr", "za",
+    "eu", "ca", "au", "nz", "br", "mx", "ar", "kr", "cn", "tw", "hk", "sg", "th", "vn", "id", "ph",
+    "my", "ru", "ua", "tr", "za",
 ];
 
 /// 検索の URL を作る。`template` の [`QUERY_MARK`] をすべて、パーセントエンコードした `words` に置き換える
@@ -281,6 +281,9 @@ mod tests {
             "Safari.app",
             "report.pdf",
             "logo.ai",
+            "Makefile.in",
+            "libfoo.so",
+            "README.me",
             // 数（計算式や小数）
             "1.5",
             "3.14",
