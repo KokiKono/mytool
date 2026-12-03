@@ -1,15 +1,20 @@
 //! ランチャーから行う、画面のロック・スリープ・ゴミ箱を空にするなどのシステムの操作。
 //!
 //! - [`SystemAction`] — 操作の一覧と、名前・別名・行う前に確かめるかどうか
-//! - [`SystemRunner`] — 操作を実際に行う部分。OS に触るので trait の向こうに置き、テストとデモでは [`RecordingSystem`] に差し替える
+//! - [`SystemRunner`] — 操作を実際に行う部分。OS に触るので trait の向こうに置き、テストとデモでは [`RecordingSystem`] に差し替える。
+//!   結果は [`SystemRun`] で後から届くので、UI のスレッドは操作が終わるのを待たない
 //! - [`MacSystem`] — macOS で行う本物。行うコマンドは [`command_for`] で決める
 //!
 //! 一覧に並べる・名前で絞り込む・確かめる状態は [`crate::Launcher`] が持つ
 
 use std::cell::RefCell;
+use std::future::{self, Future};
 use std::io;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::Command;
+
+use futures::channel::oneshot;
 
 use crate::MatchedName;
 use crate::matcher::{self, Match};
@@ -133,26 +138,55 @@ pub fn best_match(query: &str, action: SystemAction) -> Option<(MatchedName, Mat
     best
 }
 
+/// 操作 1 回分の終わり。ゴミ箱が大きいと空にし終えるまで時間がかかるので、UI のスレッドで待たないよう、結果は後から届く
+pub type SystemRun = Pin<Box<dyn Future<Output = io::Result<()>>>>;
+
 /// システムの操作を実際に行う。
 pub trait SystemRunner {
-    fn run(&self, action: SystemAction) -> io::Result<()>;
+    /// `action` を始める。返した [`SystemRun`] が、終わったとき（失敗したとき）に結果を届ける
+    fn run(&self, action: SystemAction) -> SystemRun;
 }
 
 /// macOS で操作を行う本物。テストとデモでは使わない
 pub struct MacSystem;
 
 impl SystemRunner for MacSystem {
-    fn run(&self, action: SystemAction) -> io::Result<()> {
+    fn run(&self, action: SystemAction) -> SystemRun {
         let (program, args) = command_for(action);
-        let status = Command::new(program).args(args).status()?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(io::Error::other(format!(
-                "{program} が失敗した（{status}）"
-            )))
-        }
+        run_command(program, args)
     }
+}
+
+/// `program` を別のスレッドで起動し、終わるのをそのスレッドで待つ。
+/// 起動できない・終了コードが 0 でないときは、届く結果を `Err` にする
+pub fn run_command(program: &'static str, args: Vec<&'static str>) -> SystemRun {
+    let (tx, rx) = oneshot::channel();
+    let spawned = std::thread::Builder::new()
+        .name(format!("mytool-system-{program}"))
+        .spawn(move || {
+            let result = Command::new(program)
+                .args(args)
+                .status()
+                .and_then(|status| {
+                    if status.success() {
+                        Ok(())
+                    } else {
+                        Err(io::Error::other(format!(
+                            "{program} が失敗した（{status}）"
+                        )))
+                    }
+                });
+            // 受け取る側（画面）が先に無くなっていても、することは無い
+            let _ = tx.send(result);
+        });
+    Box::pin(async move {
+        spawned?;
+        rx.await.unwrap_or_else(|_| {
+            Err(io::Error::other(format!(
+                "{program} を待つスレッドが止まった"
+            )))
+        })
+    })
 }
 
 /// 操作ごとに行うコマンド。
@@ -178,19 +212,41 @@ pub fn command_for(action: SystemAction) -> (&'static str, Vec<&'static str>) {
     }
 }
 
+/// 偽物の結果の返し方。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FakeOutcome {
+    /// すぐ成功を届ける
+    #[default]
+    Succeed,
+    /// すぐ失敗を届ける
+    Fail,
+    /// [`RecordingSystem::finish`] を呼ぶまで届けない。ゴミ箱を空にするのに時間がかかる様子をテストで作る
+    Hold,
+}
+
 /// 行おうとした操作を覚えるだけの偽物。テストとデモで使い、本物の操作は行わない
 #[derive(Default)]
 pub struct RecordingSystem {
     ran: RefCell<Vec<SystemAction>>,
-    fail: bool,
+    outcome: FakeOutcome,
+    /// [`FakeOutcome::Hold`] のときの、まだ結果を届けていない操作
+    held: RefCell<Vec<oneshot::Sender<io::Result<()>>>>,
 }
 
 impl RecordingSystem {
     /// 行おうとすると失敗を返す偽物
     pub fn failing() -> Self {
         Self {
-            ran: RefCell::default(),
-            fail: true,
+            outcome: FakeOutcome::Fail,
+            ..Self::default()
+        }
+    }
+
+    /// [`Self::finish`] を呼ぶまで結果を届けない偽物
+    pub fn holding() -> Self {
+        Self {
+            outcome: FakeOutcome::Hold,
+            ..Self::default()
         }
     }
 
@@ -198,21 +254,42 @@ impl RecordingSystem {
     pub fn ran(&self) -> Vec<SystemAction> {
         self.ran.borrow().clone()
     }
+
+    /// 届けていない結果のうち、いちばん古いものに `result` を届ける。届けるものが無ければ `false`
+    pub fn finish(&self, result: io::Result<()>) -> bool {
+        let mut held = self.held.borrow_mut();
+        if held.is_empty() {
+            return false;
+        }
+        let _ = held.remove(0).send(result);
+        true
+    }
 }
 
 impl SystemRunner for RecordingSystem {
-    fn run(&self, action: SystemAction) -> io::Result<()> {
+    fn run(&self, action: SystemAction) -> SystemRun {
         self.ran.borrow_mut().push(action);
-        if self.fail {
-            Err(io::Error::other("デモのため行わない"))
-        } else {
-            Ok(())
+        match self.outcome {
+            FakeOutcome::Succeed => Box::pin(future::ready(Ok(()))),
+            FakeOutcome::Fail => {
+                Box::pin(future::ready(Err(io::Error::other("デモのため行わない"))))
+            }
+            FakeOutcome::Hold => {
+                let (tx, rx) = oneshot::channel();
+                self.held.borrow_mut().push(tx);
+                Box::pin(async move {
+                    rx.await
+                        .unwrap_or_else(|_| Err(io::Error::other("偽物が結果を届けなかった")))
+                })
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use futures::executor::block_on;
+
     use super::*;
 
     #[test]
@@ -321,11 +398,35 @@ mod tests {
     #[test]
     fn the_fake_remembers_what_it_was_asked_to_do() {
         let fake = RecordingSystem::default();
-        fake.run(SystemAction::LockScreen).unwrap();
+        block_on(fake.run(SystemAction::LockScreen)).unwrap();
         assert_eq!(fake.ran(), [SystemAction::LockScreen]);
 
         let failing = RecordingSystem::failing();
-        assert!(failing.run(SystemAction::EmptyTrash).is_err());
+        assert!(block_on(failing.run(SystemAction::EmptyTrash)).is_err());
         assert_eq!(failing.ran(), [SystemAction::EmptyTrash]);
+    }
+
+    #[test]
+    fn the_holding_fake_delivers_only_when_finished() {
+        let fake = RecordingSystem::holding();
+        let mut run = fake.run(SystemAction::EmptyTrash);
+        // 始めた時点で、行おうとしたことは覚えている
+        assert_eq!(fake.ran(), [SystemAction::EmptyTrash]);
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(run.as_mut().poll(&mut cx).is_pending());
+        assert!(fake.finish(Err(io::Error::other("ゴミ箱を空にできない"))));
+        assert!(block_on(run).is_err());
+        assert!(!fake.finish(Ok(())));
+    }
+
+    // 本物の操作ではなく、何もしないコマンド（`true`・`false`）で、別のスレッドで待って結果を届けることを確かめる
+    #[test]
+    fn commands_are_waited_for_off_the_calling_thread() {
+        assert!(block_on(run_command("true", vec![])).is_ok());
+        let failed = block_on(run_command("false", vec![])).unwrap_err();
+        assert!(failed.to_string().contains("false が失敗した"), "{failed}");
+        // 起動できないときも、後から届く結果で分かる
+        assert!(block_on(run_command("mytool-no-such-command", vec![])).is_err());
     }
 }

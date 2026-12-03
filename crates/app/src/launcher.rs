@@ -72,6 +72,8 @@ pub enum Notice {
     Revealed(String),
     /// 打った言葉をブラウザで検索した。中身は言葉。常駐の起動ではすぐ画面を隠すので、デモでだけ目に入る
     Searched(String),
+    /// システムの操作を始め、終わるのを待っている。中身は操作の名前
+    Running(String),
     /// システムの操作を行った。中身は操作の名前。常駐の起動ではすぐ画面を隠すので、デモでだけ目に入る
     Ran(String),
 }
@@ -264,6 +266,8 @@ pub struct LauncherView {
     web: Option<(String, Rc<dyn BrowserOpener>)>,
     /// システムの操作を行う部分（[`Self::enable_system`]）。無ければ操作の行を出さない
     system: Option<Rc<dyn SystemRunner>>,
+    /// 始めて、結果を待っている操作。画面を出し直しても（[`Self::reset`]）下ろさない
+    system_running: Option<SystemAction>,
     /// 行の左に出すアイコンを取り出す部分（[`Self::enable_icons`]）。無ければアイコンの場所を空けるだけにする
     icons: Option<Arc<dyn IconSource>>,
     /// 一度読んだアイコン。画面を隠して出し直しても捨てない
@@ -329,6 +333,7 @@ impl LauncherView {
             files: None,
             web: None,
             system: None,
+            system_running: None,
             icons: None,
             icon_cache: IconCache::default(),
             _debounce: None,
@@ -481,7 +486,10 @@ impl LauncherView {
             self.state.enable_system();
         }
         self._debounce = None;
-        self.notice = None;
+        // 操作の結果を待っている間に出し直したときは、待っていることを出し続ける（結果が届いたら知らせに変わる）
+        self.notice = self
+            .system_running
+            .map(|action| Notice::Running(action.name().to_string()));
         self.input
             .update(cx, |input, cx| input.set_text(String::new(), cx));
         self.list.scroll_to_item(0);
@@ -674,8 +682,14 @@ impl LauncherView {
         }
     }
 
-    /// 操作の行で Enter を押したとき。確かめが要る操作は、1 度目は問いを出すだけにし、確かめている間の Enter で行う
+    /// 操作の行で Enter を押したとき。確かめが要る操作は、1 度目は問いを出すだけにし、確かめている間の Enter で始める。
+    /// 始めた操作の終わりは UI のスレッドで待たず、結果が届いたら [`Self::finish_system`] で知らせる。
+    /// 終わるまでは画面を閉じず、「行っています…」を出す。失敗したときに、閉じた画面の裏で知らせが消えないようにするため
     fn run_selected_system(&mut self, cx: &mut Context<Self>) {
+        // 前の操作の結果を待っている間は、Enter の連打で同じ操作を二重に始めない
+        if self.system_running.is_some() {
+            return;
+        }
         let Some(runner) = &self.system else {
             return;
         };
@@ -685,7 +699,30 @@ impl LauncherView {
         match step {
             // 問いは画面の下に出す（[`Self::render_confirmation`]）。前の知らせは問いと紛れるので消す
             SystemStep::Asking(_) => self.notice = None,
-            SystemStep::Ran(action, Ok(())) => {
+            SystemStep::Started(action, run) => {
+                self.system_running = Some(action);
+                self.notice = Some(Notice::Running(action.name().to_string()));
+                cx.spawn(async move |this, cx| {
+                    let result = run.await;
+                    let _ = this.update(cx, |this, cx| this.finish_system(action, result, cx));
+                })
+                .detach();
+            }
+        }
+        cx.notify();
+    }
+
+    /// 始めた操作 `action` の結果が届いた。行えたら記録して画面を閉じ、失敗したら画面の中の知らせに出す。
+    /// 待っている間に打ち直していても、結果はその操作のものとして知らせる（知らせに操作の名前を書く）
+    fn finish_system(
+        &mut self,
+        action: SystemAction,
+        result: std::io::Result<()>,
+        cx: &mut Context<Self>,
+    ) {
+        self.system_running = None;
+        match result {
+            Ok(()) => {
                 // 行えたものだけを数える。保存に失敗しても、行ったことは知らせる
                 self.state.record_system(action, SystemTime::now());
                 if let Err(e) = self.usage_store.save(self.state.usage()) {
@@ -694,7 +731,7 @@ impl LauncherView {
                 self.notice = Some(Notice::Ran(action.name().to_string()));
                 cx.emit(ScreenEvent::Done);
             }
-            SystemStep::Ran(action, Err(e)) => {
+            Err(e) => {
                 self.notice = Some(Notice::Failed(format!(
                     "「{}」を行えなかった: {e}",
                     action.name()
@@ -1404,6 +1441,11 @@ impl LauncherView {
                 format!("「{words}」をブラウザで検索した"),
             ),
             Notice::Ran(name) => (rgb(0x1f3324), rgb(0x4c9a5c), format!("「{name}」を行った")),
+            Notice::Running(name) => (
+                rgb(0x26303f),
+                rgb(0x5a6b8a),
+                format!("「{name}」を行っています…"),
+            ),
         };
         div()
             .id("launcher-notice")
@@ -1432,6 +1474,10 @@ impl Render for LauncherView {
         };
         // 答えの出ない行では Enter が何もしないので、Enter の説明を出さない
         let keys = match self.state.selected_row() {
+            // 操作の結果を待っている間は Enter で操作を始めないので、Enter の説明を出さない
+            Some(Selected::System(_)) if self.system_running.is_some() => {
+                "↑↓ で選ぶ / 操作が終わるのを待っています / Esc で閉じる"
+            }
             Some(Selected::Calc(CalcRow::Answer(_))) => "↑↓ で選ぶ / Enter でコピー / Esc で閉じる",
             Some(Selected::Calc(CalcRow::Problem(_))) => "↑↓ で選ぶ / Esc で閉じる",
             Some(Selected::File(_)) => "Enter で開く / ⌘Enter で Finder に表示 / Esc で閉じる",

@@ -11,7 +11,7 @@ use clipboard_history::ImageFormat;
 use clipboard_history::image::sample;
 use launcher::files::{FileFind, FileIndex};
 use launcher::icons::IconSource;
-use launcher::system::SystemAction;
+use launcher::system::{RecordingSystem, SystemAction};
 use launcher::usage::Usage;
 use launcher::web::BrowserOpener;
 use launcher::{AppEntry, AppSource, FileOpener, Opener};
@@ -393,6 +393,14 @@ impl BrowserOpener for FakeBrowser {
     }
 }
 
+/// 台本ごとの、システムの操作の偽物。「system-running」だけは結果を届けず、終わるのを待っている様子を出す
+pub fn system_runner(scenario: &str) -> RecordingSystem {
+    match scenario {
+        "system-running" => RecordingSystem::holding(),
+        _ => RecordingSystem::default(),
+    }
+}
+
 /// `MYTOOL_DEMO` の値から、起動時に流す操作を作る。知らない値なら `None`。
 pub fn scenario(name: &str) -> Option<Vec<Step>> {
     let steps = match name {
@@ -563,6 +571,14 @@ pub fn scenario(name: &str) -> Option<Vec<Step>> {
             Step::Wait(Duration::from_millis(1200)),
             Step::Enter,
             Step::Wait(Duration::from_millis(1500)),
+            Step::Enter,
+        ],
+        // 「ゴミ箱」で Enter を 2 回押し、空にし終えるのを待っている状態。デモの操作は偽物で、結果をずっと届けない（何も消さない）
+        "system-running" => vec![
+            Step::Type("ゴミ箱"),
+            Step::Wait(Duration::from_millis(600)),
+            Step::Enter,
+            Step::Wait(Duration::from_millis(600)),
             Step::Enter,
         ],
         _ => return None,

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use ::launcher::files::Spotlight;
-use ::launcher::system::{MacSystem, RecordingSystem};
+use ::launcher::system::MacSystem;
 use ::launcher::usage::{FileUsageStore, MemoryUsageStore};
 use ::launcher::web::WebSettings;
 use ::launcher::{AppSource, DirSource, OpenCommand};
@@ -221,7 +221,7 @@ pub fn open_demo(
                     // ブラウザも偽物にする。利用者の設定ファイルは読まず、既定の雛形で検索の URL を作る
                     view.enable_web(WebSettings::default(), Rc::new(FakeBrowser::default()));
                     // システムの操作も偽物にする。行おうとしたことを覚えるだけで、画面のロックやゴミ箱を空にすることはしない
-                    view.enable_system(Rc::new(RecordingSystem::default()));
+                    view.enable_system(Rc::new(launcher_demo::system_runner(name)));
                     view.run_script(steps, window, cx);
                     view
                 })

@@ -109,12 +109,11 @@ pub struct Launcher {
 }
 
 /// 操作の行で Enter を押した結果。
-#[derive(Debug)]
 pub enum SystemStep {
     /// 確かめが要るので、まだ行わずに問いを出す
     Asking(SystemAction),
-    /// 行った（行おうとした）
-    Ran(SystemAction, io::Result<()>),
+    /// 始めた。終わり（失敗）は [`system::SystemRun`] で後から届く
+    Started(SystemAction, system::SystemRun),
 }
 
 impl Launcher {
@@ -505,7 +504,7 @@ impl Launcher {
         active
     }
 
-    /// 選んでいる操作を行う。確かめが要る操作は、1 度目は [`SystemStep::Asking`] を返して確かめる状態にし、
+    /// 選んでいる操作を始める。確かめが要る操作は、1 度目は [`SystemStep::Asking`] を返して確かめる状態にし、
     /// 確かめている間にもう一度呼ぶと行う。操作の行を選んでいなければ何もせず `None`。
     /// 開いた記録は付けない（行えたときに呼び出し側が [`Self::record_system`] で付ける）
     pub fn run_selected_system(&mut self, runner: &dyn SystemRunner) -> Option<SystemStep> {
@@ -517,7 +516,7 @@ impl Launcher {
             return Some(SystemStep::Asking(action));
         }
         self.confirming = None;
-        Some(SystemStep::Ran(action, runner.run(action)))
+        Some(SystemStep::Started(action, runner.run(action)))
     }
 
     /// 選んでいるアプリを開く。開いたアプリを返す。アプリを選んでいなければ何もせず `None`
@@ -1596,6 +1595,14 @@ mod tests {
 
     // ---- システムの操作 ----
 
+    /// 始めた操作の結果が届くまで待つ
+    fn finished(step: SystemStep) -> (SystemAction, io::Result<()>) {
+        match step {
+            SystemStep::Started(action, run) => (action, futures::executor::block_on(run)),
+            SystemStep::Asking(action) => panic!("{action:?} を始めずに確かめている"),
+        }
+    }
+
     fn with_system(names: &[&str]) -> Launcher {
         let mut l = launcher(names);
         l.enable_system();
@@ -1726,10 +1733,7 @@ mod tests {
         l.set_query("lock");
         let runner = system::RecordingSystem::default();
         let step = l.run_selected_system(&runner).unwrap();
-        assert!(matches!(
-            step,
-            SystemStep::Ran(SystemAction::LockScreen, Ok(()))
-        ));
+        assert!(matches!(finished(step), (SystemAction::LockScreen, Ok(()))));
         assert_eq!(runner.ran(), [SystemAction::LockScreen]);
         assert_eq!(l.confirming(), None);
     }
@@ -1749,8 +1753,8 @@ mod tests {
 
         let second = l.run_selected_system(&runner).unwrap();
         assert!(matches!(
-            second,
-            SystemStep::Ran(SystemAction::EmptyTrash, Ok(()))
+            finished(second),
+            (SystemAction::EmptyTrash, Ok(()))
         ));
         assert_eq!(runner.ran(), [SystemAction::EmptyTrash]);
         assert_eq!(l.confirming(), None);
@@ -1835,10 +1839,7 @@ mod tests {
         let runner = system::RecordingSystem::failing();
         l.run_selected_system(&runner);
         let ran = l.run_selected_system(&runner).unwrap();
-        assert!(matches!(
-            ran,
-            SystemStep::Ran(SystemAction::ShutDown, Err(_))
-        ));
+        assert!(matches!(finished(ran), (SystemAction::ShutDown, Err(_))));
         assert!(matches!(
             l.run_selected_system(&runner),
             Some(SystemStep::Asking(SystemAction::ShutDown))

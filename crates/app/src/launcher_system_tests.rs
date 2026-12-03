@@ -270,6 +270,7 @@ fn demo_scenarios_for_the_actions_exist_and_records_put_lock_on_top() {
         "system-run",
         "system-frequent",
         "system-confirm-flow",
+        "system-running",
     ] {
         assert!(launcher_demo::scenario(name).is_some(), "{name}");
     }
@@ -280,4 +281,73 @@ fn demo_scenarios_for_the_actions_exist_and_records_put_lock_on_top() {
     // ほかの台本の記録には、操作を入れない
     let plain = launcher_demo::usage("frequent", SystemTime::now());
     assert!(plain.get(&SystemAction::LockScreen.usage_key()).is_none());
+}
+
+#[gpui::test]
+fn a_failure_that_arrives_later_shows_up_in_the_notice(cx: &mut TestAppContext) {
+    let runner = Rc::new(RecordingSystem::holding());
+    let store = Rc::new(MemoryUsageStore::default());
+    let Opened { view, cx, events } = open(cx, runner.clone(), store.clone(), None);
+    type_and_settle(cx, "ゴミ箱");
+    cx.simulate_keystrokes("enter enter");
+    // 始めたが、終わっていない。画面は止まらず、閉じもせず、待っていることを出す
+    assert_eq!(runner.ran(), [SystemAction::EmptyTrash]);
+    assert!(events.borrow().is_empty());
+    assert_eq!(
+        view.read_with(cx, |v, _| v.notice().cloned()),
+        Some(Notice::Running("ゴミ箱を空にする".into()))
+    );
+    // 待っている間の Enter で、同じ操作を二重に始めない
+    cx.simulate_keystrokes("enter enter");
+    assert_eq!(runner.ran(), [SystemAction::EmptyTrash]);
+    // 待っている間も打てる
+    type_and_settle(cx, "x");
+    assert_eq!(
+        view.read_with(cx, |v, _| v.state().query().to_string()),
+        "ゴミ箱x"
+    );
+
+    assert!(runner.finish(Err(std::io::Error::other("Finder が応えない"))));
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |v, _| v.notice().cloned()),
+        Some(Notice::Failed(
+            "「ゴミ箱を空にする」を行えなかった: Finder が応えない".into()
+        ))
+    );
+    assert!(events.borrow().is_empty());
+    assert!(store.saved().is_empty());
+
+    // 失敗の後は、また始められる
+    view.update(cx, |v, cx| v.reset(FakeApps.apps(), cx));
+    type_and_settle(cx, "ゴミ箱");
+    cx.simulate_keystrokes("enter enter");
+    assert_eq!(runner.ran().len(), 2);
+}
+
+#[gpui::test]
+fn a_success_that_arrives_later_records_it_and_closes_the_window(cx: &mut TestAppContext) {
+    let runner = Rc::new(RecordingSystem::holding());
+    let store = Rc::new(MemoryUsageStore::default());
+    let Opened { view, cx, events } = open(cx, runner.clone(), store.clone(), None);
+    type_and_settle(cx, "lock");
+    cx.simulate_keystrokes("enter");
+    assert!(events.borrow().is_empty());
+    assert!(store.saved().is_empty());
+
+    assert!(runner.finish(Ok(())));
+    cx.run_until_parked();
+    assert_eq!(*events.borrow(), [ScreenEvent::Done]);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.notice().cloned()),
+        Some(Notice::Ran("画面をロック".into()))
+    );
+    assert_eq!(
+        store
+            .saved()
+            .get(&SystemAction::LockScreen.usage_key())
+            .unwrap()
+            .count,
+        1
+    );
 }
